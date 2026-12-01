@@ -2,7 +2,9 @@
 
 AlphaReplica — verified offload (OFFLOAD), plain verified copies (COPY), LTO archive (TAPE)
 for the Alpha suite. macOS 14+, SwiftPM, **GPL-3.0**, open source like the whole suite
-(Paul, 2026-12-01; public home github.com/cobaltfilms/AlphaReplica, not yet published).
+(Paul, 2026-12-01). Published 2026-12-01 at github.com/cobaltfilms/AlphaReplica (remote `github`,
+public, history starts at the open-source release); `origin` is git.cobaltfilms.be/paul/AlphaReplica (private),
+which also keeps the earlier history in `archive/before-publication`. Push `main` to both.
 
 Read `SPEC.md` (product, decisions, milestones) and `README.md` (layout, commands) first.
 
