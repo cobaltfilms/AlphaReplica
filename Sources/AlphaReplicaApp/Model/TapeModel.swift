@@ -1,0 +1,354 @@
+import Foundation
+import SwiftUI
+import AppKit
+import ReplicaEngine
+import ReplicaKit
+import ReplicaTape
+import ReplicaReports
+
+/// The TAPE workspace: catalogue, planning, writing sessions, restore, Cockpit.
+@MainActor
+final class TapeModel: ObservableObject {
+    unowned let app: OffloadModel
+    let catalog: TapeCatalog?
+    @Published var tapes: [TapeCatalog.Tape] = []
+    @Published var query = ""
+    @Published var results: [TapeCatalog.FileRow] = []
+    @Published var selected: Set<String> = []          // "tape\u{1}path"
+    @Published var units: [TapeSession.Unit] = []
+    @Published var compositions: [CockpitBridge.Composition] = []
+    @Published var fromComposition: CockpitBridge.Composition?
+    @Published var preflight: [PreflightCheck] = []
+    @Published var loadedTape: String?
+    @Published var driveStatus = "Not checked"
+    @Published var log: [TransferJob.LogLine] = []
+    @Published var busy: String?
+    @Published var progress: CopyProgress?
+    @Published var lastLabel: URL?
+    /// Only for the simulated library: what to put in the drive.
+    @Published var simulatedLoad: String?
+
+    // Maintenance: hardware and software around the drives.
+    @Published var hardware: [TapeHardware] = []
+    @Published var components: Components?
+    @Published var latest: Components.Latest?
+    let firmware = FirmwareCatalog.current()
+
+    private var driver: TapeDriver
+    private var session: TapeSession?
+
+    init(app: OffloadModel, catalogURL: URL = TapeCatalog.defaultURL) {
+        self.app = app
+        self.catalog = try? TapeCatalog(url: catalogURL)
+        self.driver = Self.makeDriver(app.settings.tape)
+        reloadTapes()
+    }
+
+    static func makeDriver(_ s: TapeSettings) -> TapeDriver {
+        s.driver == "simulated" ? FolderTapeDriver(library: URL(fileURLWithPath: s.simulatedLibrary, isDirectory: true)) : LTFSDriver()
+    }
+
+    var settings: TapeSettings { app.settings.tape }
+    var isSimulated: Bool { driver is FolderTapeDriver }
+    var pad: Int? { settings.padDigits > 0 ? settings.padDigits : nil }
+
+    func driverChanged() {
+        driver = Self.makeDriver(settings)
+        loadedTape = nil
+        refreshDrive()
+    }
+
+    func say(_ text: String, _ level: TransferJob.LogLine.Level = .info) {
+        log.append(.init(date: Date(), text: text, level: level))
+    }
+
+    // MARK: Catalogue
+
+    func reloadTapes() { tapes = (try? catalog?.tapes()) ?? [] }
+
+    func search() {
+        results = (try? catalog?.search(query, limit: 1000)) ?? []
+        selected = selected.filter { key in results.contains { "\($0.tape)\u{1}\($0.path)" == key } }
+    }
+
+    func importCanister(_ folder: URL) {
+        guard let catalog else { return }
+        busy = "Importing Canister catalogues…"
+        let pad = self.pad
+        Task.detached(priority: .userInitiated) {
+            let r = Result { try CanisterImport.run(canisterFolder: folder, into: catalog, padDigits: pad) }
+            await MainActor.run {
+                self.busy = nil
+                switch r {
+                case .success(let s):
+                    self.say("Canister: \(s.tapes.count) tapes, \(s.files) files, \(s.hashLists) hash lists" +
+                             (s.filesWithoutSize > 0 ? " (\(s.filesWithoutSize) files without a size: no hash list mentions them)" : ""))
+                    self.reloadTapes()
+                    self.export()
+                case .failure(let e): self.say("Canister import failed: \(e)", .error)
+                }
+            }
+        }
+    }
+
+    func export() {
+        guard let catalog else { return }
+        let folder = URL(fileURLWithPath: settings.exportFolder, isDirectory: true)
+        Task.detached(priority: .utility) { _ = try? CatalogExport.exportAll(catalog: catalog, to: folder) }
+    }
+
+    // MARK: Drive
+
+    func refreshDrive() {
+        let d = driver, drive = settings.drive, sim = isSimulated
+        if let f = d as? FolderTapeDriver { f.load(simulatedLoad) }
+        driveStatus = "Checking…"
+        Task.detached(priority: .userInitiated) {
+            let checks = d.preflight()
+            let tape: Result<String?, Error> = Result { try d.loadedTape(in: drive) }
+            if !sim { try? d.unmount(drive: drive) }
+            await MainActor.run {
+                self.preflight = checks
+                switch tape {
+                case .success(let t): self.loadedTape = t; self.driveStatus = t.map { "\($0) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
+                case .failure(let e): self.loadedTape = nil; self.driveStatus = "\(e)"
+                }
+            }
+        }
+    }
+
+    // MARK: Maintenance
+
+    func refreshMaintenance() {
+        Task.detached(priority: .utility) {
+            let hw = TapeHardware.inventory()
+            let comps = Components.detect()
+            await MainActor.run { self.hardware = hw; self.components = comps }
+            let l = await Components.latest()
+            await MainActor.run { self.latest = l }
+        }
+    }
+
+    @Published var installing: String?
+
+    /// Download macFUSE's release, check its SHA-256 and its signature (macFUSE's team), keep it
+    /// quarantined, open it. Anything that fails a check — an unsigned image included — is not opened.
+    func installMacFUSE() {
+        guard let dmg = latest?.macFUSEDownload else { return }
+        installing = "Downloading \(dmg.lastPathComponent)…"
+        Task {
+            do {
+                let d = try await MacFUSEInstaller.download(dmg: dmg)
+                installing = nil
+                guard case .verified = d.signature else { return }   // download() keeps nothing else
+                say("macFUSE: \(d.summary). Run the installer, approve the extension in System Settings › Privacy & Security, then restart.")
+                NSWorkspace.shared.open(d.dmg)
+            } catch {
+                installing = nil
+                say("macFUSE: \(error)", .error)
+            }
+        }
+    }
+
+    // MARK: Units and plan
+
+    func addUnit(_ url: URL) {
+        guard !units.contains(where: { $0.source == url }) else { return }
+        let name = url.lastPathComponent
+        do { try TapePath.validate(name) } catch { say("\(url.path): \(error)", .error); return }
+        guard TapePath.isAllowed(source: url, roots: settings.archiveRoots) else {
+            say("\(url.path) is outside the folders this Mac archives from (TAPE › Settings › Archive only from).", .error)
+            return
+        }
+        units.append(TapeSession.Unit(name: name, source: url, pathOnTape: name, bytes: 0))
+        Task.detached(priority: .utility) {
+            let size = OffloadModel.folderSize(url)
+            await MainActor.run { if let i = self.units.firstIndex(where: { $0.source == url }) { self.units[i].bytes = size } }
+        }
+    }
+
+    /// A composition from Cockpit decides what is read and where it lands on the tape, so every
+    /// item is checked: an absolute source folder (inside the allowed folders, when there are
+    /// any) and a plain relative tape path. One bad item refuses the whole composition.
+    func use(_ c: CockpitBridge.Composition) {
+        var planned: [TapeSession.Unit] = []
+        var problems: [String] = []
+        for item in c.items {
+            do {
+                let source = try TapePath.source(item.path)
+                let onTape = try TapePath.validate(item.pathOnTape ?? source.lastPathComponent)
+                guard TapePath.isAllowed(source: source, roots: settings.archiveRoots) else {
+                    throw TapePath.Refusal("\(source.path) is outside the folders this Mac archives from")
+                }
+                planned.append(TapeSession.Unit(name: item.name, source: source, pathOnTape: onTape, bytes: item.bytes))
+            } catch {
+                problems.append("\(item.name): \(error)")
+            }
+        }
+        guard problems.isEmpty else {
+            say("Composition “\(c.name)” refused, nothing was planned:", .error)
+            for p in problems { say("✗ \(p)", .error) }
+            return
+        }
+        fromComposition = c
+        units = planned
+        say("Composition “\(c.name)”\(c.author.map { " by \($0)" } ?? ""): \(c.items.count) items, \(ByteCount.format(c.bytes))")
+        for u in planned { say("  \(u.source.path) → tape:/\(u.pathOnTape)") }
+    }
+
+    func nextNewTapeName(_ n: Int) -> String {
+        let prefix = settings.newTapePrefix
+        let used = tapes.compactMap { t -> Int? in t.name.hasPrefix(prefix) ? Int(t.name.dropFirst(prefix.count).prefix { $0.isNumber }) : nil }
+        let next = (used.max() ?? 0) + 1 + n
+        let digits = max(settings.padDigits, 1)
+        return prefix + String(format: "%0\(digits)d", next)
+    }
+
+    /// The loaded tape first (if it has room), then new tapes.
+    var plan: TapePlanner.Plan {
+        var available: [TapePlanner.Tape] = []
+        if let t = loadedTape, let known = tapes.first(where: { $0.name == t }) {
+            let usable = UInt64(Double(known.capacity > 0 ? known.capacity : LTOGeneration.capacity[settings.generation] ?? 0) * (1 - LTOGeneration.indexReserve))
+            available.append(.init(name: t, free: usable > known.used ? usable - known.used : 0))
+        } else if let t = loadedTape {
+            available.append(.init(name: t, free: LTOGeneration.usable(settings.generation)))
+        }
+        let firstNewIsLoadedBlank = loadedTape == nil && driveStatus.hasPrefix("Blank")
+        return TapePlanner.plan(units: units.map { .init(id: $0.name, bytes: $0.bytes) }, tapes: available,
+                                newTapeCapacity: LTOGeneration.usable(settings.generation),
+                                newTapeName: { self.nextNewTapeName($0) }, step: firstNewIsLoadedBlank ? 10_000_000_000 : 10_000_000_000)
+    }
+
+    /// The assignment that can be written now: the one for the tape in the drive (or a blank tape for the first new one).
+    var writableNow: TapePlanner.Assignment? {
+        let p = plan
+        if let t = loadedTape { return p.assignments.first { $0.tape == t } }
+        if driveStatus.hasPrefix("Blank") { return p.assignments.first { $0.isNew } }
+        return nil
+    }
+
+    // MARK: Session
+
+    func write() {
+        guard let a = writableNow, let catalog, session == nil else { return }
+        let chosen = units.filter { a.units.contains($0.name) }
+        let s = TapeSession(driver: driver, catalog: catalog)
+        session = s
+        busy = "Writing \(a.tape)"
+        let drive = settings.drive, gen = settings.generation
+        var opts = app.settings.preset.copyOptions(authors: app.settings.project.operatorName.isEmpty ? [] : [app.settings.project.operatorName])
+        opts.incremental = true
+        say("Session: \(chosen.count) item\(chosen.count == 1 ? "" : "s") → \(a.tape)\(a.isNew ? " (new tape)" : "")")
+        let composition = fromComposition
+        let roots = settings.archiveRoots
+        Task.detached(priority: .userInitiated) {
+            let r = Result {
+                try s.write(units: chosen, to: a.tape, drive: drive, generation: gen, formatIfBlank: a.isNew, options: opts,
+                            allowedSourceRoots: roots) { e in
+                    DispatchQueue.main.async {
+                        switch e {
+                        case .status(let t): self.say(t)
+                        case .unit(_, .progress(let p)): self.progress = p
+                        case .unit(let u, .fileFailed(_, let f)): self.say("\(u): \(f)", .error)
+                        case .unit(let u, .warning(let w)): self.say("\(u): \(w)", .warning)
+                        default: break
+                        }
+                    }
+                }
+            }
+            await MainActor.run { self.finished(r, assignment: a, composition: composition) }
+        }
+    }
+
+    private func finished(_ r: Result<TapeSession.Result, Error>, assignment a: TapePlanner.Assignment, composition: CockpitBridge.Composition?) {
+        session = nil
+        busy = nil
+        progress = nil
+        switch r {
+        case .failure(let e):
+            say("\(a.tape): \(e)", .error)
+            Notifier.post(title: "Tape session stopped", body: "\(e)", failure: true, settings: app.settings.notifications)
+        case .success(let res):
+            for (u, why) in res.failedUnits { say("\(u) not archived: \(why)", .error) }
+            say(res.isComplete ? "\(a.tape) sealed: \(res.sealedUnits.joined(separator: ", "))" : "\(a.tape): \(res.sealedUnits.count) of \(a.units.count) archived",
+                res.isComplete ? .info : .error)
+            units.removeAll { res.sealedUnits.contains($0.name) }
+            reloadTapes()
+            export()
+            writeLabel(a.tape)
+            loadedTape = a.tape
+            Notifier.post(title: res.isComplete ? "\(a.tape) written and verified" : "\(a.tape) needs attention",
+                          body: "\(res.sealedUnits.count) of \(a.units.count) items archived.", failure: !res.isComplete, settings: app.settings.notifications)
+            if let c = composition, units.isEmpty, let bridge = cockpit {
+                let report = CockpitBridge.Archived(tapes: [.init(tape: a.tape, items: res.sealedUnits)], failed: res.failedUnits.map(\.unit))
+                Task { do { try await bridge.reportArchived(c.id, report); say("Cockpit told: composition \(c.id) archived") }
+                       catch { say("Could not report to Cockpit: \(error)", .warning) } }
+                fromComposition = nil
+            }
+        }
+    }
+
+    func stop() { session?.cancel() }
+
+    func writeLabel(_ tape: String) {
+        guard let catalog, let t = try? catalog.tape(tape) else { return }
+        let folders = (try? catalog.topFolders(onTape: tape)) ?? []
+        let url = app.reportsFolder.appendingPathComponent("Tapes").appendingPathComponent("\(TapeName.safeFileName(tape)).pdf")
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+            try TapeLabelPDF.render(.init(tape: tape, generation: t.generation, written: Date(), units: folders.map { ($0.name, $0.bytes) },
+                                          fileCount: t.fileCount, location: t.location), to: url)
+            lastLabel = url
+            say("Label: \(url.lastPathComponent)")
+        } catch { say("Could not write the label: \(error)", .warning) }
+    }
+
+    // MARK: Restore
+
+    func restoreSelected(to destination: URL) {
+        guard let catalog else { return }
+        let rows = results.filter { selected.contains("\($0.tape)\u{1}\($0.path)") }
+        let byTape = Dictionary(grouping: rows, by: \.tape)
+        guard byTape.count == 1, let (tape, files) = byTape.first else {
+            say(byTape.isEmpty ? "Select files to restore." : "Select files from one tape at a time (\(byTape.keys.sorted().joined(separator: ", "))).", .warning)
+            return
+        }
+        guard loadedTape == tape else { say("Insert \(tape), then press Restore again.", .warning); return }
+        let d = driver, drive = settings.drive
+        busy = "Restoring from \(tape)"
+        Task.detached(priority: .userInitiated) {
+            let r = Result { try TapeRestore.restore(paths: files.map(\.path), tape: tape, drive: drive, driver: d, catalog: catalog, destination: destination) }
+            await MainActor.run {
+                self.busy = nil
+                switch r {
+                case .success(let res):
+                    if res.isVerified { self.say("Restored \(res.copy.fileCount) files from \(tape) to \(destination.path), verified against the catalogue") }
+                    else {
+                        self.say("Restore from \(tape) is NOT verified", .error)
+                        for m in res.catalogMismatches.prefix(10) { self.say("✗ \(m) differs from what was archived", .error) }
+                    }
+                case .failure(let e): self.say("Restore failed: \(e)", .error)
+                }
+            }
+        }
+    }
+
+    // MARK: Cockpit
+
+    /// The bridge, when a Cockpit address is set and acceptable: https, or http to this Mac only.
+    var cockpit: CockpitBridge? {
+        guard let u = SecureURL.acceptable(settings.cockpitURL) else { return nil }
+        return CockpitBridge(baseURL: u, token: Keychain.get("cockpit-token"))
+    }
+
+    /// Why the Cockpit address is not used (shown under the field).
+    var cockpitProblem: String? { SecureURL.problem(settings.cockpitURL) }
+
+    func fetchCompositions() {
+        guard let c = cockpit else { return }
+        Task {
+            do { compositions = try await c.compositions(); say("Cockpit: \(compositions.count) composition\(compositions.count == 1 ? "" : "s") ready") }
+            catch { say("Cockpit: \(error)", .warning) }
+        }
+    }
+}

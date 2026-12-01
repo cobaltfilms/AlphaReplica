@@ -1,0 +1,12 @@
+#!/bin/bash
+# The smallest AlphaReplica plugin: copy this folder to
+# ~/Library/Application Support/AlphaReplica/Plugins/<name>/ and replace the two answers.
+case "$1" in
+  probe)  # $2 = clip. Print JSON; every field is optional.
+    echo '{"codec":"Example","width":1920,"height":1080,"fps":24,"frames":240,"timecode":"01:00:00:00","camera":{"camera":"Example cam","iso":"800"}}' ;;
+  still)  # $2 = clip, then --seconds S --max N --out FILE. Write a JPEG/PNG/TIFF at FILE.
+    shift 2; while [ $# -gt 0 ]; do case "$1" in --out) out="$2";; esac; shift 2; done
+    src=$(ls /System/Library/Desktop\ Pictures/*.heic 2>/dev/null | head -1)
+    sips -s format jpeg -Z 480 "$src" --out "$out" >/dev/null 2>&1 || exit 1 ;;
+  *) exit 2 ;;
+esac

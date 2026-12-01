@@ -1,0 +1,243 @@
+import AppKit
+import ReplicaKit
+import ReplicaMHL
+import ReplicaEngine
+import ReplicaMedia
+
+/// `AlphaReplica --selftest`: drives the real model end to end — source,
+/// destinations, Start, queue, engine, certificate, history — on a generated
+/// card in a temporary folder, without touching the user's settings.
+@MainActor
+enum SelfTest {
+    static func run() -> Int32 {
+        _ = NSApplication.shared
+        Notifier.offline = true   // nothing leaves this Mac, and the keychain is not touched
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-selftest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let card = tmp.appendingPathComponent("A001_C007")
+        let raid = tmp.appendingPathComponent("RAID"), nas = tmp.appendingPathComponent("NAS")
+        do {
+            try FileManager.default.createDirectory(at: card.appendingPathComponent("XDROOT/Clip"), withIntermediateDirectories: true)
+            for d in [raid, nas] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+            for i in 1...5 { try Data((0..<(3_000_000 + i)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ i) })
+                .write(to: card.appendingPathComponent("XDROOT/Clip/A001C00\(i)_261201_R3KQ.MXF")) }
+        } catch { print("✗ setup: \(error)"); return 1 }
+
+        var s = AppSettings()
+        s.project = ProjectInfo(name: "Selftest", shootDay: "DAY01", operatorName: "CI")
+        s.preset.algorithms = [.xxh128, .md5]
+        let m = OffloadModel(settings: s, persist: false, journal: try? Journal(url: tmp.appendingPathComponent("journal.sqlite")))
+        m.reportsFolder = tmp.appendingPathComponent("Reports")
+        m.addDestination(raid, kind: .raid)
+        m.addDestination(nas, kind: .nas)
+        m.addSourceFolder(card, mode: .offload)
+        func check(_ ok: Bool, _ what: String) -> Bool { print(ok ? "✓ \(what)" : "✗ \(what)"); return ok }
+        var ok = true
+        ok = check(m.sources.count == 1 && m.sources[0].info.kind == .sony, "card detected as Sony") && ok
+        ok = check(m.sources[0].targets.count == 2, "card linked to both destinations") && ok
+        ok = check(m.pendingSources(.offload).count == 1, "one transfer pending") && ok
+
+        m.startPending(.offload)
+        let deadline = Date().addingTimeInterval(60)
+        while m.jobs.contains(where: \.isActive) && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+
+        let job = m.jobs.first
+        ok = check(job?.state == .sealed, "job sealed (\(job?.state.rawValue ?? "none"))") && ok
+        let rel = "Selftest/DAY01_\(FolderTemplate.format(ShootDate.date(for: Date(), rolloverHour: 4), "yyMMdd"))/CAMERA/A001_C007"
+        for d in [raid, nas] {
+            let dest = d.appendingPathComponent(rel)
+            let v = try? MHLVerifier.verify(root: dest)
+            ok = check(v?.isClean == true && v?.verified.count == 5, "\(d.lastPathComponent)/\(rel) verifies against its MHL") && ok
+        }
+        // Shoot cards get a picture report, built in the background after the seal.
+        wait(m, seconds: 60) { job?.certificate != nil }
+        ok = check(job?.certificate.map { FileManager.default.fileExists(atPath: $0.path) } == true, "certificate PDF written (with picture report)") && ok
+        ok = check(m.history.first?.certificate != nil, "history points at the certificate") && ok
+        ok = check(m.history.first?.sealed == true, "history entry recorded") && ok
+        ok = check(m.isSealed(m.sources[0]) && m.status(of: m.sources[0]).0 == "Sealed", "card shows Sealed") && ok
+        ok = check(m.pendingSources().isEmpty, "nothing left to start") && ok
+        ok = check(job?.certificate?.path.hasPrefix(tmp.path) == true, "certificate stayed in the test folder") && ok
+        ok = automation(tmp: tmp, check: check) && ok
+        ok = tapeFlow(tmp: tmp, check: check) && ok
+        ok = hdeFlow(tmp: tmp, check: check) && ok
+        print(ok ? "selftest passed" : "selftest FAILED")
+        return ok ? 0 : 1
+    }
+
+    static func wait(_ m: OffloadModel, seconds: TimeInterval, until done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+
+    /// Settings migration, COPY mode, drive rule (incremental shuttle) and folder rule.
+    static func automation(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        // 1. A settings.json written by the previous version keeps everything.
+        let old = #"{"destinations":[{"id":"8D2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B10","kind":"shuttle","name":"NAVETTE_01","path":"/Volumes/NAVETTE_01","receivesEveryCard":true}],"nextReportNumber":3,"preset":{"algorithms":["xxh128"],"dayRolloverHour":4,"ejectWhenSealed":false,"folderTemplate":{"pattern":"{project}/{card}"},"name":"Default","rereadSource":false,"verification":"readback","writeCertificate":true},"project":{"cameraLetter":"A","name":"PROJET","nextCounter":1,"operatorName":"","shootDay":"DAY01"}}"#
+        let oldURL = tmp.appendingPathComponent("settings-old.json")
+        try? Data(old.utf8).write(to: oldURL)
+        let migrated = AppSettings.load(from: oldURL)
+        // 1b. An smb://user:password@ share from an earlier version: the password leaves settings.json
+        //     (to a stand-in keychain here), everything else stays; a refused keychain drops it with a message.
+        let withShare = #"{"destinations":[{"id":"8D2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B11","kind":"nas","name":"PROJECTS","path":"/Volumes/PROJECTS","remoteURL":"smb://dit:s3cret@192.0.2.10/PROJECTS"},{"id":"8D2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B12","kind":"raid","name":"RAID","path":"/Volumes/RAID"}],"nextReportNumber":7,"project":{"cameraLetter":"B","name":"PROJET","nextCounter":4,"operatorName":"A. Dupont","shootDay":"DAY02"},"notifications":{"webhookURL":"https://hooks.example.org/legacy"}}"#
+        try? Data(withShare.utf8).write(to: tmp.appendingPathComponent("settings-share.json"))
+        var shared = AppSettings.load(from: tmp.appendingPathComponent("settings-share.json"))
+        var kept: [String: String] = [:]
+        let notes = shared.moveSMBPasswordsToKeychain { kept[$0] = $1; return true }
+        ok = check(shared.destinations[0].remoteURL == "smb://192.0.2.10/PROJECTS" && shared.destinations[0].remoteUser == "dit"
+                   && kept == ["smb:smb://192.0.2.10/projects": "s3cret"] && notes.count == 1 && !notes[0].contains("s3cret")
+                   && shared.destinations[1].path == "/Volumes/RAID" && shared.nextReportNumber == 7 && shared.project.name == "PROJET"
+                   && shared.project.operatorName == "A. Dupont", "an SMB password saved in settings.json moves to the keychain, nothing else changes") && ok
+        var refused = AppSettings.load(from: tmp.appendingPathComponent("settings-share.json"))
+        let dropped = refused.moveSMBPasswordsToKeychain { _, _ in false }
+        let encoded = String(decoding: (try? JSONEncoder().encode(refused)) ?? Data(), as: UTF8.self)
+        ok = check(!encoded.contains("s3cret") && dropped.first?.contains("Connect to the share again") == true,
+                   "a password the keychain refuses is dropped from settings.json, with a message") && ok
+        // 1c. The legacy webhook: an edit moves it to the keychain, clearing it switches it off everywhere.
+        var n = shared.notifications
+        var fakeKeychain: String?
+        n.storeWebhook("https://hooks.example.org/new", store: { fakeKeychain = $0.isEmpty ? nil : $0; return true }, read: { fakeKeychain })
+        ok = check(n.webhookURL.isEmpty && fakeKeychain == "https://hooks.example.org/new", "an edited webhook leaves settings.json for the keychain") && ok
+        n.webhookURL = "https://hooks.example.org/legacy"; fakeKeychain = nil
+        n.storeWebhook("", store: { fakeKeychain = $0.isEmpty ? nil : $0; return true }, read: { fakeKeychain })
+        ok = check(n.webhookURL.isEmpty && fakeKeychain == nil, "clearing the webhook removes it everywhere") && ok
+
+        ok = check(migrated.destinations.first?.name == "NAVETTE_01" && migrated.destinations.first?.kind == .shuttle
+                   && migrated.project.name == "PROJET" && migrated.preset.folderTemplate.pattern == "{project}/{card}"
+                   && migrated.nextReportNumber == 3 && migrated.preset.dataTemplate.pattern == "{card}" && migrated.rules.isEmpty,
+                   "previous settings.json migrates without losing anything") && ok
+
+        // 2. COPY mode + a drive rule on a "shuttle".
+        let shuttle = tmp.appendingPathComponent("NAVETTE_TEST")
+        let nas = tmp.appendingPathComponent("NAS2")
+        try? FileManager.default.createDirectory(at: shuttle.appendingPathComponent("PROJET/SCENARIO"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: nas, withIntermediateDirectories: true)
+        try? Data(repeating: 7, count: 2_000_000).write(to: shuttle.appendingPathComponent("PROJET/rush1.mov"))
+        try? Data("script".utf8).write(to: shuttle.appendingPathComponent("PROJET/SCENARIO/v12.txt"))
+        var s = AppSettings()
+        s.project.name = "Selftest"
+        let m = OffloadModel(settings: s, persist: false, journal: try? Journal(url: tmp.appendingPathComponent("journal2.sqlite")))
+        m.reportsFolder = tmp.appendingPathComponent("Reports2")
+        guard let d = m.addDestination(nas, kind: .nas) else { return check(false, "destination added") }
+        // COPY: a source added by hand goes to every destination, so Start works straight away.
+        let reports = tmp.appendingPathComponent("RAPPORTS")
+        try? FileManager.default.createDirectory(at: reports, withIntermediateDirectories: true)
+        try? Data("x".utf8).write(to: reports.appendingPathComponent("a.txt"))
+        m.addSourceFolder(reports, mode: .copy)
+        ok = check(m.sources.first { $0.url == reports }?.targets == [d.id] && m.pendingSources(.copy).count == 1,
+                   "a COPY source is linked to the destinations and can start") && ok
+        if let r = m.sources.first(where: { $0.url == reports }) { m.removeSource(r) }
+        m.saveRule(WatchRule(name: "Navettes", trigger: .volumeName("NAVETTE*"), destinationIDs: [d.id]))
+        let vol = MountedVolume(url: shuttle, name: "NAVETTE_TEST", total: 4_000_000_000_000, available: 1, isRemovable: false,
+                                isEjectable: false, isInternal: false, isNetwork: false, format: "APFS")
+        let info = CardDetector.detect(root: shuttle, volumeName: vol.name)
+        ok = check(info.media == .data, "a working drive is detected as a drive, not a card") && ok
+        m.volumeDetected(vol, info: info, justMounted: true)
+        wait(m, seconds: 30) { !m.jobs.contains(where: \.isActive) }
+        let job = m.jobs.first
+        ok = check(job?.mode == .copy && job?.state == .sealed, "drive rule started a COPY job on mount and sealed it") && ok
+        let copied = nas.appendingPathComponent("NAVETTE_TEST/PROJET/rush1.mov")
+        ok = check(FileManager.default.fileExists(atPath: copied.path), "COPY lands as it is: NAS2/NAVETTE_TEST/PROJET/…") && ok
+        ok = check(job?.spec.options.incremental == true, "drive rule copies incrementally") && ok
+
+        // The shuttle comes back with one more file: only that one is copied.
+        try? Data(repeating: 9, count: 500_000).write(to: shuttle.appendingPathComponent("PROJET/rush2.mov"))
+        m.removeSource(m.sources.first!)
+        m.volumeDetected(vol, info: info, justMounted: true)
+        wait(m, seconds: 30) { !m.jobs.contains(where: \.isActive) }
+        let second = m.jobs.first?.result
+        ok = check(m.jobs.first?.state == .sealed && second?.destinations.first?.unchanged == 2, "second plug-in only adds the new file") && ok
+
+        // 3. A folder rule: copies once the folder stops changing.
+        let drop = tmp.appendingPathComponent("EXPORTS")
+        try? FileManager.default.createDirectory(at: drop, withIntermediateDirectories: true)
+        try? Data(repeating: 1, count: 300_000).write(to: drop.appendingPathComponent("master.mov"))
+        let before = m.jobs.count
+        m.saveRule(WatchRule(name: "Exports", trigger: .folder(path: drop.path, settleSeconds: 5), destinationIDs: [d.id]))
+        wait(m, seconds: 40) { m.jobs.count > before && !m.jobs.contains(where: \.isActive) }
+        ok = check(m.jobs.count > before && m.jobs.first?.state == .sealed
+                   && FileManager.default.fileExists(atPath: nas.appendingPathComponent("EXPORTS/master.mov").path),
+                   "folder rule copied the folder once it settled") && ok
+        return ok
+    }
+
+    /// TAPE through the real TapeModel on a simulated library: plan, format a blank tape, write, verify, catalogue, label, restore.
+    static func tapeFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        var s = AppSettings()
+        s.tape.driver = "simulated"
+        s.tape.simulatedLibrary = tmp.appendingPathComponent("library").path
+        s.tape.newTapePrefix = "ARCLTO8_"
+        s.tape.padDigits = 3
+        s.tape.exportFolder = tmp.appendingPathComponent("Export").path
+        let m = OffloadModel(settings: s, persist: false, journal: nil)
+        m.reportsFolder = tmp.appendingPathComponent("Reports3")
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"))
+        let film = tmp.appendingPathComponent("RAID/ProjetExemple")
+        try? FileManager.default.createDirectory(at: film.appendingPathComponent("MASTER"), withIntermediateDirectories: true)
+        for i in 0..<3 { try? Data(repeating: UInt8(i + 1), count: 400_000).write(to: film.appendingPathComponent("MASTER/reel\(i).mov")) }
+        t.addUnit(film)
+        wait(m, seconds: 10) { t.units.first?.bytes ?? 0 > 0 }
+        t.simulatedLoad = nil
+        t.refreshDrive()
+        wait(m, seconds: 10) { t.driveStatus.hasPrefix("Blank") }
+        ok = check(t.plan.assignments.first?.tape == "ARCLTO8_001" && t.writableNow != nil, "plan puts the film on new tape ARCLTO8_001 (blank in drive)") && ok
+        t.write()
+        wait(m, seconds: 60) { t.busy == nil && t.log.contains { $0.text.contains("sealed") || $0.level == .error } }
+        ok = check(t.tapes.first?.name == "ARCLTO8_001" && t.tapes.first?.fileCount == 3, "tape written, verified and catalogued (3 files)") && ok
+        ok = check(t.lastLabel.map { FileManager.default.fileExists(atPath: $0.path) } == true, "tape label PDF written") && ok
+        wait(m, seconds: 5) { FileManager.default.fileExists(atPath: tmp.appendingPathComponent("Export/tapes/ARCLTO8_001.jsonl").path) }
+        ok = check(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("Export/tapes/ARCLTO8_001.jsonl").path), "catalogue exported for Cockpit") && ok
+        t.query = "reel1"
+        t.search()
+        t.selected = Set(t.results.map { "\($0.tape)\u{1}\($0.path)" })
+        let back = tmp.appendingPathComponent("RESTORED")
+        t.restoreSelected(to: back)
+        wait(m, seconds: 30) { t.busy == nil && t.log.last.map { $0.text.contains("Restored") || $0.level == .error } == true }
+        ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("ProjetExemple/MASTER/reel1.mov").path)
+                   && t.log.last?.text.contains("verified against the catalogue") == true, "restore from tape verified against the catalogue") && ok
+        if !ok { for l in t.log { print("   log: \(l.text)") } }
+        return ok
+    }
+
+    /// ARRIRAW card sealed on RAID + NAS → Create HDE (a stand-in transcoder) → HDE copied and sealed on the NAS.
+    static func hdeFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fake = tmp.appendingPathComponent("arrirawhde")
+        try? """
+        #!/bin/bash
+        in=""; out=""; rep=""; prev=""
+        for a in "$@"; do case "$prev" in -i) in="$a";; -o) out="$a";; -r) rep="$a";; esac; prev="$a"; done
+        for f in "$in"/*_a*.mxf; do b=$(basename "$f"); head -c 600 "$f" > "$out/${b/_a/_h}"; echo "encoded ${b/_a/_h}"; done
+        echo '{}' > "$rep"
+        """.write(to: fake, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        ARRIHDE.override = fake
+        defer { ARRIHDE.override = nil }
+
+        let card = tmp.appendingPathComponent("A_0007_1Q2X")
+        try? FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        for i in 1...2 { try? Data(repeating: UInt8(i), count: 1000).write(to: card.appendingPathComponent("A_0007C00\(i)_261201_101500_a1Q2X.mxf")) }
+        let raid = tmp.appendingPathComponent("RAID4"), nas = tmp.appendingPathComponent("NAS4")
+        for d in [raid, nas] { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        var s = AppSettings(); s.project.name = "HDE"; s.preset.pictureReport = false
+        let m = OffloadModel(settings: s, persist: false, journal: nil)
+        m.reportsFolder = tmp.appendingPathComponent("Reports4")
+        m.addDestination(raid, kind: .raid); m.addDestination(nas, kind: .nas)
+        m.addSourceFolder(card, mode: .offload)
+        m.startPending(.offload)
+        wait(m, seconds: 30) { !m.jobs.contains(where: \.isActive) }
+        guard let job = m.jobs.first, job.state == .sealed else { return check(false, "ARRIRAW card sealed") }
+        ok = check(m.canCreateHDE(job), "a sealed ARRIRAW card offers Create HDE") && ok
+        m.createHDE(job)
+        wait(m, seconds: 60) { job.hde == "done" && !m.jobs.contains(where: \.isActive) && m.jobs.count == 2 }
+        let hdeJob = m.jobs.first
+        ok = check(job.hde == "done" && hdeJob?.label == "A_0007_1Q2X_HDE" && hdeJob?.state == .sealed, "HDE encoded once and copied, sealed, to the NAS") && ok
+        let onNas = nas.appendingPathComponent("HDE/DAY01_\(FolderTemplate.format(ShootDate.date(for: Date(), rolloverHour: 4), "yyMMdd"))/CAMERA/A_0007_1Q2X_HDE/A_0007C001_261201_101500_h1Q2X.mxf")
+        ok = check(FileManager.default.fileExists(atPath: onNas.path), "HDE clip on the NAS next to the ARRIRAW card") && ok
+        ok = check(FileManager.default.fileExists(atPath: raid.appendingPathComponent("HDE/DAY01_\(FolderTemplate.format(ShootDate.date(for: Date(), rolloverHour: 4), "yyMMdd"))/CAMERA/A_0007_1Q2X/A_0007C001_261201_101500_a1Q2X.mxf").path),
+                   "ARRIRAW originals kept") && ok
+        ok = check(!m.canCreateHDE(job), "HDE is never encoded twice") && ok
+        return ok
+    }
+}

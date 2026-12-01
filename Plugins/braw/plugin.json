@@ -1,0 +1,1 @@
+{ "id": "braw", "name": "Blackmagic RAW", "extensions": ["braw"], "executable": "braw-replica", "protocol": 1 }

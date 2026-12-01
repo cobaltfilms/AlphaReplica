@@ -1,0 +1,22 @@
+import AppKit
+import SwiftUI
+
+// `AlphaReplica --snapshot out.png [--history] [--size 1440x880]` renders the
+// window with demo data to a PNG and exits — how the UI is checked without
+// clicking through it. Anything else launches the app.
+let args = CommandLine.arguments
+if let i = args.firstIndex(of: "--snapshot-browser"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderBrowser(to: URL(fileURLWithPath: args[i + 1])) }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+    MainActor.assumeIsolated {
+        Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,
+                     size: Snapshot.size(from: args))
+    }
+    exit(0)
+}
+if args.contains("--selftest") {
+    exit(MainActor.assumeIsolated { SelfTest.run() })
+}
+AlphaReplicaApp.main()

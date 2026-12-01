@@ -1,0 +1,451 @@
+<title>AlphaReplica Interface</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: one dark neutral room (the Alpha "console" language), three 1:1 window mockups scaled to fit, notes between them.
+   Single-theme by choice: the suite is dark-only. AlphaReplica's accent is violet; DCP owns cyan, SUB owns amber. */
+:root{color-scheme:dark;
+  --bg:#0D0D0D;--fg:#E2E2E2;--fg2:#9A9A9A;--fg3:#6B6B6B;--line:#262626;
+  --a:#A48CFF;--a-ink:#150C2E;
+  --ui:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,monospace;
+  --disp:"Bodoni Moda","Didot",Georgia,serif;
+  --paper:#F7F6F3;--ink:#1B1B1B;--ink2:#5E5E5E;--rule:#D9D7D2}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:15px/1.6 var(--ui);margin:0}
+.pg{max-width:1500px;margin:0 auto;padding-block:34px 80px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:56px}
+.pg>header,.pg>section{display:flex;flex-direction:column;gap:14px;min-width:0}
+.pg p,.pg h1,.pg h2,.pg h3,.pg ul{margin:0}
+.pg p{max-width:74ch}
+h1{font:600 clamp(32px,4.8vw,52px)/1.05 var(--disp);letter-spacing:-.01em;text-wrap:balance}
+h2{font:600 22px/1.2 var(--ui);letter-spacing:-.01em;text-wrap:balance}
+.eb{font:500 12px/1.4 var(--mono);color:var(--fg3);letter-spacing:.03em}
+.lede{font-size:17px;color:var(--fg2)}
+.prin{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0 32px;border-top:1px solid var(--line)}
+.prin div{padding:14px 0;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:5px;min-width:0}
+.prin b{font-size:14.5px}.prin span{font-size:13.5px;color:var(--fg2)}
+.cap{font-size:13px;color:var(--fg3);max-width:110ch}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px 36px}
+.cols ul{padding:0;list-style:none;display:flex;flex-direction:column;border-top:1px solid var(--line)}
+.cols li{padding:9px 0;border-bottom:1px solid var(--line);font-size:13.5px;color:var(--fg2)}
+.cols li b{color:var(--fg);font-weight:600}
+.cols h3{font:600 12px/1.3 var(--ui);letter-spacing:.08em;text-transform:uppercase;color:var(--fg2);margin-bottom:8px}
+.fit{width:100%;overflow:hidden;border-radius:12px}
+.fit>.scaler{transform-origin:0 0}
+.pal{display:flex;flex-wrap:wrap;gap:8px 16px}
+.pal i{display:inline-flex;align-items:center;gap:7px;font:400 11.5px/1 var(--mono);font-style:normal;color:var(--fg2)}
+.pal i::before{content:"";width:22px;height:22px;border-radius:4px;background:var(--c);border:1px solid #333}
+:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+
+/* ============================ the app ============================ */
+.k{--b0:#080808;--b1:#131313;--b2:#1A1A1A;--b3:#212121;--b4:#2A2A2A;--ln:#0A0A0A;--hl:rgba(255,255,255,.045);
+  --t1:#E8E8E8;--t2:#A2A2A2;--t3:#6E6E6E;--ok:#3BD671;--wr:#FFB224;--er:#FF5247;
+  --raid:#4A9EEB;--nas:#33C2C2;--lto:#F0943D;--shut:#B582ED;
+  width:1440px;background:var(--b1);color:var(--t1);font:12px/1.3 var(--ui);font-variant-numeric:tabular-nums;border:1px solid #2C2C2C;border-radius:11px;overflow:hidden;
+  box-shadow:0 30px 80px rgba(0,0,0,.55);user-select:none;-webkit-user-select:none}
+.k *{box-sizing:border-box}
+.k .m{font-family:var(--mono)}
+.k-top{height:44px;display:flex;align-items:center;gap:12px;padding:0 14px;background:linear-gradient(#252525,#1D1D1D);border-bottom:1px solid var(--ln);box-shadow:inset 0 1px 0 rgba(255,255,255,.06);white-space:nowrap}
+.k-dots{display:inline-flex;gap:8px;margin-right:6px}.k-dots i{width:12px;height:12px;border-radius:50%;background:#FF5F57}
+.k-dots i:nth-child(2){background:#FEBC2E}.k-dots i:nth-child(3){background:#28C840}
+.k-name{font-weight:600;font-size:13px}
+.k-chip{font:500 10px/1 var(--mono);padding:4px 6px;border-radius:4px;background:#2C2C2C;color:var(--t2);box-shadow:inset 0 1px 0 var(--hl)}
+.k-chip.a{color:var(--a);background:color-mix(in srgb,var(--a) 14%,#1D1D1D)}
+.k-sp{flex:1}
+.k-ws{display:inline-flex;height:44px;align-items:stretch;gap:2px}
+.k-ws span{display:inline-flex;align-items:center;padding:0 14px;font:600 10.5px/1 var(--ui);letter-spacing:.09em;color:var(--t3);position:relative}
+.k-ws .on{color:var(--t1)}.k-ws .on::after{content:"";position:absolute;left:10px;right:10px;bottom:0;height:2px;background:var(--a);border-radius:2px 2px 0 0}
+.k-qc{display:inline-flex;align-items:center;gap:10px;padding:0 10px;height:28px;border-radius:6px;background:#141414;border:1px solid #2E2E2E;box-shadow:inset 0 1px 3px rgba(0,0,0,.6)}
+.k-qc u{text-decoration:none;display:inline-flex;align-items:center;gap:4px;font:600 9px/1 var(--ui);letter-spacing:.07em;color:var(--t3)}
+.k-qc u::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 6px color-mix(in srgb,var(--ok) 70%,transparent)}
+.k-qc u.w{color:var(--wr)}.k-qc u.w::before{background:var(--wr);border-radius:1px;transform:rotate(45deg)}
+.k-qc b{font:600 10.5px/1 var(--ui);letter-spacing:.05em;padding-left:10px;border-left:1px solid #2E2E2E;color:var(--ok)}
+.k-btn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 11px;border-radius:5px;background:linear-gradient(#333,#2A2A2A);box-shadow:inset 0 1px 0 rgba(255,255,255,.07),0 0 0 1px #111;font-size:11.5px;color:var(--t1)}
+.k-btn.p{background:var(--a);color:var(--a-ink);font-weight:600;box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 0 0 1px #111}
+.k-btn.sm{height:22px;padding:0 8px;font-size:11px}
+.k-body{display:grid;gap:1px;background:var(--ln)}
+.k-pan{background:var(--b2);display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.k-hd{height:28px;flex:none;display:flex;align-items:center;gap:14px;padding:0 12px;background:var(--b3);border-bottom:1px solid var(--ln);box-shadow:inset 0 1px 0 var(--hl);white-space:nowrap}
+.k-hd span{font:600 10px/1 var(--ui);letter-spacing:.09em;color:var(--t3);position:relative;height:28px;display:inline-flex;align-items:center}
+.k-hd .on{color:var(--t1)}.k-hd .on::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--a)}
+.k-hd em{font:400 10px/1 var(--mono);font-style:normal;color:var(--t3);margin-left:auto}
+.k-sec{font:600 9.5px/1 var(--ui);letter-spacing:.09em;color:var(--t3);padding:14px 12px 7px;display:flex;justify-content:space-between;flex:none}
+.k-sec em{font:400 9.5px/1 var(--mono);font-style:normal;letter-spacing:0}
+.k-stat{height:24px;display:flex;align-items:center;gap:16px;padding:0 12px;background:#171717;border-top:1px solid var(--ln);font-size:10.5px;color:var(--t3);white-space:nowrap;overflow:hidden}
+.k-stat b{color:var(--t2);font-weight:500}.k-stat .r{margin-left:auto}
+
+/* source / destination cards: the Hedge idea, a physical thing you drag */
+.card{margin:0 10px 8px;border-radius:8px;background:var(--b3);box-shadow:inset 0 1px 0 var(--hl),0 0 0 1px #0E0E0E;padding:10px 11px;display:flex;flex-direction:column;gap:7px;position:relative}
+.card.sel{box-shadow:inset 0 1px 0 var(--hl),0 0 0 1.5px var(--a)}
+.card .r1{display:flex;align-items:center;gap:8px}
+.card .ic{width:26px;height:26px;border-radius:6px;display:grid;place-items:center;background:#2C2C2C;flex:none}
+.card .ic svg{width:15px;height:15px;stroke:var(--t2);fill:none;stroke-width:1.6}
+.card .nm{font-weight:600;font-size:12.5px}
+.card .sub{font-size:10.5px;color:var(--t3)}
+.card .tg{margin-left:auto;display:flex;gap:4px}
+.card .meta{display:flex;justify-content:space-between;font:400 10.5px/1 var(--mono);color:var(--t2)}
+.cap-bar{height:4px;border-radius:2px;background:#111;overflow:hidden;display:flex}
+.cap-bar i{display:block;height:100%}
+.pill{font:600 9px/1 var(--ui);letter-spacing:.06em;padding:3px 5px;border-radius:3px;background:#2C2C2C;color:var(--t2)}
+.pill.watch{background:color-mix(in srgb,var(--a) 18%,#1D1D1D);color:var(--a)}
+.pill.ok{background:color-mix(in srgb,var(--ok) 15%,#1D1D1D);color:var(--ok)}
+.pill.wr{background:color-mix(in srgb,var(--wr) 15%,#1D1D1D);color:var(--wr)}
+.drop{margin:2px 10px 10px;border:1px dashed #333;border-radius:8px;height:44px;display:grid;place-items:center;color:var(--t3);font-size:11px}
+.sw{width:8px;height:8px;border-radius:2px;flex:none}
+
+/* transfer jobs */
+.job{border-bottom:1px solid var(--ln);padding:12px 14px;display:flex;flex-direction:column;gap:9px;background:var(--b2)}
+.job.sel{background:color-mix(in srgb,var(--a) 5%,var(--b2))}
+.job .hd{display:flex;align-items:center;gap:10px}
+.job .ttl{font-weight:600;font-size:13px}
+.job .ph{font:600 9.5px/1 var(--ui);letter-spacing:.08em;color:var(--t3)}
+.job .ph.run{color:var(--a)}
+.job .ph.ok{color:var(--ok)}
+.lane{display:grid;grid-template-columns:150px 1fr 92px 110px 70px;align-items:center;gap:12px;font-size:11px}
+.lane .d{display:flex;align-items:center;gap:7px;color:var(--t2);white-space:nowrap;overflow:hidden}
+.prog{height:6px;border-radius:3px;background:#0F0F0F;box-shadow:inset 0 1px 2px rgba(0,0,0,.7);position:relative;overflow:hidden}
+.prog i{position:absolute;left:0;top:0;bottom:0;border-radius:3px}
+.prog i.v{background:repeating-linear-gradient(-45deg,color-mix(in srgb,var(--ok) 85%,#000) 0 5px,var(--ok) 5px 10px)}
+.lane .n{font-family:var(--mono);color:var(--t2);text-align:right}
+.lane .st{font:600 9.5px/1 var(--ui);letter-spacing:.07em;color:var(--t3);text-align:right}
+.seal{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:6px;background:color-mix(in srgb,var(--ok) 7%,#161616);border:1px solid color-mix(in srgb,var(--ok) 22%,#222);font-size:11px;color:var(--t2)}
+.seal b{color:var(--ok);font-weight:600;letter-spacing:.03em}
+
+/* clip strip */
+.clips{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;padding:4px 14px 14px}
+.clip{display:flex;flex-direction:column;gap:5px;min-width:0}
+.thumb{aspect-ratio:16/9;border-radius:4px;position:relative;overflow:hidden;box-shadow:0 0 0 1px #0A0A0A}
+.thumb::after{content:"";position:absolute;inset:0;background:radial-gradient(120% 90% at 50% 40%,transparent 50%,rgba(0,0,0,.55))}
+.thumb .tc{position:absolute;left:4px;bottom:4px;z-index:1;font:500 9px/1 var(--mono);color:#fff;background:rgba(0,0,0,.55);padding:2px 3px;border-radius:2px}
+.thumb .ck{position:absolute;right:4px;top:4px;z-index:1;width:12px;height:12px;border-radius:50%;background:var(--ok);display:grid;place-items:center}
+.thumb .ck::before{content:"";width:5px;height:3px;border-left:1.5px solid #062;border-bottom:1.5px solid #062;transform:rotate(-45deg) translate(1px,-1px)}
+.clip .cn{font:500 10.5px/1.2 var(--mono);color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.clip .cm{font-size:10px;color:var(--t3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* inspector rows */
+.row{display:flex;justify-content:space-between;align-items:center;padding:0 12px;height:26px;font-size:11.5px;color:var(--t2);gap:10px}
+.row b{color:var(--t1);font-weight:500;font-family:var(--mono);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tok{margin:0 12px;padding:8px 10px;border-radius:6px;background:#121212;border:1px solid #2A2A2A;font:400 11px/1.6 var(--mono);color:var(--t2)}
+.tok s{text-decoration:none;color:var(--a);background:color-mix(in srgb,var(--a) 12%,transparent);padding:1px 4px;border-radius:3px}
+.tok .out{display:block;color:var(--t3);font-size:10.5px;margin-top:4px;border-top:1px solid #222;padding-top:5px}
+.seg{display:flex;margin:0 12px;border-radius:6px;background:#121212;border:1px solid #2A2A2A;padding:2px;gap:2px}
+.seg span{flex:1;text-align:center;font-size:10.5px;padding:5px 0;border-radius:4px;color:var(--t3)}
+.seg .on{background:var(--b4);color:var(--t1);box-shadow:inset 0 1px 0 var(--hl)}
+.chk{display:flex;align-items:center;gap:8px;padding:0 12px;height:24px;font-size:11.5px;color:var(--t2)}
+.chk i{width:13px;height:13px;border-radius:3px;background:var(--a);display:grid;place-items:center;flex:none}
+.chk i::before{content:"";width:6px;height:3px;border-left:1.6px solid var(--a-ink);border-bottom:1.6px solid var(--a-ink);transform:rotate(-45deg) translate(1px,-1px)}
+.chk i.off{background:#2A2A2A;box-shadow:inset 0 0 0 1px #3A3A3A}.chk i.off::before{display:none}
+
+/* tape */
+.tapes{display:flex;flex-direction:column}
+.tp{display:grid;grid-template-columns:22px 110px 1fr 90px 80px;align-items:center;gap:10px;height:34px;padding:0 12px;border-bottom:1px solid var(--ln);font-size:11.5px}
+.tp .lbl{font-family:var(--mono);font-weight:600}
+.tp.sel{background:color-mix(in srgb,var(--lto) 7%,var(--b2))}
+.span-plan{margin:0 14px;display:flex;gap:3px;height:40px}
+.span-plan div{border-radius:4px;display:flex;flex-direction:column;justify-content:center;padding:0 8px;font:500 10px/1.3 var(--mono);color:#160A00;overflow:hidden;white-space:nowrap}
+.tree{font:400 11.5px/1 var(--mono);color:var(--t2)}
+.tree div{height:24px;display:flex;align-items:center;gap:8px;padding:0 12px;white-space:nowrap}
+.tree .l1{padding-left:28px}.tree .l2{padding-left:46px}
+.tree em{font-style:normal;color:var(--t3);margin-left:auto}
+.search{margin:10px 12px;height:28px;border-radius:6px;background:#121212;border:1px solid #2A2A2A;display:flex;align-items:center;gap:8px;padding:0 9px;color:var(--t2);font-size:11.5px}
+
+/* paper report */
+.paper{width:1240px;background:var(--paper);color:var(--ink);font:11px/1.35 var(--ui);font-variant-numeric:tabular-nums;border-radius:4px;box-shadow:0 30px 80px rgba(0,0,0,.55);padding:42px 46px 30px;display:flex;flex-direction:column;gap:18px}
+.paper .m{font-family:var(--mono)}
+.ph1{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--ink);padding-bottom:12px}
+.ph1 h4{margin:0;font:600 26px/1 var(--disp);letter-spacing:-.01em}
+.ph1 .k2{font:600 9.5px/1 var(--ui);letter-spacing:.12em;color:var(--ink2);margin-bottom:6px}
+.facts{display:grid;grid-template-columns:repeat(6,1fr);border:1px solid var(--rule);border-radius:3px}
+.facts div{padding:8px 10px;border-right:1px solid var(--rule);display:flex;flex-direction:column;gap:4px}
+.facts div:last-child{border:0}
+.facts span{font:600 8.5px/1 var(--ui);letter-spacing:.1em;color:var(--ink2)}
+.facts b{font:500 11.5px/1.2 var(--mono)}
+.verdict{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:3px;background:#E7F4EA;border:1px solid #B9DEC2;font-size:11.5px}
+.verdict b{color:#13692E;letter-spacing:.04em}
+.ptable{width:100%;border-collapse:collapse}
+.ptable th{font:600 8.5px/1 var(--ui);letter-spacing:.1em;color:var(--ink2);text-align:left;padding:6px 6px;border-bottom:1px solid var(--ink)}
+.ptable td{padding:7px 6px;border-bottom:1px solid var(--rule);vertical-align:middle;font-size:10.5px}
+.ptable td.m{font-size:10px}
+.trio{display:flex;gap:3px}
+.trio i{width:92px;aspect-ratio:16/9;border-radius:2px;display:block}
+.pfoot{display:flex;justify-content:space-between;font-size:9.5px;color:var(--ink2);border-top:1px solid var(--rule);padding-top:10px}
+</style>
+
+<div class="pg">
+<header>
+  <div class="eb">ALPHA SUITE · AlphaReplica · interface proposal v0.1 · 1 Dec 2026</div>
+  <h1>AlphaReplica</h1>
+  <p class="lede">Verified offload for set and post. Plug in a card, drag it onto the drives it should live on, press one button. Every byte is hashed, read back and sealed into an ASC MHL, and the card leaves the room with a signed copy certificate and a picture report.</p>
+  <div class="prin">
+    <div><b>Cards are objects</b><span>Sources and destinations are cards you drag onto each other, as in Hedge. No tree of options before the first copy.</span></div>
+    <div><b>One verdict per card</b><span>A card is either sealed (every file verified on every destination) or it is not. Ejecting an unsealed card asks first.</span></div>
+    <div><b>Colour means destination kind</b><span>RAID blue, NAS teal, LTO orange, shuttle violet. Same hue on the card, the progress lane and the report. Green, amber and red mean verdicts only.</span></div>
+    <div><b>Alpha console language</b><span>Same chrome as AlphaDCP and AlphaSUB: workspace tabs, LED status strip, uppercase section labels, monospaced numbers. Violet is Replica's accent.</span></div>
+  </div>
+</header>
+
+<section>
+  <h2>Offload</h2>
+  <p class="cap">The default workspace. Sources on the left, destinations on the right, transfers in the middle. Dragging the A012 card onto RAID_A, NAS and LTO created the first job. NAVETTE_03 is a watched shuttle drive: it was plugged in at 17:42 and copied on its own by the rule shown on its card.</p>
+  <div class="fit"><div class="scaler">
+  <div class="k">
+    <div class="k-top">
+      <span class="k-dots"><i></i><i></i><i></i></span>
+      <span class="k-name">Projet Exemple</span>
+      <span class="k-chip a">DAY 04</span>
+      <span class="k-chip">xxh128 · MD5</span>
+      <span class="k-chip">ASC MHL v2</span>
+      <span class="k-sp"></span>
+      <span class="k-ws"><span class="on">OFFLOAD</span><span>REPORTS</span><span>TAPE</span><span>HISTORY</span></span>
+      <span class="k-sp"></span>
+      <span class="k-qc"><u>RAID</u><u>NAS</u><u>LTO</u><u class="w">WATCH 1</u><b>3 SEALED</b></span>
+      <span class="k-btn p"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 1.5v9l7-4.5z" fill="currentColor"/></svg>Start 2 transfers</span>
+    </div>
+    <div class="k-body" style="grid-template-columns:300px 1fr 330px;height:820px">
+      <!-- SOURCES -->
+      <div class="k-pan">
+        <div class="k-hd"><span class="on">SOURCES</span><span>FOLDERS</span><em>4 mounted</em></div>
+        <div class="k-sec">CAMERA CARDS <em>2</em></div>
+        <div class="card sel">
+          <div class="r1"><span class="ic"><svg viewBox="0 0 16 16"><rect x="3" y="1.5" width="10" height="13" rx="1.5"/><path d="M5.5 4h5M5.5 6h5"/></svg></span>
+            <div><div class="nm">A012_SXS</div><div class="sub">Sony SxS PRO X · VENICE 2</div></div>
+            <span class="tg"><span class="pill wr">COPYING</span></span></div>
+          <div class="meta"><span>42 clips · X-OCN XT</span><span>96.4 / 128 GB</span></div>
+          <div class="cap-bar"><i style="width:75%;background:#5A5A5A"></i></div>
+        </div>
+        <div class="card">
+          <div class="r1"><span class="ic"><svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M4.5 6h3M4.5 8.5h5"/></svg></span>
+            <div><div class="nm">B007_C003</div><div class="sub">CFexpress B · ALEXA 35</div></div>
+            <span class="tg"><span class="pill">READY</span></span></div>
+          <div class="meta"><span>18 clips · ARRIRAW</span><span>412.0 / 1024 GB</span></div>
+          <div class="cap-bar"><i style="width:40%;background:#5A5A5A"></i></div>
+        </div>
+        <div class="k-sec">SOUND <em>1</em></div>
+        <div class="card">
+          <div class="r1"><span class="ic"><svg viewBox="0 0 16 16"><path d="M3 10V6M6 12V4M9 11V5M12 9V7"/></svg></span>
+            <div><div class="nm">F8N_DAY04</div><div class="sub">SD · Zoom F8n Pro</div></div>
+            <span class="tg"><span class="pill ok">SEALED</span></span></div>
+          <div class="meta"><span>64 WAV · 48k 24-bit</span><span>11.2 GB</span></div>
+        </div>
+        <div class="k-sec">WATCHED DRIVES <em>1</em></div>
+        <div class="card">
+          <div class="r1"><span class="ic"><svg viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8" rx="2"/><circle cx="11.5" cy="8" r=".8" fill="currentColor"/></svg></span>
+            <div><div class="nm">NAVETTE_03</div><div class="sub">Samsung T9 · 2 TB</div></div>
+            <span class="tg"><span class="pill watch">WATCH</span></span></div>
+          <div class="meta"><span>auto → RAID_A + NAS</span><span>1.31 TB</span></div>
+          <div class="meta" style="color:var(--t3)"><span>plugged 17:42 · new files only</span><span>job 3</span></div>
+        </div>
+        <div class="drop">Drop a card, a folder or an SMB share</div>
+      </div>
+
+      <!-- TRANSFERS -->
+      <div class="k-pan">
+        <div class="k-hd"><span class="on">TRANSFERS</span><span>QUEUE</span><em>2 running · 1 done today</em></div>
+        <div class="job sel">
+          <div class="hd"><span class="ttl">A012_SXS</span><span class="m" style="color:var(--t3);font-size:11px">96.4 GB · 1 284 files</span><span class="k-sp"></span><span class="ph run">COPY + HASH · 00:01:48 LEFT</span></div>
+          <div class="lane"><span class="d"><i class="sw" style="background:var(--raid)"></i>RAID_A</span><span class="prog"><i style="width:68%;background:var(--raid)"></i></span><span class="n">1.21 GB/s</span><span class="n">65.6 / 96.4 GB</span><span class="st" style="color:var(--raid)">COPY</span></div>
+          <div class="lane"><span class="d"><i class="sw" style="background:var(--nas)"></i>NAS · rushes</span><span class="prog"><i style="width:41%;background:var(--nas)"></i></span><span class="n">612 MB/s</span><span class="n">39.5 / 96.4 GB</span><span class="st" style="color:var(--nas)">COPY</span></div>
+          <div class="lane"><span class="d"><i class="sw" style="background:var(--lto)"></i>LTO · ARCLTO8_117</span><span class="prog"><i style="width:0%"></i></span><span class="n">—</span><span class="n">from RAID_A</span><span class="st">19:00</span></div>
+        </div>
+        <div class="job">
+          <div class="hd"><span class="ttl">NAVETTE_03</span><span class="pill watch">AUTO</span><span class="m" style="color:var(--t3);font-size:11px">214 GB new · 3 902 files</span><span class="k-sp"></span><span class="ph run">VERIFY · READ-BACK</span></div>
+          <div class="lane"><span class="d"><i class="sw" style="background:var(--raid)"></i>RAID_A</span><span class="prog"><i class="v" style="width:83%"></i></span><span class="n">2.40 GB/s</span><span class="n">177.6 / 214 GB</span><span class="st" style="color:var(--ok)">VERIFY</span></div>
+          <div class="lane"><span class="d"><i class="sw" style="background:var(--nas)"></i>NAS · rushes</span><span class="prog"><i class="v" style="width:52%"></i></span><span class="n">880 MB/s</span><span class="n">111.3 / 214 GB</span><span class="st" style="color:var(--ok)">VERIFY</span></div>
+        </div>
+        <div class="job">
+          <div class="hd"><span class="ttl">F8N_DAY04</span><span class="m" style="color:var(--t3);font-size:11px">11.2 GB · 64 files</span><span class="k-sp"></span><span class="ph ok">SEALED 16:58</span></div>
+          <div class="seal"><b>VERIFIED</b><span>64 files on 2 destinations · xxh128 + MD5 · source re-read · ascmhl/0004_F8N_DAY04_2026-12-01_165804Z.mhl</span><span class="k-sp"></span><span class="k-btn sm">Certificate</span><span class="k-btn sm">Eject</span></div>
+        </div>
+        <div class="k-hd" style="margin-top:auto;border-top:1px solid var(--ln)"><span class="on">CLIPS</span><span>FILES</span><span>LOG</span><em>A012_SXS · 42 clips · 6 shown</em></div>
+        <div class="k-sec" style="padding-top:12px">VERIFIED ON RAID_A <em>28 / 42</em></div>
+        <div class="clips">
+          <div class="clip"><div class="thumb" style="background:linear-gradient(160deg,#3b4a5c,#9a8466 60%,#2a2219)"><span class="tc">14:02:11:04</span><span class="ck"></span></div><div class="cn">A012C001_261201_R3KQ</div><div class="cm">00:01:12 · 4K 24p · 1/50 · 800</div></div>
+          <div class="clip"><div class="thumb" style="background:linear-gradient(200deg,#1d2a24,#4f6b52 50%,#c7b98a)"><span class="tc">14:05:40:12</span><span class="ck"></span></div><div class="cn">A012C002_261201_R3KQ</div><div class="cm">00:00:48 · 4K 24p · 1/50 · 800</div></div>
+          <div class="clip"><div class="thumb" style="background:linear-gradient(120deg,#5b2f25,#c48058 55%,#2a1a14)"><span class="tc">14:11:02:00</span><span class="ck"></span></div><div class="cn">A012C003_261201_R3KQ</div><div class="cm">00:02:31 · 4K 24p · 1/50 · 2500</div></div>
+          <div class="clip"><div class="thumb" style="background:linear-gradient(180deg,#8fa3b8,#56667a 45%,#25292e)"><span class="tc">14:19:55:20</span><span class="ck"></span></div><div class="cn">A012C004_261201_R3KQ</div><div class="cm">00:00:22 · 4K 24p · 1/50 · 800</div></div>
+          <div class="clip"><div class="thumb" style="background:linear-gradient(140deg,#202535,#5a4b7a 50%,#d9a46c)"><span class="tc">14:24:13:08</span></div><div class="cn">A012C005_261201_R3KQ</div><div class="cm">00:03:05 · 4K 24p · 1/48 · 2500</div></div>
+          <div class="clip"><div class="thumb" style="background:linear-gradient(170deg,#2d2a22,#7a6a4a 50%,#151310)"><span class="tc">14:31:47:16</span></div><div class="cn">A012C006_261201_R3KQ</div><div class="cm">00:01:40 · 4K 24p · 1/48 · 2500</div></div>
+        </div>
+      </div>
+
+      <!-- DESTINATIONS -->
+      <div class="k-pan">
+        <div class="k-hd"><span class="on">DESTINATIONS</span><span>PRESETS</span><em>4</em></div>
+        <div class="k-sec">ATTACHED</div>
+        <div class="card">
+          <div class="r1"><i class="sw" style="background:var(--raid);width:10px;height:26px;border-radius:3px"></i>
+            <div><div class="nm">RAID_A</div><div class="sub">OWC ThunderBay 8 · APFS · TB3</div></div><span class="tg"><span class="pill">PRIMARY</span></span></div>
+          <div class="cap-bar"><i style="width:61%;background:var(--raid)"></i><i style="width:3%;background:color-mix(in srgb,var(--raid) 45%,#111)"></i></div>
+          <div class="meta"><span>18.6 TB free of 48 TB</span><span>+310 GB queued</span></div>
+        </div>
+        <div class="card">
+          <div class="r1"><i class="sw" style="background:var(--nas);width:10px;height:26px;border-radius:3px"></i>
+            <div><div class="nm">NAS · rushes</div><div class="sub">smb://cobalt-nas/rushes · 10 GbE</div></div><span class="tg"><span class="pill ok">SMB 3.1</span></span></div>
+          <div class="cap-bar"><i style="width:72%;background:var(--nas)"></i></div>
+          <div class="meta"><span>31.0 TB free of 112 TB</span><span>reconnects on drop</span></div>
+        </div>
+        <div class="card">
+          <div class="r1"><i class="sw" style="background:var(--lto);width:10px;height:26px;border-radius:3px"></i>
+            <div><div class="nm">LTO-8 · ARCLTO8_117</div><div class="sub">archive Mac · SAS · LTFS</div></div><span class="tg"><span class="pill">SESSION 19:00</span></span></div>
+          <div class="cap-bar"><i style="width:22%;background:var(--lto)"></i></div>
+          <div class="meta"><span>9.4 TB free of 12 TB</span><span>2 jobs staged</span></div>
+        </div>
+        <div class="card">
+          <div class="r1"><i class="sw" style="background:var(--shut);width:10px;height:26px;border-radius:3px"></i>
+            <div><div class="nm">NAVETTE_01</div><div class="sub">Samsung T9 · for the lab</div></div><span class="tg"><span class="pill">EXFAT</span></span></div>
+          <div class="cap-bar"><i style="width:8%;background:var(--shut)"></i></div>
+        </div>
+        <div class="k-sec">FOLDER TEMPLATE <em>preset “Long métrage”</em></div>
+        <div class="tok"><s>{project}</s>/<s>{shootday}</s>_<s>{date:yyMMdd}</s>/<s>{media}</s>/<s>{card}</s>
+          <span class="out">PEX/DAY04_261201/CAMERA/A012_SXS/</span></div>
+        <div class="k-sec">VERIFICATION</div>
+        <div class="seg"><span>Fast</span><span class="on">Source re-read</span><span>Full read-back</span></div>
+        <div class="chk" style="margin-top:6px"><i></i>Write ASC MHL v2 history</div>
+        <div class="chk"><i></i>Also hash with MD5 (lab request)</div>
+        <div class="chk"><i class="off"></i>Byte compare destinations</div>
+        <div class="k-sec">AFTER SEAL</div>
+        <div class="chk"><i></i>Copy certificate (PDF + CSV)</div>
+        <div class="chk"><i></i>Picture report · 3 frames per clip</div>
+        <div class="chk"><i></i>Notify on phone (ntfy)</div>
+      </div>
+    </div>
+    <div class="k-stat"><span><b>4</b> sources · <b>4</b> destinations</span><span><b>524.4 GB</b> in flight</span><span>Hash pool <b>8 threads · 6.1 GB/s</b></span><span class="r">Next tape session <b>19:00</b> · ARCLTO8_117 · 2 jobs · ≈ 1 h 10</span></div>
+  </div>
+  </div></div>
+</section>
+
+<section>
+  <h2>Picture report</h2>
+  <p class="cap">Generated the moment a card is sealed, from the destination copy, never the card. One PDF per card or per day. The verification block at the top is the copy certificate; the table below it is the picture report. Same document, so nobody receives one without the other.</p>
+  <div class="fit"><div class="scaler">
+  <div class="paper">
+    <div class="ph1">
+      <div><div class="k2">COPY CERTIFICATE · PICTURE REPORT</div><h4>Projet Exemple · Day 04 · Card A012_SXS</h4></div>
+      <div style="text-align:right"><div class="k2">ALPHAREPLICA 1.0 · REPORT 0012</div><div class="m" style="font-size:11px">2026-12-01 18:06:44 +01:00</div></div>
+    </div>
+    <div class="facts">
+      <div><span>CAMERA</span><b>Sony VENICE 2 · A</b></div>
+      <div><span>MEDIA</span><b>SxS PRO X 128 GB</b></div>
+      <div><span>CLIPS / FILES</span><b>42 / 1 284</b></div>
+      <div><span>SIZE</span><b>96.41 GB</b></div>
+      <div><span>CHECKSUMS</span><b>xxh128 + MD5</b></div>
+      <div><span>OPERATOR</span><b>DIT · A. Dupont</b></div>
+    </div>
+    <div class="verdict"><b>VERIFIED</b><span>All 1 284 files read back and matched on <b>RAID_A</b> (PEX/DAY04_261201/CAMERA/A012_SXS) and <b>NAS · rushes</b>. Source re-read after copy: match. MHL generation 0006 · sha256 of manifest <span class="m">9f3c…e21a</span></span></div>
+    <table class="ptable">
+      <thead><tr><th>CLIP</th><th>FRAMES</th><th>TC IN</th><th>DUR</th><th>CODEC</th><th>RES · FPS</th><th>LENS · T</th><th>ISO · WB</th><th>SIZE</th><th>XXH128</th></tr></thead>
+      <tbody>
+        <tr><td class="m">A012C001_261201_R3KQ</td><td><div class="trio"><i style="background:linear-gradient(160deg,#3b4a5c,#9a8466 60%,#2a2219)"></i><i style="background:linear-gradient(150deg,#46566a,#a38d6c 60%,#2a2219)"></i><i style="background:linear-gradient(170deg,#334253,#8f7a5e 60%,#2a2219)"></i></div></td><td class="m">14:02:11:04</td><td class="m">00:01:12:00</td><td>X-OCN XT</td><td class="m">4096×2160 · 24</td><td>Signature 35 · T2.8</td><td class="m">800 · 5600K</td><td class="m">2.41 GB</td><td class="m">7a1f…c90b</td></tr>
+        <tr><td class="m">A012C002_261201_R3KQ</td><td><div class="trio"><i style="background:linear-gradient(200deg,#1d2a24,#4f6b52 50%,#c7b98a)"></i><i style="background:linear-gradient(190deg,#22302a,#587657 50%,#c7b98a)"></i><i style="background:linear-gradient(210deg,#1a251f,#4a634c 50%,#b8aa7d)"></i></div></td><td class="m">14:05:40:12</td><td class="m">00:00:48:00</td><td>X-OCN XT</td><td class="m">4096×2160 · 24</td><td>Signature 35 · T2.8</td><td class="m">800 · 5600K</td><td class="m">1.62 GB</td><td class="m">e04d…1a77</td></tr>
+        <tr><td class="m">A012C003_261201_R3KQ</td><td><div class="trio"><i style="background:linear-gradient(120deg,#5b2f25,#c48058 55%,#2a1a14)"></i><i style="background:linear-gradient(110deg,#64352a,#cc8a60 55%,#2a1a14)"></i><i style="background:linear-gradient(130deg,#522a21,#b87650 55%,#2a1a14)"></i></div></td><td class="m">14:11:02:00</td><td class="m">00:02:31:00</td><td>X-OCN XT</td><td class="m">4096×2160 · 24</td><td>Signature 75 · T2</td><td class="m">2500 · 3200K</td><td class="m">5.05 GB</td><td class="m">31b8…04fe</td></tr>
+        <tr><td class="m">A012C004_261201_R3KQ</td><td><div class="trio"><i style="background:linear-gradient(180deg,#8fa3b8,#56667a 45%,#25292e)"></i><i style="background:linear-gradient(180deg,#98acc0,#5d6d80 45%,#25292e)"></i><i style="background:linear-gradient(180deg,#8399ae,#4f5e70 45%,#25292e)"></i></div></td><td class="m">14:19:55:20</td><td class="m">00:00:22:00</td><td>X-OCN XT</td><td class="m">4096×2160 · 24</td><td>Signature 35 · T4</td><td class="m">800 · 5600K</td><td class="m">0.74 GB</td><td class="m">c2a9…77d3</td></tr>
+      </tbody>
+    </table>
+    <div class="pfoot"><span>Thumbnails decoded from the RAID_A copy · frames at 10 %, 50 %, 90 %</span><span>Page 1 of 4</span></div>
+  </div>
+  </div></div>
+</section>
+
+<section>
+  <h2>Tape</h2>
+  <p class="cap">LTO is a scheduled destination, not a separate app, and it replaces Canister on the archive Mac. Jobs stage to tape from the primary RAID copy so the card can go back to camera early. Compositions can also arrive from Cockpit through the optional bridge: Cockpit chooses which films fill a tape, Replica writes, verifies and hands the catalog back. A film is never split across two tapes.</p>
+  <div class="fit"><div class="scaler">
+  <div class="k">
+    <div class="k-top">
+      <span class="k-dots"><i></i><i></i><i></i></span>
+      <span class="k-name">Projet Exemple</span>
+      <span class="k-chip a">DAY 04</span>
+      <span class="k-sp"></span>
+      <span class="k-ws"><span>OFFLOAD</span><span>REPORTS</span><span class="on">TAPE</span><span>HISTORY</span></span>
+      <span class="k-sp"></span>
+      <span class="k-qc"><u>DRIVE</u><u>LTFS</u><u>COCKPIT</u><u class="w">1 TAPE NEEDED</u><b>READY</b></span>
+      <span class="k-btn p">Start session now</span>
+    </div>
+    <div class="k-body" style="grid-template-columns:420px 1fr 380px;height:440px">
+      <div class="k-pan">
+        <div class="k-hd"><span class="on">TAPES</span><span>DRIVES</span><em>from Canister + Replica</em></div>
+        <div class="tapes">
+          <div class="tp sel"><i class="sw" style="background:var(--lto)"></i><span class="lbl">ARCLTO8_117</span><span class="cap-bar"><i style="width:22%;background:var(--lto)"></i></span><span class="m" style="color:var(--t2);text-align:right">9.4 TB free</span><span class="pill">IN DRIVE</span></div>
+          <div class="tp"><i class="sw" style="background:#5A5A5A"></i><span class="lbl">ARCLTO8_118</span><span class="cap-bar"><i style="width:0%"></i></span><span class="m" style="color:var(--t2);text-align:right">12.0 TB free</span><span class="pill wr">INSERT NEXT</span></div>
+          <div class="tp"><i class="sw" style="background:#5A5A5A"></i><span class="lbl">ARCLTO8_116</span><span class="cap-bar"><i style="width:97%;background:#5A5A5A"></i></span><span class="m" style="color:var(--t2);text-align:right">0.3 TB free</span><span class="pill ok">VAULT</span></div>
+          <div class="tp"><i class="sw" style="background:#5A5A5A"></i><span class="lbl">ARCLTO8_115</span><span class="cap-bar"><i style="width:100%;background:#5A5A5A"></i></span><span class="m" style="color:var(--t2);text-align:right">full</span><span class="pill ok">VAULT</span></div>
+          <div class="tp"><i class="sw" style="background:#5A5A5A"></i><span class="lbl">ARCLTO7_029</span><span class="cap-bar"><i style="width:100%;background:#5A5A5A"></i></span><span class="m" style="color:var(--t2);text-align:right">LTO-7 · read only</span><span class="pill">VAULT</span></div>
+        </div>
+      </div>
+      <div class="k-pan">
+        <div class="k-hd"><span class="on">SESSION PLAN</span><em>19:00 · 3 films · 10.7 TB</em></div>
+        <div class="k-sec">FILL <em>a film is never split across tapes</em></div>
+        <div class="span-plan">
+          <div style="flex:9.2;background:var(--lto)">ARCLTO8_117 · 9.2 TB<br>Projet Exemple + Second Projet</div>
+          <div style="flex:.25;background:#262626"></div>
+          <div style="flex:1.5;background:color-mix(in srgb,var(--lto) 55%,#2a2a2a);color:var(--t1)">_118<br>1.5 TB</div>
+          <div style="flex:10.5;background:#262626;color:var(--t3)">free on ARCLTO8_118</div>
+        </div>
+        <div class="k-sec" style="padding-top:18px">FROM COCKPIT <em>composition #41 · Alex · 30 Nov</em></div>
+        <div class="row"><span>Projet Exemple · rushes DAY01–04 · RAID_A</span><b>6.8 TB → _117</b></div>
+        <div class="row"><span>Second Projet · masters + DCP · NAS</span><b>2.4 TB → _117</b></div>
+        <div class="row"><span>Court métrage · conform + grade · NAS</span><b>1.5 TB → _118</b></div>
+        <div class="k-sec" style="padding-top:16px">AFTER WRITE</div>
+        <div class="chk"><i></i>Read back every file and compare xxh128</div>
+        <div class="chk"><i></i>Write MHL and catalog index to the tape</div>
+        <div class="chk"><i></i>Print tape label and contents sheet</div>
+      </div>
+      <div class="k-pan">
+        <div class="k-hd"><span class="on">CATALOG</span><span>RESTORE</span></div>
+        <div class="search"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5" cy="5" r="3.5"/><path d="M8 8l3 3"/></svg>A009C014</div>
+        <div class="tree">
+          <div>▾ ARCLTO8_112 <em>Replica · 27 Nov</em></div>
+          <div class="l1">▾ PEX/DAY02_261127/CAMERA/A009_SXS</div>
+          <div class="l2" style="color:var(--t1);background:color-mix(in srgb,var(--a) 10%,transparent)">A009C014_261127_R3KQ.mxf <em>3.1 GB</em></div>
+          <div class="l1">▸ also on ARCLTO8_112-B <em>offsite</em></div>
+        </div>
+        <div class="k-sec">RESTORE TO</div>
+        <div class="row"><span>Destination</span><b>RAID_A / RESTORE</b></div>
+        <div class="row"><span>Verify against</span><b>MHL · xxh128</b></div>
+      </div>
+    </div>
+  </div>
+  </div></div>
+</section>
+
+<section>
+  <h2>What carries over from the suite</h2>
+  <div class="cols">
+    <div><h3>Shared chrome</h3><ul>
+      <li><b>Top bar</b> · title, project chips, workspace tabs, LED status strip, one primary button. Same geometry as the AlphaDCP console.</li>
+      <li><b>Panel headers</b> · 28 px, uppercase tabs with an accent underline, a mono count on the right.</li>
+      <li><b>Status bar</b> · 24 px, the numbers that matter right now.</li>
+      <li><b>Dark only</b>, tabular figures everywhere, SF Mono for anything you might compare digit by digit.</li>
+    </ul></div>
+    <div><h3>Replica's own</h3><ul>
+      <li><b>Cards</b> for sources and destinations, drag to connect, from Hedge.</li>
+      <li><b>Lanes</b>: one progress lane per destination inside each job, coloured by destination kind.</li>
+      <li><b>Seal</b>: a job ends in a single green verdict row with its certificate and eject.</li>
+      <li><b>Paper</b>: reports are light, printable, and use the suite's display serif for the title only.</li>
+    </ul></div>
+    <div><h3>Colour</h3>
+      <div class="pal" style="padding-top:6px">
+        <i style="--c:#A48CFF">accent #A48CFF</i><i style="--c:#4A9EEB">RAID</i><i style="--c:#33C2C2">NAS / SMB</i><i style="--c:#F0943D">LTO</i><i style="--c:#B582ED">shuttle</i><i style="--c:#3BD671">verified</i><i style="--c:#FFB224">attention</i><i style="--c:#FF5247">mismatch</i>
+      </div>
+      <p class="cap" style="margin-top:12px">Destination hues reuse AlphaDCP's track hues so the suite has one set of saturated colours. Shuttle violet sits close to the accent on purpose: a shuttle drive is the thing Replica watches for.</p>
+    </div>
+  </div>
+</section>
+</div>
+
+<script>
+(function(){
+  function fit(){
+    document.querySelectorAll('.fit').forEach(function(f){
+      var s=f.firstElementChild, inner=s.firstElementChild;
+      if(!inner) return;
+      var w=inner.offsetWidth, h=inner.offsetHeight, avail=f.clientWidth;
+      var k=Math.min(1,avail/w);
+      s.style.transform='scale('+k+')';
+      f.style.height=(h*k)+'px';
+    });
+  }
+  window.addEventListener('resize',fit);
+  if(document.fonts&&document.fonts.ready) document.fonts.ready.then(fit);
+  fit();
+})();
+</script>

@@ -1,0 +1,772 @@
+import Foundation
+import ReplicaHash
+import ReplicaMHL
+
+/// Copies one source to N destinations, reading the source once.
+///
+/// Pipeline per file: the source is read in large uncached chunks into two
+/// alternating buffers; while chunk *n* is hashed (each algorithm on its own
+/// thread) and written to every destination in parallel, chunk *n+1* is read.
+/// A destination that fails drops out for that file without stopping the others.
+///
+/// After the copy: every destination is read back from the medium (in
+/// parallel, one thread per destination) and compared to the source hash; a
+/// mismatch is copied again once (heal); a destination with no failures is
+/// *sealed* — an ASC MHL generation is appended to its `ascmhl/` history,
+/// carrying over the source's own history if the card had one.
+public final class CopyEngine {
+    public let journal: Journal?
+    public var hooks = CopyTestHooks()
+    private let cancelled = Locked(false)
+
+    public init(journal: Journal?) { self.journal = journal }
+
+    public func cancel() { cancelled.with { $0 = true } }
+    private var isCancelled: Bool { cancelled.get }
+
+    // MARK: Scan
+
+    struct SourceFile {
+        let path: String
+        let size: UInt64
+        let modified: Date?
+        let created: Date?
+    }
+
+    struct Scan {
+        var files: [SourceFile] = []
+        var directories: [String: Date?] = [:]
+        var bytes: UInt64 { files.reduce(0) { $0 + $1.size } }
+    }
+
+    func scan(_ source: URL, options: CopyOptions, warn: (String) -> Void) throws -> Scan {
+        var s = Scan()
+        var empty: [String] = []
+        let ignore = MHLIgnore(MHLIgnore.defaultPatterns + MHLIgnore.volumeNoise + options.extraIgnorePatterns)
+        try FileScan.walk(root: source, ignore: ignore) { rel, isDir, v in
+            if isDir { s.directories[rel] = v.contentModificationDate }
+            else {
+                let size = UInt64(v.fileSize ?? 0)
+                // Hidden marker files (.take_folder, .lock…) are legitimately empty; a 0-byte clip is not.
+                let name = (rel as NSString).lastPathComponent
+                if size == 0 && !name.hasPrefix(".") { empty.append(rel) }
+                s.files.append(SourceFile(path: rel, size: size, modified: v.contentModificationDate, created: v.creationDate))
+            }
+        }
+        if !empty.isEmpty {
+            let shown = empty.prefix(3).joined(separator: ", ")
+            warn("\(empty.count) empty file\(empty.count == 1 ? "" : "s") (0 bytes): \(shown)\(empty.count > 3 ? ", …" : ""). A card ejected without unmounting often leaves files like this; they are copied as they are.")
+        }
+        return s
+    }
+
+    // MARK: Run
+
+    /// Run (or resume) a job. With a journal, a job id seen before resumes:
+    /// files already copied and still present are not read from the source again.
+    public func run(_ spec: CopyJobSpec, onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> CopyResult {
+        let started = Date()
+        let opt = spec.options
+        let fm = FileManager.default
+        guard !spec.destinations.isEmpty else { throw CopyError.noDestinations }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: spec.source.path, isDirectory: &isDir), isDir.boolValue else { throw CopyError.sourceMissing(spec.source) }
+        let srcPath = spec.source.standardizedFileURL.path
+        for d in spec.destinations where (d.standardizedFileURL.path + "/").hasPrefix(srcPath + "/") {
+            throw CopyError.destinationInsideSource(d)
+        }
+
+        var warnings: [String] = []
+        let warn: (String) -> Void = { warnings.append($0); onEvent(.warning($0)) }
+
+        try journal?.saveJob(spec, state: .running)
+        let already = (try journal?.copiedFiles(job: spec.id)) ?? [:]
+
+        onEvent(.phase(.scanning))
+        var scan = try scan(spec.source, options: opt, warn: warn)
+        if let include = spec.include {
+            let wanted = include.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+            func inside(_ p: String) -> Bool { wanted.contains { p == $0 || p.hasPrefix($0 + "/") } }
+            func ancestor(_ p: String) -> Bool { wanted.contains { $0.hasPrefix(p + "/") } }
+            scan.files = scan.files.filter { inside($0.path) }
+            scan.directories = scan.directories.filter { inside($0.key) || ancestor($0.key) }
+            let found = Set(scan.files.map(\.path))
+            for w in wanted where !found.contains(w) && !scan.files.contains(where: { $0.path.hasPrefix(w + "/") }) {
+                warn("\(w) is not on the source")
+            }
+        }
+        hooks.afterScan?(&scan)
+        // The card's own ascmhl/ history is outside input: if it cannot be read safely, the copy goes on
+        // without it (read-back still verifies every file) and the operator is told why.
+        var sourceHistory: MHLHistory?
+        do { sourceHistory = try MHLHistory.load(root: spec.source) }
+        catch { warn("The source's ascmhl/ history was not used (\(error)). The copy is verified by read-back as usual and starts a new history.") }
+        let recorded = sourceHistory?.latestEntries() ?? [:]
+
+        let nDest = spec.destinations.count
+        var failures = Array(repeating: [FileFailure](), count: nDest)
+        var deadDest = Array(repeating: false, count: nDest)
+        var healed = Array(repeating: [String](), count: nDest)
+        func fail(_ d: Int, _ f: FileFailure) { failures[d].append(f); onEvent(.fileFailed(destination: d, f)) }
+
+        // Space check, before writing anything.
+        for (d, dest) in spec.destinations.enumerated() {
+            let present = scan.files.reduce(UInt64(0)) { acc, f in
+                acc + (FileIO.fileSize(dest.appendingPathComponent(f.path)) == f.size ? f.size : 0)
+            }
+            let need = scan.bytes - present
+            if let free = FileIO.availableBytes(at: dest), free < need {
+                deadDest[d] = true
+                fail(d, FileFailure(path: "", kind: .noSpace,
+                                    detail: "needs \(ByteCount.format(need)), \(ByteCount.format(free)) free"))
+            }
+        }
+
+        // Names a destination cannot keep apart (A001.MOV beside a001.mov on a case-insensitive
+        // volume, NFC beside NFD everywhere) are refused before anything is written: copying
+        // both would make one overwrite the other.
+        var blocked = Array(repeating: Set<String>(), count: nDest)
+        var collisionVerdicts: [Bool: [(path: String, detail: String)]] = [:]
+        for (d, dest) in spec.destinations.enumerated() where !deadDest[d] {
+            let insensitive = !PathCollisions.isCaseSensitive(dest)
+            if collisionVerdicts[insensitive] == nil {
+                collisionVerdicts[insensitive] = PathCollisions.blocked(files: scan.files.map(\.path), directories: Array(scan.directories.keys),
+                                                                        caseInsensitive: insensitive)
+            }
+            for b in collisionVerdicts[insensitive] ?? [] {
+                blocked[d].insert(b.path)
+                fail(d, FileFailure(path: b.path, kind: .conflict, detail: b.detail))
+            }
+        }
+        let liveAtStart = (0..<nDest).filter { !deadDest[$0] }
+        func blockedEverywhere(_ p: String) -> Bool { !liveAtStart.isEmpty && liveAtStart.allSatisfy { blocked[$0].contains(p) } }
+
+        var progress = CopyProgress(phase: .copying, currentFile: nil, totalBytes: scan.bytes, totalFiles: scan.files.count,
+                                    sourceBytesRead: 0, destinationBytes: Array(repeating: 0, count: nDest), filesDone: 0)
+        let throttle = Throttle(interval: 0.1)
+        func emit(force: Bool = false) { if force || throttle.ready() { onEvent(.progress(progress)) } }
+
+        // Directories first, so empty ones exist too.
+        for (d, dest) in spec.destinations.enumerated() where !deadDest[d] {
+            do {
+                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                for dir in scan.directories.keys.sorted() {
+                    try fm.createDirectory(at: dest.appendingPathComponent(dir), withIntermediateDirectories: true)
+                }
+            } catch {
+                deadDest[d] = true
+                fail(d, FileFailure(path: "", kind: .io, detail: "cannot create folders: \(error.localizedDescription)"))
+            }
+        }
+
+        // MARK: copy phase
+        onEvent(.phase(.copying))
+        var sourceHashes: [String: [HashAlgorithm: String]] = [:]
+        // What each destination already sealed under its own ascmhl/: a file it sealed is never
+        // replaced by a different one, and incremental jobs skip what is sealed there unchanged.
+        let destRecords: [[String: MHLFileEntry]] = spec.destinations.map { (try? MHLHistory.load(root: $0))?.latestEntries() ?? [:] }
+        // Files this job wrote on each destination, in this run or an earlier interrupted one.
+        // Only those may be written again; anything else already there is left alone.
+        let writtenBefore = (try? journal?.writtenFiles(job: spec.id)) ?? [:]
+        var written = (0..<nDest).map { writtenBefore[$0] ?? [] }
+        if let j = journal {
+            // A job started by an earlier version recorded only what it copied, not where it wrote: its
+            // copies count as its own (so a damaged one is healed, as that version did), except a file a
+            // destination's MHL records, which is never treated as this job's.
+            if !already.isEmpty, (try? j.tracksWrites(job: spec.id)) == false {
+                for d in 0..<nDest {
+                    let mine = already.keys.filter { destRecords[d][$0] == nil }
+                    written[d].formUnion(mine)
+                    for p in mine { try? j.recordWritten(job: spec.id, path: p, destinations: [d]) }
+                }
+            }
+            try? j.markTracksWrites(job: spec.id)
+        }
+        // What this run itself put under its final name on each destination (copy or heal). A file the
+        // destination's MHL records is this job's to move only when it is in here: see "set aside".
+        var fresh = Array(repeating: Set<String>(), count: nDest)
+        var carried = Set<String>()
+        let bufA = UnsafeMutableRawPointer.allocate(byteCount: opt.bufferSize, alignment: 16384)
+        let bufB = UnsafeMutableRawPointer.allocate(byteCount: opt.bufferSize, alignment: 16384)
+        defer { bufA.deallocate(); bufB.deallocate() }
+
+        do {
+            for file in scan.files {
+                if isCancelled { throw CopyError.cancelled }
+                progress.currentFile = file.path
+
+                if blockedEverywhere(file.path) {                                  // refused on every destination: not even read
+                    progress.filesDone += 1
+                    emit()
+                    continue
+                }
+
+                if opt.incremental, let known = alreadySealed(file, spec: spec, records: destRecords, dead: deadDest, algorithms: opt.algorithms) {
+                    sourceHashes[file.path] = known
+                    carried.insert(file.path)
+                    progress.filesDone += 1
+                    emit()
+                    continue
+                }
+
+                // Which destinations still need bytes written for this file?
+                var write: [Int] = []
+                var replacing = Set<Int>()                                         // a file is there and would be replaced
+                for d in 0..<nDest where !deadDest[d] && !blocked[d].contains(file.path) {
+                    let target = spec.destinations[d].appendingPathComponent(file.path)
+                    if let size = FileIO.fileSize(target) {
+                        let mtimeMatches = modDate(target).map { abs($0.timeIntervalSince(file.modified ?? $0)) < 2 } ?? false
+                        // Already there: read-back judges it. If it then differs from the source, it is
+                        // rewritten only when this job wrote it, or to repair it (see heal).
+                        if size == file.size && mtimeMatches { continue }
+                        if !written[d].contains(file.path) {
+                            fail(d, FileFailure(path: file.path, kind: .conflict,
+                                                detail: "a different file with this name is already on the destination; it was left untouched"))
+                            continue
+                        }
+                        // This job wrote the copy that is there (an earlier run). If the destination's MHL has
+                        // sealed that name since, it is replaced only by the very file that was sealed (a repair),
+                        // never by another one: the same job run again with another card under the same path.
+                        if let rec = destRecords[d][file.path], rec.size != file.size {
+                            fail(d, FileFailure(path: file.path, kind: .conflict,
+                                                detail: "the destination's MHL sealed another file under this name (\(rec.size) bytes, the source has \(file.size)); it was left untouched"))
+                            continue
+                        }
+                        replacing.insert(d)
+                    }
+                    // Missing here, even if the destination's MHL once recorded another file under this name:
+                    // nothing is overwritten by copying it, and the seal refuses the contradicting history.
+                    // (One exception, checked once the source is hashed: see `passesForSealed`.)
+                    write.append(d)
+                }
+
+                if write.isEmpty, let known = already[file.path], known.size == file.size,
+                   Set(opt.algorithms).isSubset(of: Set(known.hashes.keys)) {
+                    sourceHashes[file.path] = known.hashes                             // resumed: nothing to read
+                } else {
+                    var refused = Set<Int>()
+                    let hashes = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: write,
+                                              options: opt, buffers: (bufA, bufB),
+                                              onBytes: { read, wrote in
+                                                  progress.sourceBytesRead += UInt64(read)
+                                                  for d in wrote { progress.destinationBytes[d] += UInt64(read) }
+                                                  emit()
+                                              },
+                                              veto: { d, h in
+                                                  replacing.contains(d) ? Self.replacesSealed(record: destRecords[d][file.path], hashes: h)
+                                                                        : Self.passesForSealed(file, record: destRecords[d][file.path], hashes: h)
+                                              },
+                                              onDestFailure: { d, kind, why in
+                                                  refused.insert(d)
+                                                  fail(d, FileFailure(path: file.path, kind: kind, detail: why))
+                                              })
+                    let wrote = write.filter { !refused.contains($0) }
+                    for d in wrote { written[d].insert(file.path); fresh[d].insert(file.path) }
+                    try journal?.recordWritten(job: spec.id, path: file.path, destinations: wrote)
+                    sourceHashes[file.path] = hashes
+                    try journal?.recordCopied(job: spec.id, .init(path: file.path, size: file.size,
+                                                                  mtime: file.modified?.timeIntervalSince1970 ?? 0, hashes: hashes))
+                }
+
+                // A card that carries its own MHL must still match it.
+                if let rec = recorded[file.path], let mine = sourceHashes[file.path] {
+                    for (a, v) in mine { if let r = rec.hash(a), r.lowercased() != v.lowercased() {
+                        for d in 0..<nDest where !deadDest[d] {
+                            fail(d, FileFailure(path: file.path, kind: .sourceChanged,
+                                                detail: "\(a.name) \(v) differs from the card's own MHL (\(r))"))
+                        }
+                    } }
+                }
+                progress.filesDone += 1
+                emit()
+            }
+        } catch let e as CopyError {
+            try? journal?.setState(spec.id, .interrupted)
+            throw e
+        }
+
+        // Directory times last: writing files inside a directory bumps its mtime.
+        for (d, dest) in spec.destinations.enumerated() where !deadDest[d] {
+            for (dir, date) in scan.directories.sorted(by: { $0.key.count > $1.key.count }) {
+                FileIO.setTimes(dest.appendingPathComponent(dir), modified: date, created: nil)
+            }
+        }
+        emit(force: true)
+
+        // MARK: source re-read
+        // Files whose two reads differ: no copy of them can be trusted (see "set aside").
+        var rereadDiffers = Set<String>()
+        if opt.rereadSource {
+            onEvent(.phase(.rereadingSource))
+            for file in scan.files where !carried.contains(file.path) {
+                if isCancelled { try? journal?.setState(spec.id, .interrupted); throw CopyError.cancelled }
+                let a = opt.primaryAlgorithm
+                let again = try? FileHasher.hash(url: spec.source.appendingPathComponent(file.path), algorithms: [a])[a]
+                if again != sourceHashes[file.path]?[a] {
+                    rereadDiffers.insert(file.path)
+                    for d in 0..<nDest where !deadDest[d] {
+                        fail(d, FileFailure(path: file.path, kind: .sourceChanged,
+                                            detail: "the source read differently the second time — check the card reader"))
+                    }
+                }
+            }
+        }
+
+        // MARK: verification
+        var verifiedCount = Array(repeating: 0, count: nDest)
+        if opt.verification == .readBack {
+            onEvent(.phase(.verifying))
+            progress.phase = .verifying
+            progress.destinationBytes = Array(repeating: 0, count: nDest)
+            let a = opt.primaryAlgorithm
+            let liveDests = (0..<nDest).filter { !deadDest[$0] }
+            let alreadyFailed = failures.map { Set($0.map(\.path)) }
+            let mismatches = Locked([Int: [(path: String, found: String?)]]())
+            let counts = Locked([Int: Int]())
+            let readErrors = Locked([Int: [FileFailure]]())
+            // Files not read back (sealed earlier, or already failed) count as done, so the bar reaches 100 %.
+            let sizeOf = Dictionary(scan.files.map { ($0.path, $0.size) }, uniquingKeysWith: { a, _ in a })
+            let skipped = (0..<nDest).map { d in
+                scan.files.reduce(UInt64(0)) { acc, f in acc + ((carried.contains(f.path) || alreadyFailed[d].contains(f.path)) ? (sizeOf[f.path] ?? 0) : 0) }
+            }
+            let bytesBox = Locked(skipped)
+            let filesBox = Locked(0)
+            // Read-back runs on one thread per destination; progress is published from them, throttled.
+            let base = progress
+            let verifyThrottle = Throttle(interval: 0.1)
+            let emitLock = NSLock()
+            func emitVerify(_ file: String?) {
+                emitLock.lock(); defer { emitLock.unlock() }
+                guard verifyThrottle.ready() else { return }
+                var p = base
+                p.destinationBytes = bytesBox.get
+                p.currentFile = file
+                p.filesDone = filesBox.get / max(liveDests.count, 1)
+                onEvent(.progress(p))
+            }
+            DispatchQueue.concurrentPerform(iterations: liveDests.count) { i in
+                let d = liveDests[i]
+                for file in scan.files {
+                    if self.isCancelled { return }
+                    if alreadyFailed[d].contains(file.path) { continue }
+                    if carried.contains(file.path) { counts.with { $0[d, default: 0] += 1 }; continue }
+                    let url = spec.destinations[d].appendingPathComponent(file.path)
+                    do {
+                        let h = try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize,
+                                                    progress: { n in bytesBox.with { $0[d] += UInt64(n) }; emitVerify(file.path) })[a]
+                        filesBox.with { $0 += 1 }
+                        if h == sourceHashes[file.path]?[a] { counts.with { $0[d, default: 0] += 1 } }
+                        else { mismatches.with { $0[d, default: []].append((file.path, h)) } }
+                    } catch {
+                        readErrors.with { $0[d, default: []].append(FileFailure(path: file.path, kind: FileIO.fileSize(url) == nil ? .missing : .io,
+                                                                                detail: "read-back failed: \(error)")) }
+                    }
+                }
+            }
+            if isCancelled { try? journal?.setState(spec.id, .interrupted); throw CopyError.cancelled }
+            progress.destinationBytes = bytesBox.get
+            progress.currentFile = nil
+            emit(force: true)
+            for (d, n) in counts.get { verifiedCount[d] = n }
+            for (d, list) in readErrors.get { for f in list { fail(d, f) } }
+
+            // MARK: heal
+            let toHeal = mismatches.get
+            if !toHeal.isEmpty { onEvent(.phase(.healing)) }
+            for (d, items) in toHeal.sorted(by: { $0.key < $1.key }) {
+                for item in items {
+                    let path = item.path
+                    guard let file = scan.files.first(where: { $0.path == path }) else { continue }
+                    let url = spec.destinations[d].appendingPathComponent(path)
+                    // A file this job did not write is rewritten only to repair it: the destination's own
+                    // MHL must say the copy there is damaged, and the source must be the file it sealed.
+                    if !written[d].contains(path),
+                       let why = Self.healRefusal(at: url, onDisk: item.found, primary: a, record: destRecords[d][path],
+                                                  source: sourceHashes[path], bufferSize: opt.bufferSize) {
+                        fail(d, FileFailure(path: path, kind: .conflict, detail: why))
+                        continue
+                    }
+                    var ok = false
+                    var attempts = 0
+                    while !ok && attempts < opt.healAttempts {
+                        attempts += 1
+                        do {
+                            var notWritten = false
+                            let again = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: [d], options: opt,
+                                                     buffers: (bufA, bufB), onBytes: { _, _ in }, veto: { _, _ in nil },
+                                                     onDestFailure: { _, _, _ in notWritten = true })
+                            // From here the copy under this name is this job's own (a repaired one included).
+                            if !notWritten { fresh[d].insert(path) }
+                            if !notWritten && !written[d].contains(path) {
+                                written[d].insert(path)
+                                try? journal?.recordWritten(job: spec.id, path: path, destinations: [d])
+                            }
+                            let back = try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize)[a]
+                            ok = again[a] == sourceHashes[path]?[a] && back == sourceHashes[path]?[a]
+                        } catch { ok = false }
+                    }
+                    if ok { healed[d].append(path); verifiedCount[d] += 1 }
+                    else {
+                        fail(d, FileFailure(path: path, kind: .mismatch,
+                                            detail: "the copy does not match the source after \(attempts + 1) attempts"))
+                    }
+                }
+            }
+        } else {
+            for d in 0..<nDest where !deadDest[d] {
+                for file in scan.files where !failures[d].contains(where: { $0.path == file.path }) {
+                    if FileIO.fileSize(spec.destinations[d].appendingPathComponent(file.path)) == file.size { verifiedCount[d] += 1 }
+                    else { fail(d, FileFailure(path: file.path, kind: .mismatch, detail: "size differs on the destination")) }
+                }
+            }
+        }
+
+        // MARK: set aside what failed
+        // A copy this job wrote that failed verification (read back wrong, unreadable, or the source read
+        // differently) never stays under its final name, where it would look like a good file and, being
+        // another job's file next time, could no longer be replaced. It becomes `.replica-partial` again
+        // (ignored by every scan; the next Start resumes from it, so its bytes last only until then) and
+        // the next Start copies the file afresh.
+        // Never a file the destination's MHL records, unless this run itself put the present bytes there:
+        // a sealed copy stays under its name whatever the source or a read error says now (the same job run
+        // again after a seal). Set aside, the next Start would truncate it and the sealed bytes would be gone.
+        for (d, dest) in spec.destinations.enumerated() {
+            var setAside = Set<String>()
+            for f in failures[d] where [.mismatch, .io, .sourceChanged].contains(f.kind) && written[d].contains(f.path) && !setAside.contains(f.path) {
+                if destRecords[d][f.path] != nil && !fresh[d].contains(f.path) { continue }
+                // "Differs from the card's own MHL" is the source's failure, not the copy's: the copy is what
+                // the source holds now, read back and matching. It stays (a later job has nothing to replace).
+                if f.kind == .sourceChanged && !rereadDiffers.contains(f.path) { continue }
+                let final = dest.appendingPathComponent(f.path)
+                guard FileIO.fileSize(final) != nil else { continue }
+                if rename(final.path, final.path + ".replica-partial") == 0 {
+                    setAside.insert(f.path)
+                    warn("\(f.path) failed verification on destination \(d + 1); that copy was set aside as \((f.path as NSString).lastPathComponent).replica-partial, so the next Start copies it again")
+                }
+            }
+        }
+
+        // MARK: seal
+        onEvent(.phase(.sealing))
+        var results: [DestinationResult] = []
+        for (d, dest) in spec.destinations.enumerated() {
+            var state = DestinationResult.State.failed
+            var mhl: URL?
+            // Sealed means every file verified and nothing failed: one failure or conflict and there is no seal and no MHL.
+            if !deadDest[d] && failures[d].isEmpty {
+                if opt.verification == .readBack {
+                    do {
+                        mhl = try seal(destination: dest, sourceRoot: spec.source, sourceHistory: sourceHistory,
+                                       scan: scan, hashes: sourceHashes, options: opt, skip: carried)
+                        state = .sealed
+                    } catch let c as SealConflict {
+                        for f in c.failures { fail(d, f) }
+                        verifiedCount[d] = max(0, verifiedCount[d] - c.failures.count)
+                    } catch {
+                        fail(d, FileFailure(path: MHLHistory.folderName, kind: .io, detail: "could not write the MHL: \(error)"))
+                    }
+                } else {
+                    state = .copied
+                }
+            }
+            results.append(DestinationResult(url: dest, state: state, filesVerified: verifiedCount[d], failures: failures[d],
+                                             healed: healed[d], mhlURL: mhl, unchanged: carried.count))
+        }
+
+        try? journal?.setState(spec.id, .finished)
+        progress.phase = .done
+        onEvent(.progress(progress))
+        onEvent(.phase(.done))
+        return CopyResult(jobID: spec.id, source: spec.source, fileCount: scan.files.count, byteCount: scan.bytes,
+                          destinations: results, sourceHashes: sourceHashes, warnings: warnings, started: started, finished: Date())
+    }
+
+    // MARK: Copy one file
+
+    /// Read `file` once, hash it, write it to each destination in `writeTo`.
+    /// Resumes a `.replica-partial` left by an interrupted run when every target has one.
+    private func copyFile(_ file: SourceFile, from source: URL, to destinations: [URL], writeTo: [Int],
+                          options opt: CopyOptions, buffers: (UnsafeMutableRawPointer, UnsafeMutableRawPointer),
+                          onBytes: (Int, [Int]) -> Void,
+                          veto: (Int, [HashAlgorithm: String]) -> String?,
+                          onDestFailure: (Int, FileFailure.Kind, String) -> Void) throws -> [HashAlgorithm: String] {
+        let srcURL = source.appendingPathComponent(file.path)
+        let src: Int32
+        do { src = try FileIO.openRead(srcURL.path) }
+        catch { throw CopyError.sourceRead(path: file.path, detail: "\(error)") }
+        defer { close(src) }
+
+        let partial: [Int: URL] = Dictionary(uniqueKeysWithValues: writeTo.map {
+            ($0, destinations[$0].appendingPathComponent(file.path + ".replica-partial"))
+        })
+        // Resume point: the shortest partial, on a chunk boundary, if every target has one.
+        var resumeAt: UInt64 = 0
+        if !writeTo.isEmpty {
+            let sizes = writeTo.map { FileIO.fileSize(partial[$0]!) }
+            if sizes.allSatisfy({ $0 != nil }) {
+                let m = sizes.compactMap { $0 }.min() ?? 0
+                resumeAt = min(m, file.size) / UInt64(opt.bufferSize) * UInt64(opt.bufferSize)
+            }
+        }
+
+        var fds: [Int: Int32] = [:]
+        let destError = Locked([Int: String]())
+        for d in writeTo {
+            do { fds[d] = try FileIO.openWrite(partial[d]!.path, truncateTo: resumeAt) }
+            catch { onDestFailure(d, .io, "cannot create the file: \(error)") }
+        }
+        defer { for (_, fd) in fds { close(fd) } }
+
+        let hasher = MultiHasher(opt.algorithms)
+        let hashQ = DispatchQueue(label: "replica.hash", attributes: .concurrent)
+        let ioQ = DispatchQueue(label: "replica.write", attributes: .concurrent)
+        let bufs = [buffers.0, buffers.1]
+        var idx = 0
+        var offset: UInt64 = 0
+        var pending: DispatchGroup?
+
+        // Re-hash the part already on the destinations (read only).
+        while offset < resumeAt {
+            let want = Int(min(UInt64(opt.bufferSize), resumeAt - offset))
+            let n: Int
+            do { n = try FileIO.readFully(src, bufs[0], want, offset) }
+            catch { throw CopyError.sourceRead(path: file.path, detail: "\(error)") }
+            if n == 0 { break }
+            hasher.update(UnsafeRawBufferPointer(start: bufs[0], count: n))
+            offset += UInt64(n)
+            onBytes(n, [])
+        }
+
+        while true {
+            if isCancelled { pending?.wait(); throw CopyError.cancelled }
+            let n: Int
+            do {
+                try hooks.beforeChunk?(file.path, offset)
+                n = try FileIO.readFully(src, bufs[idx], opt.bufferSize, offset)
+            } catch {
+                pending?.wait()
+                throw CopyError.sourceRead(path: file.path, detail: "\(error)")
+            }
+            pending?.wait()
+            if n == 0 { break }
+            let chunk = UnsafeRawBufferPointer(start: bufs[idx], count: n)
+            let g = DispatchGroup()
+            hasher.update(chunk, group: g, queue: hashQ)
+            let at = offset
+            let live = fds.filter { destError.get[$0.key] == nil }
+            for (d, fd) in live {
+                ioQ.async(group: g) {
+                    do { try FileIO.writeFully(fd, chunk.baseAddress!, n, at) }
+                    catch { destError.with { $0[d] = "write failed at byte \(at): \(error)" } }
+                }
+            }
+            pending = g
+            offset += UInt64(n)
+            onBytes(n, live.map(\.key))
+            idx ^= 1
+        }
+        pending?.wait()
+        let hashes = hasher.finalize()
+
+        if offset != file.size {
+            for d in writeTo { onDestFailure(d, .io, "the file changed size during the copy (\(file.size) → \(offset) bytes)") }
+            for (_, fd) in fds { close(fd) }
+            fds.removeAll()
+            return hashes
+        }
+
+        for (d, fd) in fds {
+            if let e = destError.get[d] { onDestFailure(d, .io, e); continue }
+            if let why = veto(d, hashes) {
+                unlink(partial[d]!.path)
+                onDestFailure(d, .conflict, why)
+                continue
+            }
+            do {
+                try FileIO.fullSync(fd)
+                let final = destinations[d].appendingPathComponent(file.path)
+                if rename(partial[d]!.path, final.path) != 0 { throw IOError(FileIO.errnoString()) }
+                FileIO.setTimes(final, modified: file.modified, created: file.created)
+                hooks.afterFileWritten?(file.path, d, final)
+            } catch {
+                onDestFailure(d, .io, "could not finish the file: \(error)")
+            }
+        }
+        return hashes
+    }
+
+    private func modDate(_ url: URL) -> Date? {
+        (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
+
+    // MARK: Never replace a different file
+
+    /// The algorithm, recorded digest and new digest where `hashes` contradict the record of the same name.
+    static func contradiction(_ hashes: [HashAlgorithm: String], record: MHLFileEntry?) -> (HashAlgorithm, String, String)? {
+        guard let rec = record else { return nil }
+        for (a, v) in hashes.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
+            if let r = rec.hash(a), r.lowercased() != v.lowercased() { return (a, r, v) }
+        }
+        return nil
+    }
+
+    /// A file about to replace the copy this job wrote earlier under a name the destination's MHL has
+    /// sealed since: only the file that was sealed may (a repair). Anything else is why it is refused.
+    static func replacesSealed(record: MHLFileEntry?, hashes: [HashAlgorithm: String]) -> String? {
+        guard let (a, then, now) = contradiction(hashes, record: record) else { return nil }
+        return "the destination's MHL sealed another file under this name (\(a.name) \(then) then, \(now) now); the sealed copy was left untouched"
+    }
+
+    /// A file for an empty slot whose name, size and date are those the destination's MHL sealed, but not
+    /// its content. Copied, it would pass for the sealed file: an incremental run trusts name, size and
+    /// date and would call it sealed. So it is not copied (the only case where a missing file is not).
+    static func passesForSealed(_ f: SourceFile, record: MHLFileEntry?, hashes: [HashAlgorithm: String]) -> String? {
+        guard let rec = record, rec.size == f.size,
+              let rm = rec.lastModificationDate, let fm = f.modified, abs(rm.timeIntervalSince(fm)) < 2,
+              let (a, then, now) = contradiction(hashes, record: rec) else { return nil }
+        return "the destination's MHL sealed a file with this name, size and date but other content (\(a.name) \(then) then, \(now) now); "
+            + "it was not copied, because it would pass for the sealed file. To keep both, copy to a new destination folder; "
+            + "to start a new history here, move its ascmhl folder aside, then press Start again."
+    }
+
+    /// A file already on the destination (not written by this job) read back differently from the source.
+    /// It is rewritten only when that repairs it: the destination's own MHL recorded it, the copy no longer
+    /// matches that record, and the source is the very file the record sealed. Otherwise: why it is left alone.
+    static func healRefusal(at url: URL, onDisk: String?, primary a: HashAlgorithm, record: MHLFileEntry?,
+                            source: [HashAlgorithm: String]?, bufferSize: Int) -> String? {
+        let untouched = "a different file with this name was already on the destination (this job did not write it); it was left untouched"
+        guard let rec = record,
+              let algo = ([a] + HashAlgorithm.allCases).first(where: { rec.hash($0) != nil }),
+              let sealed = rec.hash(algo)?.lowercased() else { return untouched }
+        let disk = algo == a ? onDisk : (try? FileHasher.hash(url: url, algorithms: [algo], bufferSize: bufferSize))?[algo]
+        guard let disk = disk?.lowercased() else {
+            return "it could not be read to compare with the destination's MHL; it was left untouched"
+        }
+        if disk == sealed {
+            return "the destination holds the file its own MHL sealed under this name (\(algo.name) \(sealed)); the source is a different file (\(source?[algo] ?? source?[a] ?? "?")), so the sealed copy was left untouched"
+        }
+        guard let src = source?[algo]?.lowercased(), src == sealed else {
+            return "the copy on the destination no longer matches its MHL, and the source is not the file that MHL sealed either; it was left untouched"
+        }
+        return nil
+    }
+
+    // MARK: Seal
+
+    /// Incremental: the hashes a file already has on every live destination's MHL, if it is
+    /// there unchanged (same size, same date within 2 s, file present at that size).
+    private func alreadySealed(_ f: SourceFile, spec: CopyJobSpec, records: [[String: MHLFileEntry]], dead: [Bool],
+                               algorithms: [HashAlgorithm]) -> [HashAlgorithm: String]? {
+        var hashes: [HashAlgorithm: String]?
+        for d in spec.destinations.indices where !dead[d] {
+            guard let e = records[d][f.path], e.size == f.size,
+                  let rm = e.lastModificationDate, let fm = f.modified, abs(rm.timeIntervalSince(fm)) < 2,
+                  FileIO.fileSize(spec.destinations[d].appendingPathComponent(f.path)) == f.size else { return nil }
+            var h: [HashAlgorithm: String] = [:]
+            for a in algorithms { guard let v = e.hash(a) else { return nil }; h[a] = v }
+            if let prev = hashes, prev != h { return nil }
+            hashes = h
+        }
+        return hashes
+    }
+
+    private func seal(destination: URL, sourceRoot: URL, sourceHistory: MHLHistory?, scan: Scan,
+                      hashes: [String: [HashAlgorithm: String]], options opt: CopyOptions, skip: Set<String> = []) throws -> URL? {
+        let fm = FileManager.default
+        // A generation that contradicts the destination's own history ("failed") is never written:
+        // checked before anything is added to its ascmhl/ folder.
+        let ownHistory = try MHLHistory.load(root: destination)
+        let own = ownHistory.latestEntries()
+        var conflicts: [FileFailure] = []
+        for f in scan.files where !skip.contains(f.path) {
+            guard let (a, then, now) = Self.contradiction(hashes[f.path] ?? [:], record: own[f.path]) else { continue }
+            let g = ownHistory.generations.last { $0.list.files.contains { $0.path == f.path } }
+            let when = g.map { "generation \($0.sequence) (\($0.fileName))" } ?? "an earlier generation"
+            conflicts.append(FileFailure(path: f.path, kind: .conflict, detail:
+                "this file is not the one the destination's MHL recorded under the same name in \(when): \(a.name) \(then) then, \(now) now. "
+                + "It was copied and verified, but the destination is not sealed: its history would have to say the file failed. "
+                + "To keep both, copy to a new destination folder; to start a new history here, move its ascmhl folder aside, then press Start again."))
+        }
+        if !conflicts.isEmpty { throw SealConflict(failures: conflicts) }
+        // Carry the card's own history over first, so the new generation continues its chain.
+        if let sh = sourceHistory, !sh.isEmpty {
+            let destFolder = destination.appendingPathComponent(MHLHistory.folderName)
+            try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
+            for g in sh.generations {
+                let to = destFolder.appendingPathComponent(g.fileName)
+                if !fm.fileExists(atPath: to.path) { try fm.copyItem(at: sh.folder.appendingPathComponent(g.fileName), to: to) }
+            }
+            let chainTo = destFolder.appendingPathComponent(MHLHistory.chainFileName)
+            if !fm.fileExists(atPath: chainTo.path) {
+                try fm.copyItem(at: sh.folder.appendingPathComponent(MHLHistory.chainFileName), to: chainTo)
+            }
+        }
+        let history = try MHLHistory.load(root: destination)
+        let prior = history.latestEntries()
+        let now = Date()
+        let order = opt.algorithms
+        var entries: [MHLFileEntry] = []
+        for f in scan.files where !skip.contains(f.path) {
+            let h = hashes[f.path] ?? [:]
+            let list = order.compactMap { a -> MHLHash? in
+                guard let v = h[a] else { return nil }
+                var action = MHLAction.original
+                if let p = prior[f.path]?.hash(a) { action = p.lowercased() == v.lowercased() ? .verified : .failed }
+                return MHLHash(algorithm: a, value: v, action: action, hashDate: now)
+            }
+            entries.append(MHLFileEntry(path: f.path, size: f.size, creationDate: f.created, lastModificationDate: f.modified, hashes: list))
+        }
+        let contradicted = entries.filter { $0.hashes.contains { $0.action == .failed } }
+        if !contradicted.isEmpty {
+            throw SealConflict(failures: contradicted.map { FileFailure(path: $0.path, kind: .conflict,
+                                                                        detail: "differs from what this folder's MHL history records; not sealed") })
+        }
+        // Nothing new: the existing history already seals everything.
+        if entries.isEmpty && !skip.isEmpty { return history.generations.last.map { history.folder.appendingPathComponent($0.fileName) } }
+        // A partial generation cannot carry directory hashes: they would describe only part of a folder.
+        let dirs = skip.isEmpty ? MHLDirectoryHasher.compute(files: entries, directories: scan.directories, hashDate: now)
+                                : (directories: [], rootContent: [], rootStructure: [])
+        let creator = MHLCreatorInfo(creationDate: now, hostName: Host.name,
+                                     authors: opt.mhlAuthors.map { MHLAuthor(name: $0) },
+                                     location: opt.mhlLocation, comment: opt.mhlComment)
+        let list = MHLHashList(creator: creator, process: .transfer, rootContent: dirs.rootContent, rootStructure: dirs.rootStructure,
+                               ignorePatterns: MHLIgnore.defaultPatterns + MHLIgnore.volumeNoise + opt.extraIgnorePatterns,
+                               files: entries, directories: dirs.directories)
+        return try history.append(list)
+    }
+}
+
+/// Files whose hashes contradict the destination's MHL history: the destination is not sealed.
+struct SealConflict: Error { var failures: [FileFailure] }
+
+// MARK: - Small helpers
+
+final class Throttle {
+    private let interval: TimeInterval
+    private var last = Date.distantPast
+    init(interval: TimeInterval) { self.interval = interval }
+    func ready() -> Bool {
+        let now = Date()
+        if now.timeIntervalSince(last) >= interval { last = now; return true }
+        return false
+    }
+}
+
+public enum ByteCount {
+    /// Decimal units, like Finder and drive labels.
+    public static func format(_ n: UInt64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB", "PB"]
+        var v = Double(n), i = 0
+        while v >= 1000 && i < units.count - 1 { v /= 1000; i += 1 }
+        return i == 0 ? "\(n) B" : String(format: "%.2f %@", v, units[i])
+    }
+}
+
+enum Host {
+    /// The short host name without a DNS lookup (`ProcessInfo.hostName` can block).
+    static var name: String {
+        var buf = [CChar](repeating: 0, count: 256)
+        gethostname(&buf, buf.count)
+        return String(cString: buf)
+    }
+}

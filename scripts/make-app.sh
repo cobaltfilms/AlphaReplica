@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Build AlphaReplica.app (universal unless --native) into ./build and sign it.
+#
+# Signing
+#   With a "Developer ID Application" identity in the keychain, every Mach-O is signed
+#   inside-out (the `replica` CLI first, then the app) with the hardened runtime and a
+#   secure timestamp. No --deep: each binary is named and signed on purpose.
+#   Without that identity the app is signed ad hoc (still with the hardened runtime) and a
+#   loud warning says it is only fit for this Mac. SIGN_IDENTITY=<name> picks an identity;
+#   SIGN_IDENTITY=- forces ad hoc. Any signing or verification failure stops the script.
+#
+# Notarizing (opt-in, Developer ID only)
+#   NOTARIZE=1 scripts/make-app.sh
+#   submits the signed app to Apple's notary service, staples the ticket, checks it with
+#   Gatekeeper and writes build/AlphaReplica-<version>.zip plus its SHA-256 (publish both).
+#   Credentials come from a notarytool keychain profile, created once in Terminal:
+#     xcrun notarytool store-credentials "AlphaReplica-notary" --apple-id <apple-id> --team-id <team-id>
+#   NOTARY_PROFILE=<name> uses another profile.
+#
+# Never run this while build/AlphaReplica.app is open: it is deleted and rebuilt.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+APP=build/AlphaReplica.app
+if pgrep -f "$PWD/$APP/Contents/MacOS/AlphaReplica" >/dev/null 2>&1; then
+    echo "✗ $APP is running. Quit it first: this script deletes and rebuilds it." >&2
+    exit 1
+fi
+
+VERSION=$(sed -n 's/.*static let string = "\(.*\)".*/\1/p' Sources/ReplicaMHL/MHLModel.swift)
+ARCHS=(--arch arm64 --arch x86_64)
+[[ "${1:-}" == "--native" ]] && ARCHS=()
+swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --product AlphaReplica
+swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --product replica
+BIN=$(swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --show-bin-path)
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN/AlphaReplica" "$APP/Contents/MacOS/AlphaReplica"
+cp "$BIN/replica" "$APP/Contents/MacOS/replica"
+cp Resources/AlphaReplica.icns "$APP/Contents/Resources/AlphaReplica.icns"
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>be.cobaltfilms.alphareplica</string>
+  <key>CFBundleName</key><string>AlphaReplica</string>
+  <key>CFBundleDisplayName</key><string>AlphaReplica</string>
+  <key>CFBundleExecutable</key><string>AlphaReplica</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AlphaReplica</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>GPL-3.0 · Cobalt Films</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>AlphaReplica reads camera cards and drives to copy and verify them.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>AlphaReplica copies to and verifies network shares.</string>
+</dict></plist>
+PLIST
+
+# ---- Signing ---------------------------------------------------------------
+# Strip Finder metadata and other extended attributes codesign rejects.
+xattr -cr "$APP"
+IDENTITY="${SIGN_IDENTITY:-}"
+if [[ -z "$IDENTITY" ]]; then
+    IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -o 'Developer ID Application: [^"]*' | head -1 || true)
+fi
+if [[ -n "$IDENTITY" && "$IDENTITY" != "-" ]]; then
+    echo "==> Signing with: $IDENTITY (hardened runtime, secure timestamp)"
+    SIGN=(codesign --force --sign "$IDENTITY" --options runtime --timestamp)
+else
+    IDENTITY="-"
+    cat >&2 <<'WARN'
+
+  ********************************************************************************
+  *  WARNING: no "Developer ID Application" identity found — signing AD HOC.      *
+  *  This build runs on this Mac only. Gatekeeper will refuse it elsewhere, it     *
+  *  cannot be notarized, and it must not be published or handed to anyone.       *
+  ********************************************************************************
+
+WARN
+    SIGN=(codesign --force --sign - --options runtime)
+fi
+# Inside-out: the helper executable first, then the bundle (which signs the main executable).
+"${SIGN[@]}" "$APP/Contents/MacOS/replica"
+"${SIGN[@]}" "$APP"
+codesign --verify --strict --verbose=2 "$APP"
+codesign -dv "$APP" 2>&1 | grep -E "^(Authority|TeamIdentifier|Timestamp|CodeDirectory)" || true
+
+# ---- Notarizing (opt-in) ----------------------------------------------------
+if [[ "${NOTARIZE:-0}" == "1" ]]; then
+    if [[ "$IDENTITY" != "Developer ID Application"* ]]; then
+        echo "✗ NOTARIZE=1 needs a Developer ID Application signature; this build is signed with '$IDENTITY'." >&2
+        exit 1
+    fi
+    PROFILE="${NOTARY_PROFILE:-AlphaReplica-notary}"
+    if ! xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
+        echo "✗ The notarytool profile '$PROFILE' cannot be used (missing, or the keychain is locked)." >&2
+        echo "  Create it once in Terminal:" >&2
+        echo "    xcrun notarytool store-credentials \"$PROFILE\" --apple-id <apple-id> --team-id <team-id>" >&2
+        exit 1
+    fi
+    ZIP="build/AlphaReplica-${VERSION}.zip"
+    rm -f "$ZIP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    echo "==> Notarizing (profile $PROFILE)…"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
+    echo "==> Stapling…"
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+    spctl --assess --type execute -vv "$APP"
+    # The stapled app is what gets published: zip it again, then record its checksum.
+    rm -f "$ZIP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    (cd build && shasum -a 256 "$(basename "$ZIP")" | tee "$(basename "$ZIP").sha256")
+    echo "==> Publish $ZIP and $ZIP.sha256"
+fi
+echo "$APP (AlphaReplica $VERSION, signed: $IDENTITY)"

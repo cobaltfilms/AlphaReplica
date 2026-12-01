@@ -1,0 +1,38 @@
+# CLAUDE.md
+
+AlphaReplica — verified offload (OFFLOAD), plain verified copies (COPY), LTO archive (TAPE)
+for the Alpha suite. macOS 14+, SwiftPM, **GPL-3.0**, open source like the whole suite
+(Paul, 2026-12-01; public home github.com/cobaltfilms/AlphaReplica, not yet published).
+
+Read `SPEC.md` (product, decisions, milestones) and `README.md` (layout, commands) first.
+
+## Commands
+
+```bash
+swift build
+swift test                              # run serially; media tests need ffmpeg
+.build/debug/AlphaReplica --selftest    # drives the real app model end to end
+.build/debug/AlphaReplica --snapshot out.png [--copy|--tape|--history|--automation]
+scripts/interop-ascmhl.sh               # cross-check MHLs with the ASC reference tool (needs uv)
+scripts/make-app.sh [--native]          # build/AlphaReplica.app — never while the app is running
+```
+
+## Rules learnt the hard way
+
+- **Never rebuild `build/AlphaReplica.app` while it runs** (check `ps`); Paul copies real cards with it.
+- **Only run a binary after a successful build**: a failed build once launched the old app on Paul's screen.
+- **Self-tests and tests write only to temporary folders** (journal, reports, settings).
+- **Settings must decode old files**: every new field gets a default in `init(from:)`; a file that
+  cannot be read is set aside, never overwritten.
+- **The archive Mac is production** (host and login in `CLAUDE.local.md`, kept out of git): Canister mounts LTO there. Read-only by default;
+  never open a drive another program has mounted (`LTFSDriver.busy`), never flash firmware or write
+  a tape without Paul. Test binaries go to `~/AlphaReplica-test/`.
+- **No secrets in sources or history** (the suite is public).
+- Vendor SDKs / tools (RAW SDKs, ARRI `arrirawhde`, `art-cmd`, IBM ITDT) are never committed or
+  linked; they are separate processes (see docs/plugins.md).
+- Competitor manuals in `docs/*.pdf` are copyrighted and git-ignored.
+
+## Dependencies
+
+Zero external packages so far (xxHash vendored). AlphaShared may now be used (open source) — planned
+for the updater and bug reports; see SPEC.md › To do for what must happen first.

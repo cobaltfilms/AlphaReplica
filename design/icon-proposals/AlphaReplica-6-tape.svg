@@ -1,0 +1,12 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Alpha suite icon: shared slate tile + serif family mark A; AlphaReplica violet motif -->
+  <rect width="1024" height="1024" rx="220" fill="#22272e"/>
+  <rect x="44" y="44" width="936" height="936" rx="192" fill="none" stroke="#2d333b" stroke-width="8"/>
+  <text x="512" y="600" font-family="Didot, 'Times New Roman', serif" font-weight="bold" font-size="560" fill="#ffffff" text-anchor="middle">A</text>
+  <!-- an LTO-style cartridge: body, reel, write-protect tab -->
+  <rect x="262" y="668" width="500" height="150" rx="26" fill="#a48cff"/>
+  <circle cx="512" cy="743" r="52" fill="#22272e"/>
+  <circle cx="512" cy="743" r="18" fill="#a48cff"/>
+  <rect x="300" y="700" width="96" height="30" rx="8" fill="#22272e" opacity="0.55"/>
+  <rect x="628" y="756" width="96" height="30" rx="8" fill="#22272e" opacity="0.55"/>
+</svg>

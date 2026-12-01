@@ -1,0 +1,8 @@
+{
+ "1-twin": "Twin — the original and its exact copy",
+ "2-seal": "Seal — a copy that has been verified",
+ "3-fanout": "Fan-out — one card, read once, written to several drives",
+ "4-stack": "Stack — copies stacked behind the card",
+ "5-hash": "Hash — checksum blocks ending in a check",
+ "6-tape": "Tape — the archive: a cartridge with its reel"
+}

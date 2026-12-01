@@ -1,0 +1,9 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Alpha suite icon: shared slate tile + serif family mark A; AlphaReplica violet motif -->
+  <rect width="1024" height="1024" rx="220" fill="#22272e"/>
+  <rect x="44" y="44" width="936" height="936" rx="192" fill="none" stroke="#2d333b" stroke-width="8"/>
+  <text x="512" y="600" font-family="Didot, 'Times New Roman', serif" font-weight="bold" font-size="560" fill="#ffffff" text-anchor="middle">A</text>
+  <!-- two identical bars: the original and its replica -->
+  <rect x="232" y="680" width="560" height="42" rx="21" fill="#a48cff"/>
+  <rect x="232" y="758" width="560" height="42" rx="21" fill="#a48cff" opacity="0.65"/>
+</svg>

@@ -1,0 +1,1 @@
+{ "id": "example", "name": "Example plugin", "extensions": ["xyz"], "executable": "example-plugin", "protocol": 1 }

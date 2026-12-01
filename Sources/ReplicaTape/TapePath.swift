@@ -1,0 +1,78 @@
+import Foundation
+
+/// Where a unit lands on a tape, and which folders may be archived at all.
+///
+/// A unit's `pathOnTape` can come from Cockpit (or any planning tool speaking the bridge
+/// JSON), so it is checked like any outside input: plain folder names under the tape root,
+/// never "..", never absolute, never a control character. The folder it resolves to must
+/// stay inside the mounted tape, even through a symbolic link already on the tape.
+public enum TapePath {
+    public struct Refusal: Error, CustomStringConvertible, Equatable {
+        public let description: String
+        public init(_ d: String) { description = d }
+    }
+
+    /// `pathOnTape` if it is a plain relative path ("Film/MASTER"); throws otherwise.
+    @discardableResult
+    public static func validate(_ path: String) throws -> String {
+        let shown = printable(path)
+        guard !path.isEmpty else { throw Refusal("The tape path is empty.") }
+        guard !path.hasPrefix("/") else { throw Refusal("The tape path “\(shown)” is absolute; it must be relative to the tape.") }
+        guard !path.unicodeScalars.contains(where: isControl) else { throw Refusal("The tape path “\(shown)” contains control characters.") }
+        for c in path.split(separator: "/", omittingEmptySubsequences: false) {
+            if c.isEmpty { throw Refusal("The tape path “\(shown)” has an empty folder name.") }
+            if c == "." || c == ".." { throw Refusal("The tape path “\(shown)” uses “\(c)”; only plain folder names are allowed.") }
+        }
+        return path
+    }
+
+    /// The unit's folder on the tape mounted at `root`. Refuses anything that would land outside the tape.
+    public static func destination(for path: String, root: URL) throws -> URL {
+        let rel = try validate(path)
+        let base = root.standardizedFileURL.path
+        let dest = root.appendingPathComponent(rel, isDirectory: true).standardizedFileURL
+        guard inside(dest.path, base) else { throw Refusal("The tape path “\(printable(path))” leads outside the tape.") }
+        // A folder already on the tape may be a symbolic link: what exists of the path must resolve inside the tape too.
+        var existing = dest
+        while !FileManager.default.fileExists(atPath: existing.path) && existing.path != base {
+            existing = existing.deletingLastPathComponent()
+        }
+        guard inside(existing.resolvingSymlinksInPath().path, root.standardizedFileURL.resolvingSymlinksInPath().path, orEqual: true) else {
+            throw Refusal("The tape path “\(printable(path))” goes through a link that leads outside the tape.")
+        }
+        return dest
+    }
+
+    /// A folder to archive, as a planning tool names it: an absolute path without control characters or "..".
+    public static func source(_ path: String) throws -> URL {
+        let shown = printable(path)
+        guard path.hasPrefix("/") else { throw Refusal("The folder “\(shown)” is not an absolute path.") }
+        guard !path.unicodeScalars.contains(where: isControl) else { throw Refusal("The folder “\(shown)” contains control characters.") }
+        guard !path.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) else {
+            throw Refusal("The folder “\(shown)” uses “.” or “..”; give its plain absolute path.")
+        }
+        return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+    }
+
+    /// Whether `source` is inside one of `roots`. An empty list allows every folder (the behaviour before the list existed).
+    public static func isAllowed(source: URL, roots: [String]) -> Bool {
+        let wanted = roots.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !wanted.isEmpty else { return true }
+        let s = source.standardizedFileURL.resolvingSymlinksInPath().path
+        return wanted.contains { r in
+            inside(s, URL(fileURLWithPath: r, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path, orEqual: true)
+        }
+    }
+
+    static func inside(_ path: String, _ base: String, orEqual: Bool = false) -> Bool {
+        if orEqual && path == base { return true }
+        return path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+    }
+
+    static func isControl(_ u: Unicode.Scalar) -> Bool { u.value < 0x20 || (0x7F...0x9F).contains(u.value) }
+
+    /// For messages: control characters made visible.
+    static func printable(_ s: String) -> String {
+        String(String.UnicodeScalarView(s.unicodeScalars.flatMap { isControl($0) ? Array("\\u{\(String($0.value, radix: 16))}".unicodeScalars) : [$0] }))
+    }
+}

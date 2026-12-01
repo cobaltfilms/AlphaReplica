@@ -1,0 +1,94 @@
+import XCTest
+import PDFKit
+@testable import ReplicaReports
+import ReplicaEngine
+import ReplicaKit
+import ReplicaMHL
+
+final class CertificateTests: XCTestCase {
+    var root: URL!
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("replica-cert-\(UUID().uuidString)")
+        let card = root.appendingPathComponent("A012_SXS/XDROOT/Clip")
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        // Enough files to need a second page.
+        for i in 1...140 { try Data(repeating: UInt8(i), count: 1000 + i).write(to: card.appendingPathComponent(String(format: "A012C%03d_261201_R3KQ.MXF", i))) }
+    }
+    override func tearDownWithError() throws { try? FileManager.default.removeItem(at: root) }
+
+    func runJob() throws -> (CopyResult, CopyOptions) {
+        var o = CopyOptions(); o.algorithms = [.xxh128, .md5]
+        let spec = CopyJobSpec(source: root.appendingPathComponent("A012_SXS"),
+                               destinations: [root.appendingPathComponent("RAID/A012_SXS"), root.appendingPathComponent("NAS/A012_SXS")], options: o)
+        return (try CopyEngine(journal: nil).run(spec), o)
+    }
+
+    func testWritesPDFCSVAndJSON() throws {
+        let (r, o) = try runJob()
+        XCTAssertTrue(r.isSealed)
+        let info = CardInfo(kind: .sony, media: .camera, formatDescription: "Sony · XAVC / X-OCN", clipCount: 140, reelName: "A012_SXS")
+        let cert = Certificate(result: r, options: o, project: ProjectInfo(name: "Projet Exemple", shootDay: "DAY04", operatorName: "A. Dupont"),
+                               card: "A012_SXS", info: info, reportNumber: "0012")
+        let w = try cert.write(to: root.appendingPathComponent("Reports"))
+
+        let pdf = try XCTUnwrap(PDFDocument(url: try XCTUnwrap(w.pdf)))
+        XCTAssertGreaterThanOrEqual(pdf.pageCount, 2)
+        let text = (0..<pdf.pageCount).compactMap { pdf.page(at: $0)?.string }.joined(separator: "\n")
+        XCTAssertTrue(text.contains("VERIFIED"))
+        XCTAssertTrue(text.contains("Projet Exemple"))
+        XCTAssertTrue(text.contains("Page 1 of \(pdf.pageCount)"))
+        let someHash = try XCTUnwrap(r.sourceHashes["XDROOT/Clip/A012C140_261201_R3KQ.MXF"]?[.xxh128])
+        XCTAssertTrue(text.contains(someHash), "every file's checksum is in the PDF")
+        XCTAssertTrue(text.contains(try XCTUnwrap(cert.destinations[0].mhlSHA256)))
+
+        let csv = try String(contentsOf: w.csv, encoding: .utf8).split(separator: "\n")
+        XCTAssertEqual(csv.first, "path,size,xxh128,md5,destination_1,destination_2")
+        XCTAssertEqual(csv.count, 141)
+        XCTAssertTrue(csv[1].hasSuffix(",verified,verified"))
+
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: w.json)) as! [String: Any]
+        XCTAssertEqual(json["sealed"] as? Bool, true)
+        XCTAssertEqual((json["files"] as? [Any])?.count, 140)
+        XCTAssertEqual(cert.files.first?.size, 1001)
+    }
+
+    func testUnsealedCertificateSaysSo() throws {
+        let (r0, o) = try runJob()
+        var r = r0
+        r.destinations[1].state = .failed
+        r.destinations[1].failures = [FileFailure(path: "XDROOT/Clip/A012C001_261201_R3KQ.MXF", kind: .mismatch, detail: "test")]
+        let cert = Certificate(result: r, options: o, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "0001")
+        let w = try cert.write(to: root.appendingPathComponent("Reports"))
+        let text = PDFDocument(url: w.pdf!)!.page(at: 0)!.string!
+        XCTAssertTrue(text.contains("NOT SEALED"))
+        XCTAssertTrue(text.contains("mismatch"))
+        XCTAssertTrue(try String(contentsOf: w.csv, encoding: .utf8).contains(",verified,failed"))
+    }
+
+    /// Security review L3: a file name from a card must not become a spreadsheet formula.
+    func testCSVNeverStartsACellWithAFormula() throws {
+        let card = root.appendingPathComponent("A012_SXS")
+        for name in ["=HYPERLINK(\"http-x\",\"open\").mov", "+1+cmd.mov", "-2.mov", "@SUM(A1).mov"] {
+            try Data("x".utf8).write(to: card.appendingPathComponent(name))
+        }
+        let (r, o) = try runJob()
+        let cert = Certificate(result: r, options: o, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "0002")
+        let lines = cert.csvText().split(separator: "\n").map(String.init)
+        for l in lines.dropFirst() {
+            XCTAssertFalse(["=", "+", "-", "@"].contains(l.first.map(String.init) ?? ""), l)
+            XCTAssertFalse(l.hasPrefix("\"=") || l.hasPrefix("\"+") || l.hasPrefix("\"-") || l.hasPrefix("\"@"), l)
+        }
+        XCTAssertTrue(lines.contains { $0.hasPrefix("\"'=HYPERLINK(\"\"http-x\"\",\"\"open\"\").mov\",") })
+        XCTAssertTrue(lines.contains { $0.hasPrefix("'@SUM(A1).mov,") })
+        XCTAssertEqual(TextSafety.csvCell("\tx"), "'\tx")
+        XCTAssertEqual(TextSafety.csvCell("A012C001.MXF"), "A012C001.MXF")
+    }
+
+    /// Security review L3: names printed by the CLI cannot drive the terminal.
+    func testTerminalTextShowsControlCharacters() {
+        let s = TextSafety.terminal("clip\u{1B}]0;owned\u{07}\u{1B}[2J\rX\u{202E}vom.exe\u{9B}")
+        XCTAssertFalse(s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x202E || $0.value == 0x9B })
+        XCTAssertTrue(s.hasPrefix("clip\\u{1B}]0;owned\\u{7}"))
+        XCTAssertEqual(TextSafety.terminal("A012/Café.mov"), "A012/Café.mov")
+    }
+}

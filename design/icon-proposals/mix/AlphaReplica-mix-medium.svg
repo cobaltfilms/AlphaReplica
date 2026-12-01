@@ -1,0 +1,18 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Alpha suite icon: shared slate tile + serif family mark A; AlphaReplica motif: a card copied to two sealed destinations -->
+  <rect width="1024" height="1024" rx="220" fill="#22272e"/>
+  <rect x="44" y="44" width="936" height="936" rx="192" fill="none" stroke="#2d333b" stroke-width="8"/>
+  <text x="512" y="600" font-family="Didot, 'Times New Roman', serif" font-weight="bold" font-size="560" fill="#ffffff" text-anchor="middle">A</text>
+  <path d="M236 682 H322 L346 706 V786 Q346 798 334 798 H236 Q224 798 224 786 V694 Q224 682 236 682 Z" fill="#a48cff"/>
+  <g fill="#22272e">
+    <rect x="240" y="694" width="14" height="24" rx="3"/>
+    <rect x="262" y="694" width="14" height="24" rx="3"/>
+    <rect x="284" y="694" width="14" height="24" rx="3"/>
+    <rect x="306" y="694" width="14" height="24" rx="3"/>
+  </g>
+  <path d="M346 740 H392 C 452 740, 446 690, 516 690 H730 M392 740 C 452 740, 446 790, 516 790 H730" fill="none" stroke="#a48cff" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <g opacity="1"><circle cx="780" cy="690" r="40" fill="#a48cff"/>
+  <path d="M762 691 L776 705 L799 676" fill="none" stroke="#22272e" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/></g>
+  <g opacity="1"><circle cx="780" cy="790" r="40" fill="#a48cff"/>
+  <path d="M762 791 L776 805 L799 776" fill="none" stroke="#22272e" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/></g>
+</svg>

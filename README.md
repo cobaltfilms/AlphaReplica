@@ -1,0 +1,92 @@
+# AlphaReplica
+
+Verified offload for set and post, part of the Alpha suite (AlphaSUB, AlphaDCP).
+Copy cards, shuttle drives and folders to local drives, SMB shares and LTO;
+read every copy back; seal it with an ASC MHL; hand out a copy certificate and
+a picture report. GPL-3.0.
+
+- Product & architecture: [`SPEC.md`](SPEC.md)
+- Interface proposal: [`design/alphareplica-ui.html`](design/alphareplica-ui.html)
+- Competitor manuals (Hedge, ShotPut, ARRI HDE): `docs/` (not redistributed)
+
+## Status
+
+- **M1 engine** — done: hashing, ASC MHL v2, copy engine, journal/resume, CLI.
+- **M2 offload app** — done: OFFLOAD (shoot cards), card detection, folder templates,
+  copy certificate (PDF/CSV/JSON), eject guard, HISTORY.
+- **M3 automation** — done: COPY (drives and folders as they are), watch rules for drives
+  and folders, incremental shuttle copies, SMB shares mounted and remounted by the app,
+  ntfy / webhook notifications, menu-bar mode.
+- **M4 tape** — done, **not yet run on a physical drive**: TAPE workspace, catalogue,
+  Canister import, planner (films never split), LTFS write with read-back, restore verified
+  against the catalogue, case-insert labels, catalogue export, Cockpit bridge (AlphaReplica
+  side; Cockpit endpoints still to write, see docs/bridge.md).
+- **M5 picture report** — done: ffprobe/ffmpeg or AVFoundation for ProRes, H.264, HEVC,
+  DNx, XAVC/MXF…; RAW through separate programs (never linked, GPL-safe), see
+  [docs/plugins.md](docs/plugins.md): REDline adapter (R3D), ARRI Reference Tool adapter
+  (ARRIRAW/HDE/ARRICORE), Blackmagic RAW plugin source (`Plugins/braw`, MIT, build with the
+  SDK), plugin protocol for anything else. Camera metadata (EI, WB, lens, shutter) in the report.
+- **ARRIRAW → HDE** — "Create HDE" on a sealed ALEXA 35/265 card, via ARRI's `arrirawhde`
+  (installed by the user): encoded once from the RAID copy, then copied and sealed elsewhere.
+
+## Build & test
+
+```bash
+swift build
+swift test                      # run serially; media tests need ffmpeg
+scripts/interop-ascmhl.sh       # cross-check with the ASC reference tool (needs uv)
+swift run AlphaReplica          # the app (or scripts/make-app.sh → build/AlphaReplica.app)
+scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning
+NOTARIZE=1 scripts/make-app.sh  # release: notarize, staple, zip + SHA-256 to publish
+.build/debug/AlphaReplica --selftest              # drives the real app model end to end
+.build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data
+```
+
+Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2).
+
+## CLI
+
+```bash
+replica copy /Volumes/A012_SXS /Volumes/RAID/PEX/DAY04 /Volumes/NAS/PEX/DAY04 --hash xxh128,md5
+replica resume <job-id>          # after a cable pull, ^C or crash
+replica jobs
+replica verify /Volumes/RAID/PEX/DAY04/A012_SXS
+replica hash clip.mov --hash xxh64,xxh128
+replica copy … --certificate ~/Reports --project "Projet Exemple" --author "A. Dupont" --pictures
+replica copy /Volumes/NAVETTE_03 /Volumes/RAID --incremental   # shuttle: only what is not sealed yet
+replica tapes                                                   # LTFS drives + preflight (ltfs, mkltfs, macFUSE)
+replica catalog import-canister "<Canister data folder>" --pad 3
+replica catalog search A009C014
+replica catalog export ~/Library/Application\ Support/AlphaReplica/Export
+```
+
+`copy` reads the source once and writes every destination in parallel, reads
+each destination back from the medium, copies a mismatching file again once,
+and seals a destination only when every file matched. A card that carries its
+own `ascmhl/` history is checked against it and the history is continued at the
+destination. Existing different files are never overwritten: a file already on a
+destination is copied again only if this job wrote it, or to repair a damaged copy
+of the very file that destination's own MHL sealed; anything else is a conflict and
+the destination is not sealed. A copy that still fails verification is set aside as
+`<name>.replica-partial` (its bytes kept), so the next Start copies it afresh. A
+file missing from a destination is copied even if that destination's MHL recorded
+another file under the same name, but the destination is then not sealed (its
+history would have to say "failed"); the message says which generation and how to
+start a new folder or history. Names a destination cannot keep apart (`A001.MOV`
+beside `a001.mov` on a case-insensitive volume, the same accented name in two
+Unicode forms) are refused before anything is written.
+
+## Layout
+
+| Target | Holds |
+|---|---|
+| `CXXHash` | vendored xxHash (C) |
+| `ReplicaHash` | xxh64 / xxh3 / xxh128 / MD5 / SHA1 / C4, streaming and multi-algorithm |
+| `ReplicaMHL` | ASC MHL v2 read/write, history + chain, directory hashes, verifier |
+| `ReplicaEngine` | copy engine, read-back, heal, seal, SQLite job journal |
+| `ReplicaKit` | card detection, folder templates, auto labels, presets |
+| `ReplicaReports` | copy certificate + picture report: PDF, CSV, JSON; tape labels |
+| `ReplicaMedia` | clip metadata and stills (ffprobe/ffmpeg when installed, AVFoundation otherwise) |
+| `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, Cockpit bridge |
+| `AlphaReplica` | the macOS app (`Sources/AlphaReplicaApp`) |
+| `replica` | command-line tool |

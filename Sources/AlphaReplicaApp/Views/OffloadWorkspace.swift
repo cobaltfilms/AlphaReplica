@@ -1,0 +1,549 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import ReplicaEngine
+import ReplicaKit
+import ReplicaHash
+import ReplicaMedia
+
+/// The three-pane copy screen. OFFLOAD (shoot cards) and COPY (drives and folders as they are)
+/// share it; each shows its own sources and transfers, and the same destinations.
+struct TransferWorkspace: View {
+    let mode: SourceMode
+    var body: some View {
+        HStack(spacing: 1) {
+            SourcesPane(mode: mode).frame(width: 300)
+            TransfersPane(mode: mode).frame(minWidth: 520, maxWidth: .infinity)
+            DestinationsPane(mode: mode).frame(width: 330)
+        }
+        .background(Theme.line)
+    }
+}
+
+// MARK: - Sources
+
+struct SourcesPane: View {
+    @EnvironmentObject var model: OffloadModel
+    let mode: SourceMode
+    @State private var tab = 0
+    @State private var dropHover = false
+    @State private var browsing = false
+
+    var body: some View {
+        let mine = model.sources(in: mode)
+        VStack(spacing: 0) {
+            PaneHeader(tabs: [mode == .offload ? "Cards" : "Sources"], selected: $tab, note: "\(mine.count) ready")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if mode == .offload {
+                        let cameras = mine.filter { $0.info.media != .sound }
+                        let sound = mine.filter { $0.info.media == .sound }
+                        if !cameras.isEmpty { SectionLabel(title: "Camera", note: "\(cameras.count)"); ForEach(cameras) { SourceCard(source: $0) } }
+                        if !sound.isEmpty { SectionLabel(title: "Sound", note: "\(sound.count)"); ForEach(sound) { SourceCard(source: $0) } }
+                        if mine.isEmpty {
+                            hint("Insert a camera or sound card. It appears here, labelled and linked to your destinations.")
+                        }
+                    } else {
+                        let watched = mine.filter { $0.ruleID != nil }
+                        let manual = mine.filter { $0.ruleID == nil }
+                        if !watched.isEmpty { SectionLabel(title: "Watched", note: "\(watched.count)"); ForEach(watched) { SourceCard(source: $0) } }
+                        if !manual.isEmpty { SectionLabel(title: "Drives and folders", note: "\(manual.count)"); ForEach(manual) { SourceCard(source: $0) } }
+                        if mine.isEmpty {
+                            hint("Copied as they are, under their own name, verified and sealed. Pick a drive below or drop a folder.")
+                        }
+                        if !model.otherDrives.isEmpty {
+                            SectionLabel(title: "Other drives", note: "\(model.otherDrives.count)")
+                            ForEach(model.otherDrives) { v in OtherDriveRow(volume: v) }
+                        }
+                    }
+                    Button { browsing = true } label: {
+                        VStack(spacing: 2) {
+                            Text("Browse drives…").font(Theme.ui(11.5, .medium))
+                            Text(mode == .offload ? "or drop a card or a folder of rushes" : "or drop a drive or a folder").font(Theme.ui(10.5))
+                        }
+                        .foregroundStyle(dropHover ? Theme.accent : Theme.t3)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .background(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? Theme.accent : Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10).padding(.vertical, 10)
+                    .dropDestination(for: URL.self) { urls, _ in
+                        urls.forEach { model.addSourceFolder($0, mode: mode) }
+                        return !urls.isEmpty
+                    } isTargeted: { dropHover = $0 }
+                }
+            }
+        }
+        .background(Theme.b2)
+        .sheet(isPresented: $browsing) {
+            FolderBrowser(title: mode == .offload ? "Choose a card or a folder of rushes" : "Choose a drive or a folder to copy",
+                          action: "Add") { model.addSourceFolder($0, mode: mode) }
+        }
+    }
+
+    func hint(_ s: String) -> some View {
+        Text(s).font(Theme.ui(11.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12).padding(.top, 16)
+    }
+}
+
+struct SourceCard: View {
+    @EnvironmentObject var model: OffloadModel
+    let source: SourceItem
+    @State private var editing = false
+    @State private var draft = ""
+
+    var body: some View {
+        let selected = model.selectedSourceID == source.id
+        let status = model.status(of: source)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                CardIcon(kind: source.info.kind, media: source.info.media)
+                VStack(alignment: .leading, spacing: 1) {
+                    if editing {
+                        TextField("Label", text: $draft, onCommit: { model.rename(source, to: draft); editing = false })
+                            .textFieldStyle(.plain).font(Theme.ui(12.5, .semibold))
+                    } else {
+                        Text(source.label).font(Theme.ui(12.5, .semibold)).lineLimit(1)
+                            .onTapGesture(count: 2) { draft = source.label; editing = true }
+                            .help("Double-click to rename")
+                    }
+                    Text(subtitle).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                Pill(text: status.0, style: status.1)
+            }
+            HStack {
+                Text(source.info.clipCount > 0 ? "\(source.info.clipCount) \(source.info.media == .sound ? "files" : "clips")" : " ").lineLimit(1)
+                Spacer()
+                Text(sizeText)
+            }
+            .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+            if let cap = source.capacity, cap > 0 {
+                Bar(fraction: Double(source.usedBytes) / Double(cap), color: Theme.rgb(0x5A5A5A))
+            }
+            if !model.settings.destinations.isEmpty {
+                FlowLinks(source: source)
+            }
+            Text("→ \(model.relativePath(for: source))/").font(Theme.mono(9.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.head)
+                .help("Folder created on each destination")
+        }
+        .padding(.horizontal, 11).padding(.vertical, 10)
+        .raised()
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(selected ? Theme.accent : Color.clear, lineWidth: 1.5))
+        .padding(.horizontal, 10).padding(.bottom, 8)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectedSourceID = source.id }
+        .draggable(source.id)
+        .contextMenu {
+            Button("Rename…") { draft = source.label; editing = true }
+            Button(source.mode == .offload ? "Move to Copy (copy as it is)" : "Move to Offload (shoot card)") {
+                model.move(source, to: source.mode == .offload ? .copy : .offload)
+            }
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([source.url]) }
+            if source.isEjectable { Button("Eject") { model.requestEject(source) } }
+            Divider()
+            Button("Remove from sources") { model.removeSource(source) }
+        }
+    }
+
+    var subtitle: String {
+        if source.isFolder { return source.url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+        let what = source.info.formatDescription
+        return source.name == source.label ? what : "\(source.name) · \(what)"
+    }
+
+    var sizeText: String {
+        if let cap = source.capacity, cap > 0 { return "\(ByteCount.format(source.usedBytes)) / \(ByteCount.format(cap))" }
+        return source.usedBytes > 0 ? ByteCount.format(source.usedBytes) : "…"
+    }
+}
+
+/// The card's links to destinations, in destination colours; click to toggle.
+struct FlowLinks: View {
+    @EnvironmentObject var model: OffloadModel
+    let source: SourceItem
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(model.settings.destinations) { d in
+                let on = source.targets.contains(d.id)
+                Button { model.toggleLink(source: source, destination: d.id) } label: {
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2).fill(on ? d.kind.color : Theme.t3.opacity(0.4)).frame(width: 7, height: 7)
+                        Text(d.name).lineLimit(1)
+                    }
+                    .font(Theme.ui(10)).foregroundStyle(on ? Theme.t1 : Theme.t3)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 4).fill(on ? d.kind.color.opacity(0.14) : Color.clear))
+                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(on ? Color.clear : Theme.rgb(0x333333)))
+                }
+                .buttonStyle(.plain)
+                .help(on ? "Copied to \(d.name). Click to leave it out." : "Click to copy to \(d.name) too")
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+struct OtherDriveRow: View {
+    @EnvironmentObject var model: OffloadModel
+    let volume: MountedVolume
+    @State private var browsing = false
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: volume.isNetwork ? "network" : "externaldrive").font(.system(size: 11)).foregroundStyle(Theme.t3).frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(volume.name).font(Theme.ui(11.5)).lineLimit(1)
+                Text("\(ByteCount.format(volume.used)) used · \(volume.format)").font(Theme.ui(10)).foregroundStyle(Theme.t3).lineLimit(1)
+            }
+            Spacer()
+            Button("Copy") { model.addSourceFolder(volume.url, mode: .copy) }.buttonStyle(ConsoleButtonStyle(small: true))
+                .help("Copy this drive as it is")
+            Menu {
+                Button("Copy this drive as it is") { model.addSourceFolder(volume.url, mode: .copy) }
+                Button("Copy a folder from it…") { browsing = true }
+                Button("Offload it as a shoot card") { model.addSourceFolder(volume.url, mode: .offload) }
+                Button("Use as destination") { model.addDestination(volume.url) }
+            } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.t2) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        }
+        .padding(.horizontal, 12).frame(height: 36)
+        .draggable(volume.url)
+        .sheet(isPresented: $browsing) {
+            FolderBrowser(title: "Choose a folder on \(volume.name)", action: "Copy", start: volume.url) { model.addSourceFolder($0, mode: .copy) }
+        }
+    }
+}
+
+struct CardIcon: View {
+    let kind: CardInfo.Kind
+    let media: CardInfo.Media
+    var body: some View {
+        let symbol: String = {
+            switch media {
+            case .sound: return "waveform"
+            case .data: return kind == .photo ? "photo" : "externaldrive"
+            case .camera: return kind == .red || kind == .arri ? "film" : "sdcard"
+            }
+        }()
+        Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(Theme.t2)
+            .frame(width: 26, height: 26).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x2C2C2C)))
+    }
+}
+
+// MARK: - Destinations
+
+struct DestinationsPane: View {
+    @EnvironmentObject var model: OffloadModel
+    let mode: SourceMode
+    @State private var tab = 0
+    @State private var dropHover = false
+    @State private var connecting = false
+    @State private var browsing = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PaneHeader(tabs: ["Destinations", "Settings"], selected: $tab, note: "\(model.settings.destinations.count)")
+            ScrollView {
+                if tab == 0 { destinations } else { SettingsPanel(mode: mode) }
+            }
+        }
+        .background(Theme.b2)
+        .sheet(isPresented: $connecting) { ConnectShareSheet().environmentObject(model) }
+        .sheet(isPresented: $browsing) {
+            FolderBrowser(title: "Choose where copies go", action: "Add", allowsNewFolder: true) { model.addDestination($0) }
+        }
+    }
+
+    var destinations: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "Copies go to", note: "drag a source here")
+            ForEach(model.settings.destinations) { d in DestinationCard(destination: d) }
+            HStack(spacing: 8) {
+                Button { browsing = true } label: {
+                    Text("Add a drive or folder…").font(Theme.ui(11)).foregroundStyle(dropHover ? Theme.accent : Theme.t3)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? Theme.accent : Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                }
+                .buttonStyle(.plain)
+                .dropDestination(for: URL.self) { urls, _ in urls.forEach { model.addDestination($0) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
+                Button { connecting = true } label: {
+                    Label("Share", systemImage: "network").font(Theme.ui(11)).foregroundStyle(Theme.t3)
+                        .frame(width: 86, height: 40)
+                        .background(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                }
+                .buttonStyle(.plain).help("Connect to an SMB share; AlphaReplica mounts it again whenever it drops")
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+
+            SectionLabel(title: mode == .offload ? "Folder for shoot cards" : "Folder for copies")
+            Text(model.templatePreview(mode)).font(Theme.mono(11)).foregroundStyle(Theme.t2)
+                .padding(.horizontal, 12).lineLimit(2).truncationMode(.middle)
+            Text("Change it under Settings.").font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 3)
+        }
+    }
+}
+
+struct DestinationCard: View {
+    @EnvironmentObject var model: OffloadModel
+    let destination: DestinationConfig
+    @State private var dropHover = false
+
+    var body: some View {
+        let d = destination
+        let online = model.isOnline(d)
+        let space = model.space(of: d)
+        let queued = model.queuedBytes(for: d)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 3).fill(d.kind.color).frame(width: 10, height: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(d.name).font(Theme.ui(12.5, .semibold)).lineLimit(1)
+                    Text(d.remoteURL.map(SMBAddress.redacted) ?? d.path).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                if online {
+                    Menu {
+                        ForEach(DestinationKind.allCases) { k in
+                            Button { model.setKind(k, for: d) } label: { Text(k == d.kind ? "✓ \(k.title)" : k.title) }
+                        }
+                    } label: {
+                        HStack(spacing: 3) { Text(d.kind.short); Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)) }
+                            .font(.system(size: 9, weight: .semibold)).tracking(0.5)
+                            .padding(.horizontal, 5).padding(.vertical, 3)
+                            .foregroundStyle(d.kind.color)
+                            .background(RoundedRectangle(cornerRadius: 3).fill(d.kind.color.opacity(0.14)))
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .help("What this destination is. It sets its colour everywhere.")
+                } else {
+                    Pill(text: d.remoteURL != nil ? "Reconnecting" : "Offline", style: .warn)
+                }
+            }
+            if let s = space, s.total > 0, online {
+                GeometryReader { g in
+                    let used = Double(s.total - min(s.free, s.total)) / Double(s.total)
+                    let q = min(Double(queued) / Double(s.total), 1 - used)
+                    HStack(spacing: 0) {
+                        Rectangle().fill(d.kind.color).frame(width: g.size.width * used)
+                        Rectangle().fill(d.kind.color.opacity(0.4)).frame(width: g.size.width * q)
+                        Spacer(minLength: 0)
+                    }
+                    .background(Theme.rgb(0x111111))
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                }
+                .frame(height: 4)
+                HStack {
+                    Text("\(ByteCount.format(s.free)) free of \(ByteCount.format(s.total))").foregroundStyle(Theme.t2)
+                    Spacer(minLength: 6)
+                    if queued > 0 {
+                        Text(queued > s.free ? "needs \(ByteCount.format(queued))" : "+\(ByteCount.format(queued)) queued")
+                            .foregroundStyle(queued > s.free ? Theme.error : Theme.t2)
+                    }
+                }
+                .font(Theme.mono(10.5)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+        }
+        .padding(.horizontal, 11).padding(.vertical, 10)
+        .raised()
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? d.kind.color : Color.clear, lineWidth: 1.5))
+        .padding(.horizontal, 10).padding(.bottom, 8)
+        .dropDestination(for: String.self) { ids, _ in model.link(sourceIDs: ids, to: d.id); return !ids.isEmpty } isTargeted: { dropHover = $0 }
+        .contextMenu {
+            Picker("Kind", selection: Binding(get: { d.kind }, set: { model.setKind($0, for: d) })) {
+                ForEach(DestinationKind.allCases) { Text($0.title).tag($0) }
+            }
+            Toggle("Every new shoot card goes here", isOn: Binding(get: { d.receivesEveryCard }, set: { v in
+                if let i = model.settings.destinations.firstIndex(where: { $0.id == d.id }) { model.settings.destinations[i].receivesEveryCard = v }
+            }))
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([d.url]) }
+            Divider()
+            Button("Remove destination") { model.removeDestination(d) }
+        }
+    }
+}
+
+struct ConnectShareSheet: View {
+    @EnvironmentObject var model: OffloadModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var url = "smb://"
+    @State private var user = ""
+    @State private var password = ""
+    @State private var folder = ""
+    @State private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Connect to a network share").font(Theme.ui(15, .semibold))
+            Text("AlphaReplica mounts the share without a system dialog and mounts it again whenever it drops. The password goes to your login keychain.")
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true)
+            Form {
+                TextField("Share", text: $url, prompt: Text("smb://192.0.2.10/PROJECTS"))
+                TextField("Folder inside (optional)", text: $folder, prompt: Text("EXPORTS"))
+                TextField("User", text: $user, prompt: Text("guest if empty"))
+                SecureField("Password", text: $password)
+            }
+            .formStyle(.grouped)
+            HStack {
+                if busy { ProgressView().controlSize(.small); Text("Connecting…").foregroundStyle(Theme.t2) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Connect") {
+                    busy = true
+                    Task {
+                        await model.connectShare(url.trimmingCharacters(in: .whitespaces), user: user, password: password,
+                                                 subpath: folder.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")))
+                        busy = false
+                        if model.lastError == nil { dismiss() }
+                    }
+                }
+                .keyboardShortcut(.defaultAction).disabled(busy || !url.lowercased().hasPrefix("smb://") || url.count < 8)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+}
+
+struct SettingsPanel: View {
+    @EnvironmentObject var model: OffloadModel
+    let mode: SourceMode
+    var preset: Binding<Preset> { $model.settings.preset }
+
+    var templateBinding: Binding<String> {
+        Binding(get: { model.template(for: mode).pattern },
+                set: { v in if mode == .offload { model.settings.preset.folderTemplate = FolderTemplate(v) } else { model.settings.preset.dataTemplate = FolderTemplate(v) } })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: mode == .offload ? "Folder for shoot cards" : "Folder for copies")
+            TextField("", text: templateBinding)
+                .textFieldStyle(.plain).font(Theme.mono(11))
+                .padding(8).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
+                .padding(.horizontal, 12)
+            let problems = model.template(for: mode).problems()
+            Text(problems.isEmpty ? model.templatePreview(mode) : problemText(problems))
+                .font(Theme.mono(10.5)).foregroundStyle(problems.isEmpty ? Theme.t3 : Theme.error)
+                .padding(.horizontal, 12).padding(.top, 5).lineLimit(2)
+            Menu("Insert a token") {
+                ForEach(FolderTemplate.tokens, id: \.token) { t in
+                    Button("\(t.token)  \(t.meaning)") { templateBinding.wrappedValue += t.token }
+                }
+            }
+            .menuStyle(.borderlessButton).fixedSize().font(Theme.ui(11)).padding(.horizontal, 12).padding(.top, 6)
+            if mode == .copy {
+                Text("{card} is the source's name: a drive or folder lands as it is at the root of each destination.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
+            }
+
+            SectionLabel(title: "Verification")
+            Picker("", selection: preset.verification) {
+                Text("Size only").tag(VerificationMode.sizeOnly)
+                Text("Read back every copy").tag(VerificationMode.readBack)
+            }
+            .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12)
+            Text(model.settings.preset.verification == .readBack
+                 ? "Each copy is read back from the drive and compared. Only then is it sealed with an ASC MHL."
+                 : "Fast, but nothing proves the copies are intact. Copies are not sealed.")
+                .font(Theme.ui(10.5)).foregroundStyle(model.settings.preset.verification == .readBack ? Theme.t3 : Theme.warn)
+                .padding(.horizontal, 12).padding(.top, 5).fixedSize(horizontal: false, vertical: true)
+            Toggle("Re-read the source after copying", isOn: preset.rereadSource).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 8)
+
+            SectionLabel(title: "Checksums", note: "first one is read back")
+            ForEach([HashAlgorithm.xxh128, .xxh64, .md5, .sha1], id: \.self) { a in
+                Toggle(isOn: Binding(get: { model.settings.preset.algorithms.contains(a) }, set: { on in
+                    var list = model.settings.preset.algorithms
+                    if on { if !list.contains(a) { list.append(a) } } else { list.removeAll { $0 == a } }
+                    if list.isEmpty { list = [.xxh128] }
+                    list.sort { ($0 == .xxh128 ? 0 : 1, $0) < ($1 == .xxh128 ? 0 : 1, $1) }
+                    model.settings.preset.algorithms = list
+                })) {
+                    HStack {
+                        Text(a.name).font(Theme.mono(11.5))
+                        Text(hint(a)).font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
+                    }
+                }
+                .toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+            }
+
+            SectionLabel(title: "After seal")
+            Toggle("Write a copy certificate (PDF, CSV, JSON)", isOn: preset.writeCertificate).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+            if mode == .offload {
+                Toggle("Picture report: 3 stills and clip details", isOn: preset.pictureReport).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+                    .help(ClipAnalyzer.ffprobe == nil ? "Install ffmpeg (brew install ffmpeg) to read MXF and most pro formats; without it only QuickTime-readable clips get stills." : "Uses ffprobe/ffmpeg found on this Mac")
+                ReadersList().padding(.leading, 20)
+                Toggle("Eject the card once it is sealed", isOn: preset.ejectWhenSealed).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+            }
+            Spacer(minLength: 16)
+        }
+        .font(Theme.ui(11.5))
+    }
+
+    func hint(_ a: HashAlgorithm) -> String {
+        switch a {
+        case .xxh128: return "fastest, recommended"
+        case .xxh64: return "for Canister and older MHL tools"
+        case .md5: return "when a lab asks for it · slower"
+        case .sha1: return "slower"
+        default: return ""
+        }
+    }
+
+    func problemText(_ p: [FolderTemplate.Problem]) -> String {
+        p.map {
+            switch $0 {
+            case .unknownToken(let t): return "Unknown token \(t)"
+            case .unclosedBrace: return "A { is not closed"
+            case .empty: return "The template is empty: sources go straight into the destination"
+            case .escapesDestination: return "“..” is not allowed"
+            }
+        }.joined(separator: " · ")
+    }
+}
+
+
+/// Which programs can read which clips on this Mac — ffmpeg, vendor tools, installed plugins.
+struct ReadersList: View {
+    @State private var tick = 0
+    var body: some View {
+        let _ = tick
+        let plugins = ExternalPlugin.scan(MediaProviders.pluginFolder)
+        VStack(alignment: .leading, spacing: 3) {
+            // Each tool with the file actually run, so a surprise location is visible.
+            row("ffmpeg / ffprobe", ClipAnalyzer.ffprobe != nil, "ProRes, H.264, HEVC, DNx, XAVC, MXF", "brew install ffmpeg", path: ClipAnalyzer.ffprobe)
+            row("REDline", REDlineProvider().isAvailable, "R3D", "install REDCINE-X PRO", path: REDlineProvider().tool)
+            row("ARRI Reference Tool", ARRIReferenceToolProvider().isAvailable, "ARRIRAW, HDE, ARRICORE", "install art-cmd from arri.com",
+                path: ARRIReferenceToolProvider().tool)
+            ForEach(plugins.plugins, id: \.id) { p in
+                row(p.name, p.isAvailable, p.extensions.sorted().joined(separator: ", ").uppercased(), "plugin not executable", path: p.executable)
+            }
+            ForEach(plugins.refused, id: \.folder) { r in
+                row("Plugin “\(r.folder)”", false, "not loaded", r.why)
+            }
+            HStack(spacing: 8) {
+                Button("Plugins folder") {
+                    try? FileManager.default.createDirectory(at: MediaProviders.pluginFolder, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(MediaProviders.pluginFolder)
+                }
+                Button("Reload") { MediaProviders.reload(); tick += 1 }
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.top, 4)
+        }
+        .padding(.vertical, 4)
+    }
+
+    func row(_ name: String, _ ok: Bool, _ formats: String, _ fix: String, path: URL? = nil) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "circle.dashed").foregroundStyle(ok ? Theme.ok : Theme.t3).font(.system(size: 10))
+            VStack(alignment: .leading, spacing: 0) {
+                Text(name).font(Theme.ui(11, .medium)).foregroundStyle(ok ? Theme.t1 : Theme.t2)
+                Text(ok ? formats : "\(formats) — \(fix)").font(Theme.ui(10)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+                if ok, let path {
+                    Text(path.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(9.5)).foregroundStyle(Theme.t3)
+                        .lineLimit(1).truncationMode(.middle).help(path.path)
+                }
+            }
+        }
+    }
+}

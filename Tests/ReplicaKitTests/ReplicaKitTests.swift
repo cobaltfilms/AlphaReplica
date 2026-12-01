@@ -1,0 +1,238 @@
+import XCTest
+@testable import ReplicaKit
+
+final class CardDetectorTests: XCTestCase {
+    func testSonyVenice() {
+        let i = CardDetector.classify(volumeName: "A012_SXS", entries: [
+            "XDROOT/", "XDROOT/Clip/", "XDROOT/Clip/A012C001_261201_R3KQ.MXF", "XDROOT/Clip/A012C002_261201_R3KQ.MXF",
+            "XDROOT/MEDIAPRO.XML"])
+        XCTAssertEqual(i.kind, .sony)
+        XCTAssertEqual(i.media, .camera)
+        XCTAssertEqual(i.clipCount, 2)
+        XCTAssertEqual(i.reelName, "A012_SXS")
+    }
+
+    func testArriAlexa35ReelAndCodec() {
+        let i = CardDetector.classify(volumeName: "Untitled", entries: [
+            "A_0001_12NR/", "A_0001_12NR/A_0001C001_240504_104800_a12NR.mxf", "A_0001_12NR/A_0001C002_240504_105200_a12NR.mxf",
+            "A_0001_12NR/A_0001_12NR.ale"])
+        XCTAssertEqual(i.kind, .arri)
+        XCTAssertEqual(i.formatDescription, "ARRI · MXF ARRIRAW")
+        XCTAssertEqual(i.reelName, "A_0001_12NR")
+        XCTAssertEqual(i.clipCount, 2)
+        let hde = CardDetector.classify(volumeName: "x", entries: ["A_0001C001_240504_104800_h12NR.mxf"])
+        XCTAssertEqual(hde.formatDescription, "ARRI · MXF HDE")
+    }
+
+    func testRedMagazine() {
+        let i = CardDetector.classify(volumeName: "RED_MAG", entries: [
+            "A001_0512XY.RDM/", "A001_0512XY.RDM/A001_C001_0512AB.RDC/", "A001_0512XY.RDM/A001_C002_0512AB.RDC/"])
+        XCTAssertEqual(i.kind, .red)
+        XCTAssertEqual(i.clipCount, 2)
+        XCTAssertEqual(i.reelName, "RED_MAG")
+        let anon = CardDetector.classify(volumeName: "Untitled", entries: ["A001_0512XY.RDM/", "A001_0512XY.RDM/A001_C001_0512AB.RDC/"])
+        XCTAssertEqual(anon.reelName, "A001_0512XY")
+    }
+
+    func testSoundCardAndBraw() {
+        let s = CardDetector.classify(volumeName: "F8N", entries: ["FOLDER01/", "FOLDER01/261201_001.WAV", "FOLDER01/261201_002.WAV"])
+        XCTAssertEqual(s.kind, .sound)
+        XCTAssertEqual(s.media, .sound)
+        let b = CardDetector.classify(volumeName: "NO NAME", entries: ["A001_12011204_C001.braw"])
+        XCTAssertEqual(b.kind, .blackmagic)
+        XCTAssertNil(b.reelName)
+    }
+
+    func testDetectOnDisk() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("replica-detect-\(UUID())/B007_C003")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("XDROOT/Clip"), withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("XDROOT/Clip/B007C001_261201_R3KQ.MXF"))
+        defer { try? FileManager.default.removeItem(at: root.deletingLastPathComponent()) }
+        let i = CardDetector.detect(root: root)
+        XCTAssertEqual(i.kind, .sony)
+        XCTAssertEqual(i.reelName, "B007_C003")
+    }
+
+    func testReelLike() {
+        XCTAssertTrue(CardDetector.isReelLike("A012_SXS"))
+        XCTAssertTrue(CardDetector.isReelLike("B007"))
+        XCTAssertFalse(CardDetector.isReelLike("Untitled"))
+        XCTAssertFalse(CardDetector.isReelLike("NO NAME"))
+        XCTAssertFalse(CardDetector.isReelLike("EOS_DIGITAL"))
+        XCTAssertFalse(CardDetector.isReelLike("Untitled 2"))
+    }
+}
+
+final class FolderTemplateTests: XCTestCase {
+    let date = ISO8601DateFormatter().date(from: "2026-12-01T18:00:00Z")!
+
+    func testResolve() {
+        let t = FolderTemplate("{project}/{shootday}_{date:yyMMdd}/{media}/{card}")
+        let p = t.resolve(.init(project: "PEX", shootDay: "DAY04", shootDate: date, media: "CAMERA", card: "A012_SXS"))
+        XCTAssertEqual(p, "PEX/DAY04_261201/CAMERA/A012_SXS")
+        XCTAssertTrue(t.problems().isEmpty)
+    }
+
+    func testValuesCannotCreateFoldersOrEscape() {
+        let t = FolderTemplate("{project}/{card}")
+        XCTAssertEqual(t.resolve(.init(project: "Le/Film: 2", card: "A*1")), "Le-Film- 2/A-1")
+        XCTAssertEqual(t.resolve(.init(project: "..", card: "A001")), "A001")
+        XCTAssertEqual(FolderTemplate("../{card}").problems(), [.escapesDestination])
+        XCTAssertEqual(FolderTemplate("{project}//{card}").resolve(.init(project: "", card: "A1")), "A1")
+    }
+
+    func testOtherTokensAndProblems() {
+        let t = FolderTemplate("{camera}-CAM/{counter}_{source}_{dit}")
+        XCTAssertEqual(t.resolve(.init(card: "b007", source: "SxS 1", dit: "JP", counter: 7)), "B-CAM/007_SxS 1_JP")
+        XCTAssertEqual(FolderTemplate("{proj}/{card").problems(), [.unknownToken("{proj}"), .unclosedBrace])
+        XCTAssertEqual(FolderTemplate(" ").problems(), [.empty])
+    }
+
+    func testShootDateRollover() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/Brussels")!
+        let lateNight = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 3, minute: 30))!
+        let morning = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 5))!
+        XCTAssertEqual(cal.component(.day, from: ShootDate.date(for: lateNight, rolloverHour: 4, calendar: cal)), 1)
+        XCTAssertEqual(cal.component(.day, from: ShootDate.date(for: morning, rolloverHour: 4, calendar: cal)), 2)
+    }
+
+    func testAutoLabel() {
+        let anon = CardInfo(kind: .sony, media: .camera, formatDescription: "", clipCount: 3, reelName: nil)
+        XCTAssertEqual(AutoLabel.label(for: anon, volumeName: "Untitled", cameraLetter: "b", nextCounter: 13), "B013")
+        XCTAssertEqual(AutoLabel.label(for: anon, volumeName: "A012_SXS", cameraLetter: "B", nextCounter: 13), "A012_SXS")
+        let snd = CardInfo(kind: .sound, media: .sound, formatDescription: "", clipCount: 3, reelName: nil)
+        XCTAssertEqual(AutoLabel.label(for: snd, volumeName: "NO NAME", cameraLetter: "A", nextCounter: 4), "SND004")
+    }
+
+    func testPresetRoundTrip() throws {
+        let p = Preset(name: "Long métrage", algorithms: [.xxh128, .md5], ejectWhenSealed: true)
+        XCTAssertEqual(try Preset.decode(p.encoded()), p)
+        XCTAssertEqual(p.copyOptions(authors: ["JP"]).algorithms, [.xxh128, .md5])
+    }
+}
+
+final class DestinationGuessTests: XCTestCase {
+    func testKinds() {
+        // NAVETTE_01: APFS 4 TB external SSD that macOS reports as not ejectable.
+        XCTAssertEqual(DestinationGuess.kind(name: "NAVETTE_01", isNetwork: false, isInternal: false, totalBytes: 4_000_577_273_856), .shuttle)
+        XCTAssertEqual(DestinationGuess.kind(name: "T9", isNetwork: false, isInternal: false, totalBytes: 2_000_000_000_000), .shuttle)
+        XCTAssertEqual(DestinationGuess.kind(name: "PROJECTS", isNetwork: true, isInternal: false, totalBytes: 292_889_590_497_280), .nas)
+        XCTAssertEqual(DestinationGuess.kind(name: "RAID_A", isNetwork: false, isInternal: false, totalBytes: 48_000_000_000_000), .raid)
+        XCTAssertEqual(DestinationGuess.kind(name: "Navette 3", isNetwork: false, isInternal: false, totalBytes: 20_000_000_000_000), .shuttle)
+        XCTAssertEqual(DestinationGuess.kind(name: "Macintosh HD", isNetwork: false, isInternal: true, totalBytes: 1_000_000_000_000), .raid)
+    }
+}
+
+final class WatchRuleTests: XCTestCase {
+    let sony = CardInfo(kind: .sony, media: .camera, formatDescription: "", clipCount: 1, reelName: nil)
+    let data = CardInfo(kind: .generic, media: .data, formatDescription: "", clipCount: 0, reelName: nil)
+
+    func testVolumeNameGlob() {
+        let r = WatchRule(name: "Navettes", trigger: .volumeName("NAVETTE*"), destinationIDs: [UUID()])
+        XCTAssertTrue(r.matches(volumeName: "NAVETTE_01", info: data))
+        XCTAssertTrue(r.matches(volumeName: "navette_03", info: data))
+        XCTAssertFalse(r.matches(volumeName: "SHOOT_DRIVE", info: data))
+        XCTAssertTrue(r.incremental, "shuttles are incremental by default")
+        var off = r; off.enabled = false
+        XCTAssertFalse(off.matches(volumeName: "NAVETTE_01", info: data))
+    }
+
+    func testAnyCard() {
+        let r = WatchRule(name: "Cards", trigger: .anyCard, destinationIDs: [])
+        XCTAssertTrue(r.matches(volumeName: "Untitled", info: sony))
+        XCTAssertFalse(r.matches(volumeName: "Backup", info: data))
+        XCTAssertFalse(r.incremental, "camera cards are copied in full")
+    }
+
+    func testCodableRoundTrip() throws {
+        let r = WatchRule(name: "Exports", trigger: .folder(path: "/Volumes/RAID/EXPORTS", settleSeconds: 30), destinationIDs: [UUID()], ejectWhenSealed: false)
+        let back = try JSONDecoder().decode(WatchRule.self, from: JSONEncoder().encode(r))
+        XCTAssertEqual(back, r)
+        XCTAssertEqual(back.folderPath, "/Volumes/RAID/EXPORTS")
+    }
+
+    func testSettleTracker() {
+        var t = SettleTracker(settle: 10)
+        let t0 = Date(timeIntervalSince1970: 0)
+        XCTAssertFalse(t.observe(["a.mov": 100], at: t0))
+        XCTAssertFalse(t.observe(["a.mov": 200], at: t0.addingTimeInterval(5)), "still growing")
+        XCTAssertFalse(t.observe(["a.mov": 200], at: t0.addingTimeInterval(12)))
+        XCTAssertTrue(t.observe(["a.mov": 200], at: t0.addingTimeInterval(16)))
+        XCTAssertFalse(t.observe(["a.mov": 200, "b.mov": 1], at: t0.addingTimeInterval(17)), "a new file restarts the wait")
+        var empty = SettleTracker(settle: 1)
+        XCTAssertFalse(empty.observe([:], at: t0)); XCTAssertFalse(empty.observe([:], at: t0.addingTimeInterval(5)))
+    }
+}
+
+final class DriveVersusCardTests: XCTestCase {
+    /// SHOOT_DRIVE: a working drive (script, rushes with video and many WAVs) is a drive, not a sound card.
+    func testWorkingDriveWithManyWavsIsData() {
+        var entries = ["SCENARIO/", "SCENARIO/PROJET_v12.pdf", "PROJET/", "PROJET/00_RUSHES/", "PROJET/00_RUSHES/PRJ_SON/"]
+        entries += (1...40).map { "PROJET/00_RUSHES/PRJ_SON/DAY 5/MIX+ISO/T\($0).WAV" }
+        entries += (1...6).map { "PROJET/00_RUSHES/PRJ_IMAGE/A00\($0)C001.MOV" }
+        let i = CardDetector.classify(volumeName: "SHOOT_DRIVE", entries: entries)
+        XCTAssertEqual(i.media, .data)
+        XCTAssertEqual(i.formatDescription, "Drive · 6 clips, 40 WAV")
+    }
+
+    func testRecorderCardWithItsSidecarsIsStillSound() {
+        let i = CardDetector.classify(volumeName: "SD_F8N", entries: ["FOLDER01/", "FOLDER01/a.WAV", "FOLDER01/b.WAV", "FOLDER01/c.WAV",
+                                                                      "FOLDER01/d.WAV", "FOLDER01/.take_folder", "ZOOM.SYS"])
+        XCTAssertEqual(i.media, .sound)
+    }
+
+    func testOldPresetJSONStillDecodes() throws {
+        let old = #"{"algorithms":["xxh128","md5"],"dayRolloverHour":4,"ejectWhenSealed":false,"folderTemplate":{"pattern":"{project}/{card}"},"name":"Mine","rereadSource":false,"verification":"readback","writeCertificate":true}"#
+        let p = try Preset.decode(Data(old.utf8))
+        XCTAssertEqual(p.folderTemplate.pattern, "{project}/{card}")
+        XCTAssertEqual(p.algorithms, [.xxh128, .md5])
+        XCTAssertEqual(p.dataTemplate.pattern, "{card}")
+    }
+}
+
+/// Security review H2/L5: server addresses are https, except this Mac itself.
+final class SecureURLTests: XCTestCase {
+    func testPolicy() throws {
+        XCTAssertNil(try SecureURL.parse("  "))
+        XCTAssertEqual(try SecureURL.parse("https://cockpit.example.org")?.host, "cockpit.example.org")
+        XCTAssertEqual(try SecureURL.parse("ntfy.sh", defaultScheme: "https")?.absoluteString, "https://ntfy.sh")
+        for local in ["http://localhost:3000", "http://127.0.0.1:8080/api", "http://[::1]:8080"] {
+            XCTAssertNotNil(try SecureURL.parse(local), local)
+        }
+        for refused in ["http://cockpit.local", "http://192.0.2.10:3000", "http://127.0.0.1.example.com", "ftp://x.org", "file:///etc/passwd", "https://", "not a url"] {
+            XCTAssertThrowsError(try SecureURL.parse(refused), refused)
+            XCTAssertNil(SecureURL.acceptable(refused), refused)
+            XCTAssertNotNil(SecureURL.problem(refused), refused)
+        }
+        XCTAssertNil(SecureURL.problem(""))
+    }
+}
+
+/// Security review L4: the label fallback used when a template resolves to nothing.
+final class SafeComponentTests: XCTestCase {
+    func testLabelNeverClimbsOut() {
+        XCTAssertEqual(FolderTemplate.safeComponent(".."), "Untitled")
+        XCTAssertEqual(FolderTemplate.safeComponent(" . "), "Untitled")
+        XCTAssertEqual(FolderTemplate.safeComponent(""), "Untitled")
+        XCTAssertEqual(FolderTemplate.safeComponent("../../Library"), "..-..-Library")
+        XCTAssertEqual(FolderTemplate.safeComponent("A012"), "A012")
+        // The template itself drops "..": the fallback is what used to bring it back.
+        XCTAssertEqual(FolderTemplate("{card}").resolve(.init(card: "..")), "")
+    }
+}
+
+/// Security review L5: no password kept in an smb:// address.
+final class SMBAddressTests: XCTestCase {
+    func testSplitAndRedact() {
+        let a = SMBAddress.split("smb://dit:s3cr%40t@192.0.2.10/SHOOT_DRIVE")
+        XCTAssertEqual(a.url, "smb://192.0.2.10/SHOOT_DRIVE")
+        XCTAssertEqual(a.user, "dit")
+        XCTAssertEqual(a.password, "s3cr@t")
+        XCTAssertEqual(SMBAddress.split("smb://192.0.2.10/SHOOT_DRIVE").url, "smb://192.0.2.10/SHOOT_DRIVE")
+        XCTAssertNil(SMBAddress.split("smb://192.0.2.10/SHOOT_DRIVE").password)
+        XCTAssertEqual(SMBAddress.split("smb://dit@192.0.2.10/S").user, "dit")
+        XCTAssertEqual(SMBAddress.redacted("smb://dit:s3cret@192.0.2.10/S"), "smb://dit@192.0.2.10/S")
+        XCTAssertFalse(SMBAddress.redacted("smb://dit:s3cret@192.0.2.10/S").contains("s3cret"))
+    }
+}

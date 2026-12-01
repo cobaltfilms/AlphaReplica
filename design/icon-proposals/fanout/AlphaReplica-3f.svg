@@ -1,0 +1,8 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <!-- Alpha suite icon: shared slate tile + serif family mark A; AlphaReplica violet fan-out motif -->
+  <rect width="1024" height="1024" rx="220" fill="#22272e"/>
+  <rect x="44" y="44" width="936" height="936" rx="192" fill="none" stroke="#2d333b" stroke-width="8"/>
+  <text x="512" y="600" font-family="Didot, 'Times New Roman', serif" font-weight="bold" font-size="560" fill="#ffffff" text-anchor="middle">A</text>
+  <path d="M430 740 C 486 740, 480 780, 540 780 H722" fill="none" stroke="#a48cff" stroke-width="40" stroke-linecap="round" opacity="0.6"/>
+  <path d="M302 740 H430 C 486 740, 480 700, 540 700 H722" fill="none" stroke="#a48cff" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

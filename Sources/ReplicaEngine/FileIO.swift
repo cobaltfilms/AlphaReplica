@@ -1,0 +1,81 @@
+import Foundation
+
+/// Thin POSIX helpers. Everything is uncached (`F_NOCACHE`): a copy tool that
+/// reads back from the page cache verifies RAM, not the drive.
+enum FileIO {
+    static func errnoString(_ e: Int32 = errno) -> String { String(cString: strerror(e)) + " (errno \(e))" }
+
+    static func openRead(_ path: String) throws -> Int32 {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { throw IOError(errnoString()) }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        _ = fcntl(fd, F_RDAHEAD, 1)
+        return fd
+    }
+
+    static func openWrite(_ path: String, truncateTo offset: UInt64) throws -> Int32 {
+        let fd = open(path, O_WRONLY | O_CREAT, 0o644)
+        guard fd >= 0 else { throw IOError(errnoString()) }
+        _ = fcntl(fd, F_NOCACHE, 1)
+        if ftruncate(fd, off_t(offset)) != 0 { let e = errnoString(); close(fd); throw IOError(e) }
+        return fd
+    }
+
+    /// Read up to `count` bytes at `offset`, looping over short reads. Returns bytes read (0 at EOF).
+    static func readFully(_ fd: Int32, _ buf: UnsafeMutableRawPointer, _ count: Int, _ offset: UInt64) throws -> Int {
+        var done = 0
+        while done < count {
+            let n = pread(fd, buf + done, count - done, off_t(offset) + off_t(done))
+            if n < 0 { if errno == EINTR { continue }; throw IOError(errnoString()) }
+            if n == 0 { break }
+            done += n
+        }
+        return done
+    }
+
+    static func writeFully(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int, _ offset: UInt64) throws {
+        var done = 0
+        while done < count {
+            let n = pwrite(fd, buf + done, count - done, off_t(offset) + off_t(done))
+            if n < 0 { if errno == EINTR { continue }; throw IOError(errnoString()) }
+            done += n
+        }
+    }
+
+    /// Flush to the medium, not just to the drive's cache.
+    static func fullSync(_ fd: Int32) throws {
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            // Some filesystems (SMB, exFAT on some drivers) refuse F_FULLFSYNC; fall back.
+            if fsync(fd) != 0 { throw IOError(errnoString()) }
+        }
+    }
+
+    static func setTimes(_ url: URL, modified: Date?, created: Date?) {
+        var attrs: [FileAttributeKey: Any] = [:]
+        if let m = modified { attrs[.modificationDate] = m }
+        if let c = created { attrs[.creationDate] = c }
+        if !attrs.isEmpty { try? FileManager.default.setAttributes(attrs, ofItemAtPath: url.path) }
+    }
+
+    static func fileSize(_ url: URL) -> UInt64? {
+        var st = stat()
+        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return UInt64(st.st_size)
+    }
+
+    static func availableBytes(at url: URL) -> UInt64? { VolumeSpace.query(url)?.free }
+}
+
+struct IOError: Error, CustomStringConvertible {
+    let description: String
+    init(_ d: String) { description = d }
+}
+
+/// A tiny lock-protected box, for state written from concurrent blocks.
+final class Locked<T> {
+    private var value: T
+    private let lock = NSLock()
+    init(_ v: T) { value = v }
+    func with<R>(_ body: (inout T) -> R) -> R { lock.lock(); defer { lock.unlock() }; return body(&value) }
+    var get: T { with { $0 } }
+}

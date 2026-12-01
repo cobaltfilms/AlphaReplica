@@ -1,0 +1,319 @@
+# AlphaReplica — product & architecture spec (draft v0.1, 2026-12-01)
+
+Verified offload for set and post. Copy camera cards, sound cards, shuttle SSDs and
+folders to local drives, SMB shares and LTO, prove every byte arrived, and hand out a
+copy certificate and a picture report. Open-source member of the Alpha suite.
+
+UI proposal: `design/alphareplica-ui.html` (Offload window, report, Tape window).
+Competitor notes (Hedge OffShoot / Canister / FoolCat, ShotPut Pro / Studio): `docs/`.
+
+## 1. Positioning
+
+| | Hedge | ShotPut | **AlphaReplica** |
+|---|---|---|---|
+| Offload | OffShoot (Std/Pro) | Pro / Studio | ✓ |
+| Picture reports | FoolCat (separate app) | built in | ✓ built in |
+| LTO | Canister (separate app, kexts + macFUSE) | none (sold separately) | ✓ built in |
+| ASC MHL | Pro only, slowest mode only | ✓ | ✓ always, default |
+| Default verification | size only | size + source hash | **full read-back** |
+| Watch folders | AppleScript + EditReady | mount reactions only | ✓ native, drives *and* folders |
+| SMB | "just a mounted disk" | idem | first-class: credentials, reconnect, throughput |
+| Licence | paid, yearly updates | paid + update plan | open source |
+
+The pitch is one app instead of three. Every copy is verifiable by default, and
+the job journal survives a cable pull without breaking the MHL chain.
+
+**Goal for Cobalt:** retire Hedge Canister on the archive Mac. Cockpit keeps its
+tape catalogue, now fed by AlphaReplica.
+
+## 2. UI principles (Hedge simplicity, Alpha chrome)
+
+- **Cards are objects.** Sources on the left, destinations on the right, transfers in the
+  middle. Drag a source onto destinations; drag a destination onto another to cascade.
+  Click a card name to label it (auto-labels `A{counter}` à la OffShoot).
+- **One primary button** in the top bar ("Start 2 transfers").
+- **One verdict per card**: *Sealed* means every file was verified on every destination,
+  and the MHL is written. Ejecting an unsealed card asks first.
+- **Alpha console chrome**, the same as AlphaConsole/AlphaDCP:
+  - 44 px top bar with workspace tabs (OFFLOAD · REPORTS · TAPE · HISTORY);
+  - LED status strip;
+  - 28 px uppercase panel headers with an accent underline;
+  - 24 px status bar;
+  - dark only, tabular mono numbers.
+- **Accent: violet `#A48CFF`.** DCP owns cyan and SUB owns amber.
+- **Destination-kind hues** reuse AlphaDCP's track hues: RAID blue, NAS teal, LTO orange,
+  shuttle violet. Green, amber and red are reserved for verdicts.
+- **Progress lanes:** red means hardware/IO failure and orange means checksum mismatch,
+  never the same colour (from OffShoot).
+- **No hidden prefs.** Everything Hedge hides behind `defaults write` gets a real control
+  or is dropped.
+
+## 3. Architecture
+
+macOS 14+, Swift 5.10 tools, SwiftPM, SwiftUI + AppKit where needed. The project is
+self-contained and does **not** depend on private AlphaShared. An open-source app must
+build from a public clone, and AlphaShared lives on git.cobaltfilms.be. The console theme
+tokens are copied into `ReplicaUI`. If AlphaShared's OSS mirror later exposes a UI
+target, switch to it.
+
+```
+Sources/
+  ReplicaCore/      model: Source, Destination, Job, FileRecord, Seal, Preset, Template tokens
+  ReplicaHash/      xxHash (vendored C, BSD-2): xxh64, xxh3-64, xxh128; MD5/SHA1 (CryptoKit); C4
+  ReplicaMHL/       ASC MHL v2 read/write/verify (chain, generations); legacy MHL v1 read
+  ReplicaEngine/    copy engine, verification, journal (SQLite), scheduler, resume
+  ReplicaVolumes/   DiskArbitration (mount/eject/identify card type), NetFS (SMB), FSEvents watch
+  ReplicaMedia/     clip grouping (spanned clips), metadata (ffprobe/AVFoundation), thumbnails
+  ReplicaReports/   certificate + picture report → PDF (CoreGraphics), HTML, CSV, JSON
+  ReplicaTape/      LTFS driver layer, tape catalog, spanning planner, label printing
+  ReplicaBridge/    catalog export + job inbox (generic) — Cockpit is one consumer
+  ReplicaUI/        console theme, cards, lanes, panels
+  AlphaReplica/     @main app
+  replica/          CLI (same engine): `replica copy`, `replica verify`, `replica tapes --json`…
+  ReplicaAgent/     LaunchAgent helper: watch rules keep working with the window closed
+```
+
+### 3.1 Copy engine
+- **Read once, write many.** One reader per source streams large aligned buffers
+  (`F_NOCACHE`, 8–64 MB adaptive) into N destination writers. The hash is computed on
+  the read stream, so the source is never read twice unless asked.
+- **Per-destination queues**, so a slow NAS never throttles the RAID. IO-aware scheduling
+  avoids, for example, two jobs reading the same card at once.
+- **Journal** in SQLite, per job and per file, with byte offsets. Resume continues a
+  partial file and appends to the *same* MHL generation, unlike OffShoot (new log) and
+  ShotPut (partial MHL).
+- **Safety checks:**
+  - files written to `.replica-partial` then renamed, with mtimes preserved;
+  - illegal characters handled per destination filesystem (exFAT/SMB/LTFS percent-encoding);
+  - 0-byte "broken media" detection;
+  - file-count-changed-during-copy warning;
+  - Codex/bundle completeness rules;
+  - ignore rules by extension or bundle size.
+- **Duplicate detection** on path + size + mtime, *or* by an existing source MHL hash.
+  Existing ASC MHL hashes on a source are trusted when size and mtime match.
+
+### 3.2 Verification modes
+The source is always hashed while it is read for copying (one pass).
+
+| Mode | What | Seal? |
+|---|---|---|
+| Size only | size check on destinations | no ("Copied") |
+| **Read-back** (default) | read every destination back from the medium (`F_NOCACHE`) and compare hashes; a mismatch is copied again once ("healed") | **yes** |
+| + Re-read source | independent toggle: hash the source a second time (flaky readers) | — |
+
+Algorithms: **xxh128 default**. Add MD5/SHA1 when a lab asks, and xxh64 for legacy tools
+(Canister MHLs and Cockpit's importer use xxhash64). Several can be on at once.
+
+**Idle re-verification:** when a destination goes idle, re-verify its MHL. If it fails,
+heal it from another destination (from OffShoot).
+
+### 3.3 Sources & destinations
+- **Volumes:** cards are identified by structure (SxS/XDCAM, ARRI, RED, BRAW, Sony
+  X-OCN, Canon, Codex VFS, Zoom/Sound Devices WAV) to suggest the label, media type and
+  template.
+- **SMB:**
+  - mount via NetFS with credentials in the Keychain;
+  - shows link speed and free space;
+  - reconnects and resumes after a drop;
+  - SMB-friendly write sizes, and `.DS_Store`/AppleDouble suppression.
+- **Folders** and **collections** (several folders as one source).
+- **Watch rules:**
+  - Drive rule: volume name pattern / volume UUID / "any card of type X" → preset → auto-start.
+  - Folder rule: FSEvents, plus a settle time so a file still growing is not copied.
+  - New-files-only, using the MHL history.
+  - Run by ReplicaAgent even when the app is closed.
+  - The NAVETTE (shuttle SSD) case is this rule: plug in, copy new files to RAID + NAS,
+    seal, eject, notify.
+- **Notifications:** macOS, ntfy (self-hosted), Slack webhook, email via SMTP. None of
+  them are paywalled.
+
+### 3.4 Presets & naming
+- Presets are shareable JSON (`.replicapreset`) and install on double-click.
+- **Folder/rename templates** use tokens such as `{project}` `{shootday}` `{date:yyMMdd}`
+  `{media}` `{card}` `{camera}` `{counter}` `{contentDate}`, with a live preview.
+- The shoot date rolls over at a configurable hour (night shoots).
+- Custom fields (Project, DOP, DIT, Reel…) are asked once per day, not per card.
+
+### 3.5 Reports
+- **Copy certificate:**
+  - sources, destinations and full paths, file counts, sizes, algorithms, verification
+    mode, timings and throughput, skipped or ignored files with reasons;
+  - the MHL generation and the **sha256 of the manifest**, plus a QR code to the MHL path.
+  - Formats: PDF + CSV + JSON.
+- **Picture report:** the same PDF, appended.
+  - N stills per clip (default 3; filmstrip up to 10; optional slate frame), decoded from
+    the **destination** copy.
+  - Per-clip metadata: TC in, duration/frames, codec, resolution and fps, lens and T-stop,
+    ISO, WB, size and hash.
+  - LUT or auto Rec.709 for log/RAW.
+  - Anamorphic de-squeeze.
+- **Day/wrap report:** multi-select jobs in HISTORY to get one document.
+- **Metadata path:**
+  - ffprobe + AVFoundation cover ProRes, H.264/HEVC, DNx, XAVC/MXF and WAV (BWF/iXML for
+    sound reports).
+  - RAW formats (R3D, ARRIRAW/MXF-ARRICORE, BRAW, X-OCN, Canon RAW) need vendor SDKs.
+    These are free to use but not redistributable in a public repository, so they are
+    **optional plugins** that the user installs or a build script fetches.
+
+### 3.5b ARRIRAW → HDE (optional step, ALEXA 35 / 35 Xtreme / 265)
+Source: ARRI's *ARRIRAW HDE Transcoder Quick Guide 1.6.4*.
+- **What HDE is:** CODEX High Density Encoding, a lossless compression for ARRIRAW, about
+  40 % smaller. A decoded HDE frame is a bit-exact match for the original ARRIRAW.
+  Everything is smaller downstream, and LTO is the big win: fewer tapes, roughly twice
+  as fast to restore.
+- **How we call it:** through ARRI's free `arrirawhde` CLI, **installed by the user and
+  never bundled**. The EULA grants no redistribution. It is detected like the RAW plugins.
+  - Accepted input is only "new style" MXF/ARRIRAW (RDD 54/55). The codec identifier
+    `a` in the clip name becomes `h` (`…_a12NR.mxf` → `…_h12NR.mxf`).
+  - The transcoder also patches the ALE file.
+- **Pipeline:**
+  1. Offload the ARRIRAW card as usual and seal it on the primary RAID. The original is
+     safe before anything is transcoded.
+  2. Run HDE **once** from the sealed RAID copy:
+     `arrirawhde -c m2-xxh128 -r <report.json> -i <RAID/A_0001_12NR> -o <staging>`.
+  3. AlphaReplica copies `<staging>` to the HDE destinations (NAS, LTO session, shuttle)
+     with its normal engine: read-back, seal, certificate.
+- **Why encode once:** every encode writes a new MXF Instance UID, so two runs give two
+  different checksums for the same clip. Encoding once and fanning out with our engine
+  keeps one hash per clip everywhere.
+- **The ASC MHL chain breaks by design:** the HDE files are new files. The certificate
+  records the link instead: ARRIRAW clip and hash → HDE clip and hash, plus the
+  transcoder's JSON report.
+- **QC gate:** ARRI recommends keeping the ARRIRAW until the HDE has passed QC. The UI
+  never offers to delete the ARRIRAW originals until a human ticks "HDE QC passed".
+  HDE files also carry an image CRC; validate it when ARRI's tools expose it.
+- **The Codex Device Manager path also works:**
+  - CDM presents ARRIRAW media as a virtual HDE volume, so AlphaReplica can offload from
+    it like any source.
+  - CDM's own guidance mentions a possible second read pass. We avoid it: our engine
+    hashes while copying, in one read.
+- **Check before shipping:** the EULA is "purpose restricted". Confirm that calling
+  `arrirawhde` from a third-party app is allowed. The Quick Guide documents the CLI for
+  exactly this kind of batch or job use.
+
+### 3.6 LTO — replaces Canister
+**Phase A: use the LTFS that is already installed.** The archive Mac already has Canister's
+cross-vendor LTFS 2.4.8.2 and macFUSE, so there are no new kexts.
+- AlphaReplica drives `ltfs`, `mkltfs` and `ltfsck` and writes through the mount point.
+- **Preflight panel:** drive visible (SAS/Thunderbolt), LTFS present, macFUSE present,
+  firmware. Green/orange/red with fixes.
+- **Format:** name = physical label, following Cobalt's rule (`ARCLTO8_117`, numbers
+  under 100 written on three digits). Compression off. Discovery-compliant index.
+- **Capacity:** realistic capacity with a 5 % index reserve (LTO-7 6 TB, LTO-8 12 TB,
+  LTO-9 18 TB native).
+- **Writing:**
+  - files ordered folder-contiguous (no shoe-shining);
+  - read-back verification by default;
+  - ASC MHL and a catalogue index written *on the tape* as well.
+- **Spanning:** the planner never splits a *unit* (a film, a shoot day, a card folder;
+  the user picks the unit) across tapes. Cockpit's knapsack rule (`archivage.ts`)
+  becomes the default planner. Tape requests are shown before the session starts.
+- **Catalogue:**
+  - SQLite with every file, size, hash and mtime, searchable offline;
+  - the **Canister importer** reads `Catalogs/` (empty-file trees) + `Media Hash Lists/*.mhl`,
+    so day-one history is complete;
+  - a NeoFinder importer is optional.
+- **Restore:** select files in the catalogue, insert the requested tape, then verify
+  against the stored hashes.
+- **Labels:** barcode label and case-insert PDF. Brother QL printing (Cockpit already
+  has `brotherQl.ts`).
+- **Scheduling:** "tape session at 19:00" stages jobs from the primary RAID copy, so
+  cards go back to camera early.
+
+**Drive maintenance (TAPE › Drive › Maintenance, `replica drive`)** — what Canister's preflight
+does, without depending on Hedge's services:
+
+- **Inventory** from macOS's own SAS inventory (`system_profiler SPSASDataType`): vendor, model,
+  firmware, adapter. It never opens the drive, so it is safe while a tape is mounted.
+  The archive Mac (2026-12-01): two QUANTUM ULTRIUM-HH8 at S2T5 behind an ATTO ExpressSAS H1280 GT.
+- **Firmware status** against AlphaReplica's own catalogue (`FirmwareCatalog`, built in, overridable
+  by `Application Support/AlphaReplica/firmware.json`). Quantum HH SAS: LTO-9 T3Q1, LTO-8 S2T5,
+  LTO-7 S2T5 (Quantum's page, 2026-12-01). IBM versions are not tracked yet (Fix Central needs an
+  account). HPE firmware is vendor-locked and flashed with HPE L&TT on Windows or Linux.
+- **Firmware update** through IBM ITDT's scripting mode (`itdt -f tape0 ucode <file.fmrz>`), which is
+  what Hedge's documentation walks through by hand. It is refused unless all of these hold: ITDT is
+  present, the file is a .fmrz for the drive's generation and SAS (not FC), the drive is not HPE,
+  no LTFS mount or Canister is running, and the operator typed the drive model. The update is never
+  killed half-way. **Not yet run on hardware** (both of the archive Mac's drives are already at the latest firmware).
+- **Software**: macFUSE (installed, loaded, waiting for approval), LTFS installations and
+  versions (Canister's 2.4.8.2 in `/usr/local/canister/bin`, the older 2.4.6.1 framework), ITDT;
+  latest macFUSE and open-source LTFS releases from their GitHub projects. Installing macFUSE
+  needs the operator (kernel extension approval, Reduced Security on Apple silicon, restart):
+  AlphaReplica links the signed release and reports the state; it does not script the approval.
+
+**Phase B (later): a native LTFS engine** (SCSI via IOKit, LTFS format written by us), so
+the app no longer needs macFUSE or vendor LTFS. The reference LTFS
+(github.com/LinearTapeFileSystem/ltfs) is the spec source. This is the real fix for
+Canister's install pain, and big enough to stay out of v1. Tape libraries and
+changers come after that.
+
+### 3.7 Cockpit bridge (optional; off by default in the OSS build)
+Today Cockpit reads Canister on the archive Mac over SSH, read-only:
+- `Catalogs/` trees and `Media Hash Lists/*.mhl` (`canister.ts`, `canisterSync.ts`);
+- loaded tapes via `open canister://gettapes?path=…; sleep 4; cat` (Cockpit's archive client).
+
+The bridge replaces those with a documented, stable interface. It is generic and works
+for any MAM; Cockpit is simply the first consumer.
+
+1. **Catalog export (Replica → anyone):**
+   - `~/Library/Application Support/AlphaReplica/Export/tapes/<TAPE>.jsonl`
+     (one line per file: path, size, mtime, xxh64, xxh128);
+   - `…/Export/mhl/` with the ASC MHL v2 files;
+   - `replica tapes --json` gives loaded tapes and mount points synchronously, with no
+     URL scheme and no `sleep`.
+   - On the Cockpit side, `replicaSync.ts` sits next to `canisterSync.ts` and uses the same
+     SSH read path. Historical Canister catalogues keep being read until they are
+     imported.
+2. **Compositions (Cockpit → Replica):**
+   - Replica **pulls** from a Cockpit endpoint (e.g. `GET /api/archivage/compositions`,
+     token in the Keychain) and shows each one as a pending tape session
+     ("composition #41 · Alex").
+   - Pulling keeps Cockpit's rule that it never writes on the archive Mac.
+   - When the session is sealed, Replica reports back by POST (or Cockpit simply sees the
+     new catalogue on its next sync).
+3. Tape names are passed through untouched. Cockpit's `normaliserNumero` rule is applied
+   at format time, so both sides agree.
+
+## 4. Milestones
+
+| | Scope | Done when |
+|---|---|---|
+| **M1 Engine** ✅ 2026-12-01 | ReplicaHash, ReplicaMHL, ReplicaEngine, CLI `replica copy/verify` | a card copies to 2 drives with full read-back, the ASC reference tool (`ascmhl create`, see `scripts/interop-ascmhl.sh`) re-verifies our MHL and agrees on every hash, and resume after a cable pull is proven by test |
+| **M2 Offload app** ✅ 2026-12-01 | cards UI, presets/templates, certificate PDF, eject guard | a DIT offloads a day on set with the app alone |
+| **M3 Automation** ✅ 2026-12-01 | watch drives/folders, ReplicaAgent, SMB first-class, notifications | NAVETTE plugged in → sealed on RAID + NAS → ntfy |
+| **M4 LTO + bridge** ✅ 2026-12-01 (simulated; to validate on the archive Mac's drive) | LTFS phase A, catalogue, Canister importer, spanning, restore, labels, Cockpit bridge | **Canister switched off on the archive Mac** |
+| **M5 Reports+** ✅ 2026-12-01 (RAW plugins pending) | picture report, ffprobe metadata, wrap report, RAW plugins | report parity with FoolCat |
+| later | native LTFS, libraries, S3, transcode proxies | |
+
+Because retiring Canister is the business goal, M4 can be pulled ahead of M3/M5 if
+the archive Mac matters more than the set.
+
+## 4b. Workspaces (Paul, 2026-12-01)
+
+OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
+
+- **OFFLOAD** — shoot cards: day/media folder template, labels, eject guard, picture report.
+- **COPY** — drives and folders copied as they are (`{card}` = their own name), incremental
+  by default; shuttles and watch folders live here.
+- **TAPE** — catalogue, plan, write, restore, Cockpit compositions.
+- Destinations are shared; each workspace has its own sources, transfers and Start button.
+- A working drive full of WAVs next to video is a drive (COPY), not a sound card.
+
+## 5. Decisions (Paul, 2026-12-01)
+1. **Licence: GPL-3.0.** Vendored xxHash (BSD-2) and reference LTFS (BSD-3) are compatible.
+2. ~~No AlphaShared dependency~~ — superseded 2026-12-01: AlphaShared and every Alpha suite app
+   are now open source, so AlphaReplica may depend on AlphaShared (updater, bug reports, UI chrome)
+   like AlphaSUB and AlphaDCP do.
+3. **Bridge: Replica pulls** compositions from Cockpit; Cockpit stays read-only on the archive Mac.
+4. **Accent: violet `#A48CFF`.**
+5. **RAW decoding = optional plugins** around vendor SDKs, never committed to the repo.
+6. macOS floor 14, like the suite.
+
+## To do
+
+- **Updates and bug reports through AlphaShared** (Paul, 2026-12-01). Not unified yet: AlphaShared's updater
+  only knows AlphaSUB and AlphaDCP (a per-app feed configuration is being added), and its bug reports still go
+  to the licence server that is being retired. Adopt both once AlphaShared takes a per-app feed (appcast on
+  GitHub, Developer ID + notarization + newer-version checks), bug reports have a destination that does not
+  need that server, and AlphaShared itself is published on GitHub. Until then AlphaReplica has no updater and
+  no network calls of its own besides the ones the operator configures (Cockpit, ntfy, webhook, SMB).

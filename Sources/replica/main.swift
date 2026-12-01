@@ -1,0 +1,373 @@
+import Foundation
+import ReplicaHash
+import ReplicaMHL
+import ReplicaEngine
+import ReplicaKit
+import ReplicaReports
+import ReplicaTape
+import ReplicaMedia
+
+// replica — AlphaReplica's engine on the command line. Same code as the app.
+
+let usage = """
+replica \(ReplicaVersion.string) — verified copies with ASC MHL
+
+USAGE
+  replica copy <source> <destination-parent>... [options]
+      Copies <source> into each <destination-parent>/<label>, reads every
+      copy back, and seals each destination with an ASC MHL generation.
+        --label NAME        folder name at the destinations (default: source name)
+        --hash LIST         checksums, first one used for read-back (default: xxh128)
+                            available: \(HashAlgorithm.allCases.map(\.name).joined(separator: ", "))
+        --size-only         skip read-back (fast; destinations are not sealed)
+        --reread-source     hash the source a second time after the copy
+        --incremental       shuttle / watch-folder mode: files already sealed on the
+                            destination are not read again; only new files are added
+        --author NAME       recorded in the MHL (repeatable)
+        --journal PATH      job journal (default: ~/Library/Application Support/AlphaReplica/journal.sqlite)
+        --certificate DIR   write the copy certificate (PDF, CSV, JSON) into DIR
+        --project NAME      project name on the certificate
+        --pictures          add a picture report (stills + clip details) to the certificate
+        --json              print the result as JSON
+
+  replica resume <job-id> [--journal PATH] [--json]
+      Continue an interrupted job. Files already copied are not read again.
+
+  replica jobs [--journal PATH]
+      List jobs in the journal.
+
+  replica verify <folder>
+      Re-hash <folder> against its ascmhl/ history. Read-only.
+
+  replica hash <file>... [--hash LIST]
+      Print checksums.
+
+  replica tapes [--json]
+      LTFS drives, what is loaded, and the preflight checks (ltfs, mkltfs, macFUSE).
+
+  replica drive [--json]
+      Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
+      firmware status against AlphaReplica's catalogue, macFUSE / LTFS / ITDT versions and the latest releases.
+  replica drive scan
+      The drives as ITDT names them, with their serial numbers (not while LTFS or Canister holds a drive).
+  replica drive update-firmware --file <firmware.fmrz> --device <ITDT name> --confirm <serial number>
+      Flash drive firmware with IBM ITDT onto that one drive. Refuses while Canister or an LTFS mount
+      uses a drive, when the device or its serial is ambiguous, or when the file differs from a published SHA-256.
+
+  replica catalog import-canister <canister-data-folder> [--pad 3]
+      Import Hedge Canister's Catalogs/ and Media Hash Lists/ into the tape catalogue.
+  replica catalog search <text> [--json]
+  replica catalog list [--json]
+  replica catalog export <folder>
+      Write tapes.json and tapes/<TAPE>.jsonl (the format Cockpit and other tools read).
+
+Exit status: 0 sealed / verified, 1 failures, 2 usage error.
+"""
+
+struct Args {
+    var positional: [String] = []
+    var options: [String: [String]] = [:]
+    var flags: Set<String> = []
+    static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
+                                      "--file", "--confirm", "--device"]
+
+    init(_ argv: ArraySlice<String>) throws {
+        var it = argv.makeIterator()
+        while let a = it.next() {
+            if Self.valued.contains(a) {
+                guard let v = it.next() else { throw UsageError("\(a) needs a value") }
+                options[a, default: []].append(v)
+            } else if a.hasPrefix("--") { flags.insert(a) }
+            else { positional.append(a) }
+        }
+    }
+    func value(_ k: String) -> String? { options[k]?.last }
+}
+
+struct UsageError: Error, CustomStringConvertible { let description: String; init(_ d: String) { description = d } }
+
+func stderr(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+/// Names from cards and drives, made safe to print (escape sequences shown, not obeyed).
+func t(_ s: String) -> String { TextSafety.terminal(s) }
+
+func journal(_ a: Args) throws -> Journal {
+    if let p = a.value("--journal") { return try Journal(url: URL(fileURLWithPath: (p as NSString).expandingTildeInPath)) }
+    return try Journal()
+}
+
+final class Printer {
+    let tty = isatty(STDERR_FILENO) == 1
+    var lastPhase: CopyPhase?
+    func event(_ e: CopyEvent) {
+        switch e {
+        case .phase(let p):
+            if tty { FileHandle.standardError.write(Data("\r\u{1B}[K".utf8)) }
+            if p != .done { stderr("· \(p.rawValue)") }
+            lastPhase = p
+        case .warning(let w): stderr("! \(t(w))")
+        case .fileFailed(let d, let f): stderr("✗ [dest \(d + 1)] \(t(f.description))")
+        case .progress(let p):
+            guard tty, p.totalBytes > 0 else { return }
+            let done = p.phase == .verifying ? (p.destinationBytes.min() ?? 0) : p.sourceBytesRead
+            let pct = Double(done) / Double(max(p.totalBytes, 1)) * 100
+            let line = String(format: "  %5.1f%%  %@ / %@  %d/%d files  %@", pct, ByteCount.format(done), ByteCount.format(p.totalBytes),
+                              p.filesDone, p.totalFiles, t(String((p.currentFile ?? "").suffix(48))))
+            FileHandle.standardError.write(Data("\r\u{1B}[K\(line)".utf8))
+        }
+    }
+}
+
+func report(_ r: CopyResult, json: Bool) -> Int32 {
+    if json {
+        var dests: [[String: Any]] = []
+        for d in r.destinations {
+            dests.append(["path": d.url.path, "state": d.state.rawValue, "filesVerified": d.filesVerified,
+                          "healed": d.healed, "mhl": d.mhlURL?.path as Any,
+                          "failures": d.failures.map { ["path": $0.path, "kind": $0.kind.rawValue, "detail": $0.detail] }])
+        }
+        let obj: [String: Any] = ["job": r.jobID.uuidString, "source": r.source.path, "files": r.fileCount, "bytes": r.byteCount,
+                                  "sealed": r.isSealed, "seconds": r.finished.timeIntervalSince(r.started),
+                                  "warnings": r.warnings, "destinations": dests]
+        let data = try! JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        print(String(decoding: data, as: UTF8.self))
+    } else {
+        let secs = max(r.finished.timeIntervalSince(r.started), 0.001)
+        print("")
+        print("\(t(r.source.lastPathComponent)): \(r.fileCount) files, \(ByteCount.format(r.byteCount)) in \(String(format: "%.1f", secs)) s (\(ByteCount.format(UInt64(Double(r.byteCount) / secs)))/s)")
+        for d in r.destinations {
+            let mark = d.state == .sealed ? "SEALED " : d.state == .copied ? "COPIED " : "FAILED "
+            print("  \(mark) \(t(d.url.path))  \(d.filesVerified)/\(r.fileCount) verified" + (d.healed.isEmpty ? "" : ", \(d.healed.count) healed"))
+            if let m = d.mhlURL { print("          \(t(m.path))") }
+            for f in d.failures.prefix(20) { print("          ✗ \(t(f.description))") }
+            if d.failures.count > 20 { print("          … \(d.failures.count - 20) more") }
+        }
+        print("  job \(r.jobID.uuidString)")
+    }
+    return r.destinations.allSatisfy { $0.state != .failed } ? 0 : 1
+}
+
+func runCopy(_ spec: CopyJobSpec, journal j: Journal, json: Bool, certificate: URL? = nil, project: String = "", label: String = "", pictures: Bool = false) throws -> Int32 {
+    let engine = CopyEngine(journal: j)
+    let printer = Printer()
+    signal(SIGINT, SIG_IGN)
+    let sig = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+    sig.setEventHandler { stderr("\nStopping after the current chunk… (resume with: replica resume \(spec.id.uuidString))"); engine.cancel() }
+    sig.resume()
+    if !json { stderr("job \(spec.id.uuidString)") }
+    let r = try engine.run(spec) { printer.event($0) }
+    if let dir = certificate {
+        let info = CardDetector.detect(root: spec.source)
+        let author = spec.options.mhlAuthors.first ?? ""
+        var cert = Certificate(result: r, options: spec.options, project: ProjectInfo(name: project, shootDay: "", operatorName: author),
+                               card: label.isEmpty ? spec.source.lastPathComponent : label, info: info,
+                               reportNumber: String(spec.id.uuidString.prefix(8)))
+        if pictures, let copy = r.destinations.first(where: { $0.state == .sealed })?.url {
+            let clips = ClipAnalyzer.clips(in: copy, paths: Array(r.sourceHashes.keys))
+            if !json { stderr("picture report: \(clips.count) clips") }
+            cert.clips = clips.map { ClipAnalyzer.analyze(copy.appendingPathComponent($0), relativePath: $0) }
+        }
+        let w = try cert.write(to: dir)
+        if !json { stderr("certificate: \(t(w.pdf?.path ?? w.json.path))") }
+    }
+    return report(r, json: json)
+}
+
+/// Run an async call from the synchronous CLI.
+func blocking<T: Sendable>(_ f: @escaping @Sendable () async -> T) -> T {
+    let box = ResultBox<T>()
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached { box.value = await f(); sem.signal() }
+    sem.wait()
+    return box.value!
+}
+final class ResultBox<T>: @unchecked Sendable { var value: T? }
+
+func main() -> Int32 {
+    let argv = CommandLine.arguments
+    guard argv.count >= 2 else { print(usage); return 2 }
+    do {
+        let a = try Args(argv.dropFirst(2))
+        switch argv[1] {
+        case "copy":
+            guard a.positional.count >= 2 else { throw UsageError("copy needs a source and at least one destination") }
+            let src = URL(fileURLWithPath: (a.positional[0] as NSString).expandingTildeInPath).standardizedFileURL
+            let label = a.value("--label") ?? src.lastPathComponent
+            let dests = a.positional.dropFirst().map {
+                URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.appendingPathComponent(label, isDirectory: true)
+            }
+            var opt = CopyOptions()
+            if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
+            if a.flags.contains("--size-only") { opt.verification = .sizeOnly }
+            if a.flags.contains("--reread-source") { opt.rereadSource = true }
+            if a.flags.contains("--incremental") { opt.incremental = true }
+            opt.mhlAuthors = a.options["--author"] ?? []
+            let cert = a.value("--certificate").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            return try runCopy(CopyJobSpec(source: src, destinations: Array(dests), options: opt), journal: journal(a),
+                               json: a.flags.contains("--json"), certificate: cert, project: a.value("--project") ?? "", label: label,
+                               pictures: a.flags.contains("--pictures"))
+
+        case "resume":
+            guard let s = a.positional.first, let id = UUID(uuidString: s) else { throw UsageError("resume needs a job id") }
+            let j = try journal(a)
+            guard let job = try j.job(id) else { throw UsageError("no job \(s) in \(j.url.path)") }
+            return try runCopy(job.spec, journal: j, json: a.flags.contains("--json"))
+
+        case "jobs":
+            let j = try journal(a)
+            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+            for job in try j.jobs() {
+                print("\(job.spec.id.uuidString)  \(job.state.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) \(f.string(from: job.updated))  \(t(job.spec.source.path)) → \(job.spec.destinations.count) dest")
+            }
+            return 0
+
+        case "verify":
+            guard let p = a.positional.first else { throw UsageError("verify needs a folder") }
+            let root = URL(fileURLWithPath: (p as NSString).expandingTildeInPath).standardizedFileURL
+            let r = try MHLVerifier.verify(root: root)
+            print("\(r.verified.count) verified, \(r.mismatched.count) mismatched, \(r.missing.count) missing, \(r.unrecorded.count) not in history")
+            for m in r.mismatched { print("  ✗ \(t(m.path)): \(m.algorithm.name) expected \(t(m.expected)), found \(m.found)") }
+            for m in r.missing { print("  ✗ missing: \(t(m))") }
+            for u in r.unreadable { print("  ✗ unreadable: \(t(u.path)) (\(t(u.error)))") }
+            for c in r.chainProblems { print("  ✗ chain: \(t(c))") }
+            for u in r.unrecorded.prefix(20) { print("  ? not in history: \(t(u))") }
+            return r.isClean ? 0 : 1
+
+        case "hash":
+            guard !a.positional.isEmpty else { throw UsageError("hash needs at least one file") }
+            let algos = try a.value("--hash").map(HashAlgorithm.parseList) ?? [.xxh128]
+            for p in a.positional {
+                let h = try FileHasher.hash(url: URL(fileURLWithPath: p), algorithms: algos)
+                for al in algos { print("\(al.name)  \(h[al]!)  \(t(p))") }
+            }
+            return 0
+
+        case "tapes":
+            let d = LTFSDriver()
+            let checks = d.preflight()
+            // Never query a drive another program has mounted (Canister on the archive Mac): read the process list instead.
+            let busy = LTFSDriver.busy(drive: "0")
+            let drives = busy == nil ? ((try? d.drives()) ?? []) : []
+            if a.flags.contains("--json") {
+                var obj: [String: Any] = ["drives": drives.map { ["id": $0.id, "model": $0.model, "serial": $0.serial] },
+                                          "checks": checks.map { ["title": $0.title, "ok": $0.state == .ok, "detail": $0.detail] }]
+                if let b = busy { obj["busy"] = ["drive": "0", "owner": b.owner, "tape": b.tape as Any, "mountPoint": b.mountPoint] }
+                print(String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+            } else {
+                for c in checks { print("\(c.state == .ok ? "✓" : c.state == .warning ? "!" : "✗") \(t(c.title)): \(t(c.detail))") }
+            }
+            return checks.contains { $0.state == .failed } ? 1 : 0
+
+        case "drive":
+            let hw = TapeHardware.inventory()
+            let catalogue = FirmwareCatalog.current()
+            if a.positional.first == "scan" || a.positional.first == "update-firmware" {
+                guard let tool = ITDTTool.locate() else { stderr("✗ \(ITDTTool.Refusal.noITDT)"); return 1 }
+                // ITDT opens every drive to list it: never while LTFS or Canister holds one.
+                let busy = ITDTTool.busy()
+                if !busy.isEmpty { busy.forEach { stderr("✗ \($0)") }; return 1 }
+                let scanned = ITDTTool.scan(tool: tool)
+                if a.positional.first == "scan" {
+                    if scanned.isEmpty { print("ITDT lists no drive.") }
+                    for d in scanned { print("\(t(d.name))  \(t(d.model))  \(t(d.firmware))  S/N \(t(d.serial))") }
+                    return 0
+                }
+                guard let f = a.value("--file") else { throw UsageError("update-firmware needs --file <firmware.fmrz>") }
+                guard let device = a.value("--device") else { throw UsageError("update-firmware needs --device <ITDT name>; `replica drive scan` lists them") }
+                let file = URL(fileURLWithPath: (f as NSString).expandingTildeInPath)
+                let target = scanned.first { $0.name == device }
+                let norm = { (s: String) in s.uppercased().filter { $0.isLetter || $0.isNumber } }
+                let drive = target.flatMap { tg in hw.first { norm($0.model) == norm(tg.model) } }
+                    ?? TapeHardware(vendor: "", model: target?.model ?? "?", firmware: target?.firmware ?? "?")
+                let sha = try? MacFUSEInstaller.sha256(of: file)
+                if let sha { stderr("\(t(file.lastPathComponent)) SHA-256 \(sha) — compare with the vendor's download page") }
+                let refusals = ITDTTool.preflight(drive: drive, file: file, confirmation: a.value("--confirm") ?? "", tool: tool,
+                                                  target: target, scanned: scanned, fileSHA256: sha, catalog: catalogue)
+                if !refusals.isEmpty { refusals.forEach { stderr("✗ \($0)") }; return 1 }
+                guard let target else { return 1 }
+                stderr("Flashing \(t(file.lastPathComponent)) onto \(t(target.name)): \(t(target.model)) S/N \(t(target.serial)) (\(t(target.firmware))). Do not interrupt or power off.")
+                let r = ITDTTool.updateFirmware(tool: tool, device: target.name, file: file) { print(t($0)) }
+                print(r.passed ? "PASSED — power-cycle the drive, then run `replica drive` to read the new firmware." : "FAILED — see the output above; do not power off until the drive is idle.")
+                return r.passed ? 0 : 1
+            }
+            let comps = Components.detect()
+            let latest = blocking { await Components.latest() }
+            if a.flags.contains("--json") {
+                var drives: [[String: Any]] = []
+                for d in hw {
+                    var o: [String: Any] = ["vendor": d.vendor, "model": d.model, "firmware": d.firmware, "adapter": d.adapter as Any, "sasAddress": d.sasAddress as Any]
+                    o["firmwareStatus"] = "\(catalogue.status(of: d))"
+                    drives.append(o)
+                }
+                let obj: [String: Any] = ["drives": drives,
+                    "macFUSE": ["installed": comps.macFUSE.installed as Any, "loaded": comps.macFUSE.loaded, "staged": comps.macFUSE.staged, "latest": latest.macFUSE as Any],
+                    "ltfs": comps.ltfs.map { ["path": $0.path, "version": $0.version as Any, "origin": $0.origin] },
+                    "ltfsLatestOpenSource": latest.ltfsOpenSource as Any,
+                    "itdt": comps.itdt.map { ["path": $0.path, "version": $0.version as Any] } as Any,
+                    "firmwareCatalogue": catalogue.updated]
+                print(String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+                return 0
+            }
+            if hw.isEmpty { print("No tape drive in macOS's SAS inventory.") }
+            for d in hw {
+                let st: String
+                switch catalogue.status(of: d) {
+                case .upToDate(let v): st = "✓ \(v) — latest"
+                case .updateAvailable(let c, let l): st = "↑ \(c) → \(l) available"
+                case .newerThanCatalogue(let c, let l): st = "✓ \(c) (newer than the catalogue's \(l))"
+                case .vendorLocked(let n): st = "– \(d.firmware): \(n)"
+                case .unknown(let n): st = "? \(d.firmware): \(n)"
+                }
+                print("\(d.vendor) \(d.model)  firmware \(st)  via \(d.adapter ?? "?")")
+            }
+            let mf = comps.macFUSE
+            print("macFUSE \(mf.installed ?? "not installed")\(mf.loaded ? ", loaded" : mf.staged ? ", waiting for approval in System Settings" : mf.installed != nil ? ", not loaded" : "")"
+                  + (latest.macFUSE.map { $0 == mf.installed ? " (latest)" : " — latest \($0)" } ?? ""))
+            for l in comps.ltfs { print("LTFS \(l.version ?? "?") — \(l.path) (\(l.origin))") }
+            if comps.ltfs.isEmpty { print("LTFS not installed") }
+            if let o = latest.ltfsOpenSource { print("LTFS latest open-source release: \(o)") }
+            print(comps.itdt.map { "ITDT \($0.version ?? "?") — \($0.path)" } ?? "ITDT not installed (needed only to update drive firmware)")
+            return 0
+
+        case "catalog":
+            let cat = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
+            let sub = a.positional.first ?? "list"
+            switch sub {
+            case "import-canister":
+                guard a.positional.count >= 2 else { throw UsageError("import-canister needs Canister's data folder") }
+                let s = try CanisterImport.run(canisterFolder: URL(fileURLWithPath: (a.positional[1] as NSString).expandingTildeInPath),
+                                               into: cat, padDigits: a.value("--pad").flatMap(Int.init),
+                                               progress: { stderr("  \($0)") })
+                print("\(s.tapes.count) tapes, \(s.files) files (\(s.filesWithoutSize) without size), \(s.hashLists) hash lists")
+            case "search":
+                let rows = try cat.search(a.positional.dropFirst().joined(separator: " "))
+                if a.flags.contains("--json") {
+                    let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
+                    print(String(decoding: try e.encode(rows), as: UTF8.self))
+                } else { for r in rows { print("\(t(r.tape))\t\(ByteCount.format(r.size))\t\(t(r.path))") } }
+            case "list":
+                let tapes = try cat.tapes()
+                if a.flags.contains("--json") {
+                    let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
+                    print(String(decoding: try e.encode(tapes), as: UTF8.self))
+                } else { for tp in tapes { print("\(t(tp.name))\t\(t(tp.origin))\t\(tp.fileCount) files\t\(ByteCount.format(tp.used))") } }
+            case "export":
+                guard a.positional.count >= 2 else { throw UsageError("export needs a folder") }
+                let n = try CatalogExport.exportAll(catalog: cat, to: URL(fileURLWithPath: (a.positional[1] as NSString).expandingTildeInPath))
+                print("\(n) tapes exported")
+            default: throw UsageError("catalog: import-canister, search, list or export")
+            }
+            return 0
+
+        case "-h", "--help", "help":
+            print(usage); return 0
+        default:
+            throw UsageError("unknown command \(argv[1])")
+        }
+    } catch let e as UsageError {
+        stderr("replica: \(e.description)\n\nrun `replica help` for usage"); return 2
+    } catch {
+        stderr("replica: \(t("\(error)"))"); return 1
+    }
+}
+
+exit(main())

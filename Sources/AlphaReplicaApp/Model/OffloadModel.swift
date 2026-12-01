@@ -1,0 +1,815 @@
+import Foundation
+import SwiftUI
+import ReplicaHash
+import ReplicaEngine
+import ReplicaKit
+import ReplicaReports
+import ReplicaMedia
+
+/// OFFLOAD is the shoot: camera and sound cards, filed by day and media, eject guard.
+/// COPY is a plain verified copy of a drive or folder, kept as it is under its own name.
+enum SourceMode: String, Codable, CaseIterable {
+    case offload, copy
+    var title: String { self == .offload ? "Offload" : "Copy" }
+}
+
+/// A card, drive or folder offered as a source.
+struct SourceItem: Identifiable, Equatable {
+    var id: String { url.path }
+    var url: URL
+    var name: String
+    var label: String
+    var info: CardInfo
+    var usedBytes: UInt64
+    var capacity: UInt64?
+    var isEjectable: Bool
+    var isFolder: Bool
+    /// Destinations this source goes to.
+    var targets: Set<UUID>
+    var mode: SourceMode
+    /// Set when a watch rule brought it in.
+    var ruleID: UUID?
+}
+
+/// One source → its destinations, queued, running or finished.
+final class TransferJob: ObservableObject, Identifiable {
+    enum State: String { case queued, running, sealed, copied, failed, interrupted }
+
+    let id = UUID()
+    let sourceID: String
+    let label: String
+    let info: CardInfo
+    let spec: CopyJobSpec
+    let destinationIDs: [UUID]
+    let mode: SourceMode
+    let ruleID: UUID?
+    @Published var state: State = .queued
+    @Published var phase: CopyPhase = .scanning
+    @Published var progress: CopyProgress?
+    @Published var result: CopyResult?
+    @Published var log: [LogLine] = []
+    @Published var certificate: URL?
+    /// ARRIRAW → HDE step: nil (not started), "running", "done", "failed".
+    @Published var hde: String?
+    var startedAt: Date?
+    /// When the current phase started and where each lane stood then — rates and time left per phase.
+    private(set) var phaseStartedAt: Date?
+    private(set) var phaseBaseline: [UInt64] = []
+    private var phaseOf: CopyPhase?
+
+    func update(_ p: CopyProgress) {
+        if p.phase != phaseOf {
+            phaseOf = p.phase
+            phaseStartedAt = Date()
+            phaseBaseline = p.phase == .copying ? Array(repeating: 0, count: p.destinationBytes.count) : p.destinationBytes
+        }
+        progress = p
+    }
+
+    /// Bytes per second of lane `i` in the current phase.
+    func rate(lane i: Int) -> Double? {
+        guard let p = progress, let start = phaseStartedAt, i < p.destinationBytes.count else { return nil }
+        let elapsed = Date().timeIntervalSince(start)
+        guard elapsed > 1 else { return nil }
+        let done = p.phase == .copying ? p.sourceBytesRead : p.destinationBytes[i] - min(phaseBaseline[safe: i] ?? 0, p.destinationBytes[i])
+        return done > 0 ? Double(done) / elapsed : nil
+    }
+
+    /// Seconds left in the current phase: copying follows the source; read-back ends with the slowest destination.
+    var secondsLeft: Double? {
+        guard let p = progress, p.totalBytes > 0 else { return nil }
+        switch p.phase {
+        case .copying:
+            guard let r = rate(lane: 0) else { return nil }
+            return Double(p.totalBytes - min(p.sourceBytesRead, p.totalBytes)) / r
+        case .verifying:
+            var worst: Double?
+            for i in p.destinationBytes.indices {
+                let left = Double(p.totalBytes - min(p.destinationBytes[i], p.totalBytes))
+                if left == 0 { continue }
+                guard let r = rate(lane: i) else { return nil }
+                worst = max(worst ?? 0, left / r)
+            }
+            return worst ?? 0
+        default: return nil
+        }
+    }
+
+    struct LogLine: Identifiable { let id = UUID(); let date: Date; let text: String; let level: Level
+        enum Level { case info, warning, error } }
+
+    init(sourceID: String, label: String, info: CardInfo, spec: CopyJobSpec, destinationIDs: [UUID], mode: SourceMode = .offload, ruleID: UUID? = nil) {
+        self.sourceID = sourceID; self.label = label; self.info = info; self.spec = spec; self.destinationIDs = destinationIDs
+        self.mode = mode; self.ruleID = ruleID
+    }
+
+    var isActive: Bool { state == .queued || state == .running }
+    func append(_ text: String, _ level: LogLine.Level = .info) { log.append(LogLine(date: Date(), text: text, level: level)) }
+}
+
+struct HistoryEntry: Codable, Identifiable {
+    var id: UUID
+    var date: Date
+    var project: String
+    var shootDay: String
+    var card: String
+    var files: Int
+    var bytes: UInt64
+    var sealed: Bool
+    var destinations: [String]
+    var states: [String]
+    var certificate: String?
+    var mode: SourceMode = .offload
+
+    init(id: UUID, date: Date, project: String, shootDay: String, card: String, files: Int, bytes: UInt64, sealed: Bool,
+         destinations: [String], states: [String], certificate: String?, mode: SourceMode = .offload) {
+        self.id = id; self.date = date; self.project = project; self.shootDay = shootDay; self.card = card; self.files = files
+        self.bytes = bytes; self.sealed = sealed; self.destinations = destinations; self.states = states
+        self.certificate = certificate; self.mode = mode
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id); date = try c.decode(Date.self, forKey: .date)
+        project = try c.decodeIfPresent(String.self, forKey: .project) ?? ""
+        shootDay = try c.decodeIfPresent(String.self, forKey: .shootDay) ?? ""
+        card = try c.decodeIfPresent(String.self, forKey: .card) ?? ""
+        files = try c.decodeIfPresent(Int.self, forKey: .files) ?? 0
+        bytes = try c.decodeIfPresent(UInt64.self, forKey: .bytes) ?? 0
+        sealed = try c.decodeIfPresent(Bool.self, forKey: .sealed) ?? false
+        destinations = try c.decodeIfPresent([String].self, forKey: .destinations) ?? []
+        states = try c.decodeIfPresent([String].self, forKey: .states) ?? []
+        certificate = try c.decodeIfPresent(String.self, forKey: .certificate)
+        mode = (try? c.decodeIfPresent(SourceMode.self, forKey: .mode)) ?? .offload
+    }
+}
+
+@MainActor
+final class OffloadModel: ObservableObject {
+    @Published var settings: AppSettings { didSet { if settings != oldValue { settingsChanged(from: oldValue) } } }
+    @Published var volumes: [MountedVolume] = []
+    @Published var sources: [SourceItem] = []
+    @Published var jobs: [TransferJob] = []
+    @Published var selectedSourceID: String?
+    @Published var selectedJobID: UUID?
+    @Published var history: [HistoryEntry] = []
+    @Published var ejectWarning: SourceItem?
+    @Published var lastError: String?
+
+    /// Volumes the operator moved out of the sources (kept as "other drives").
+    private var dismissedSources: Set<String> = []
+    private let monitor = VolumeMonitor()
+    private var engine: CopyEngine?
+    private var running = false
+    private let persist: Bool
+    /// Where certificates go. Tests and the self-test point it at a temporary folder.
+    var reportsFolder = AppSettings.reportsFolder
+    private let journal: Journal?
+    private var watchers: [UUID: FolderWatcher] = [:]
+    private var settle: [UUID: SettleTracker] = [:]
+    private var settleTimer: Timer?
+    private var reconnectTimer: Timer?
+
+    init(settings: AppSettings = .load(), persist: Bool = true, journal: Journal? = try? Journal()) {
+        self.settings = settings
+        self.persist = persist
+        self.journal = journal
+        if persist {
+            loadHistory()
+            // An earlier version could keep smb://user:password@… in settings.json: move it out, keep the rest.
+            var s = settings
+            let notes = s.moveSMBPasswordsToKeychain { account, pw in Keychain.set(pw, account: account) && Keychain.get(account) == pw }
+            if !notes.isEmpty {
+                self.settings = s
+                s.save()
+                lastError = notes.joined(separator: "\n")
+            }
+        }
+    }
+
+    func startMonitoring() {
+        monitor.onChange = { [weak self] vols in self?.volumesChanged(vols) }
+        monitor.start()
+        rebuildFolderWatchers()
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.reconnectShares() }
+        }
+        reconnectShares()
+    }
+
+    private func settingsChanged(from old: AppSettings) {
+        if persist { settings.save() }
+        if settings.rules != old.rules { rebuildFolderWatchers() }
+    }
+
+    // MARK: Volumes → sources
+
+    private func isDestinationHost(_ v: MountedVolume) -> Bool {
+        settings.destinations.contains { $0.path == v.url.path || $0.path.hasPrefix(v.url.path + "/") }
+    }
+
+    private func volumesChanged(_ vols: [MountedVolume]) {
+        let before = Set(volumes.map(\.url.path))
+        volumes = vols
+        let paths = Set(vols.map(\.url.path))
+        sources.removeAll { !$0.isFolder && !paths.contains($0.url.path) }
+        dismissedSources.formIntersection(paths)
+        for v in vols where !sources.contains(where: { $0.url.path == v.url.path }) && !dismissedSources.contains(v.url.path) {
+            // External, local, not hosting a destination. (Ejectable/removable flags are unreliable for SSDs.)
+            guard !v.isInternal, !v.isNetwork, !isDestinationHost(v) else { continue }
+            let justMounted = !before.contains(v.url.path)
+            let url = v.url, name = v.name
+            Task.detached(priority: .userInitiated) {
+                let info = CardDetector.detect(root: url, volumeName: name)
+                await MainActor.run { self.volumeDetected(v, info: info, justMounted: justMounted) }
+            }
+        }
+    }
+
+    func volumeDetected(_ v: MountedVolume, info: CardInfo, justMounted: Bool) {
+        guard !sources.contains(where: { $0.url.path == v.url.path }) else { return }
+        // A rule wins: it says where this drive goes and starts it.
+        if let rule = settings.rules.first(where: { $0.matches(volumeName: v.name, info: info) && !$0.destinationIDs.isEmpty }) {
+            let mode: SourceMode = { if case .anyCard = rule.trigger { return .offload }; return .copy }()
+            addSource(url: v.url, name: v.name, info: info, used: v.used, capacity: v.total, ejectable: true, folder: false,
+                      mode: mode, targets: Set(rule.destinationIDs), ruleID: rule.id)
+            if justMounted || !jobs.contains(where: { $0.sourceID == v.url.path }) {
+                if let s = sources.first(where: { $0.id == v.url.path }) { enqueue(s); runNext() }
+            }
+            return
+        }
+        // Cards go to OFFLOAD; other drives wait under COPY › Other drives until chosen.
+        guard info.media != .data else { return }
+        addSource(url: v.url, name: v.name, info: info, used: v.used, capacity: v.total, ejectable: true, folder: false, mode: .offload)
+    }
+
+    /// Mounted volumes that are neither a source nor hosting a destination.
+    var otherDrives: [MountedVolume] {
+        volumes.filter { v in !sources.contains { $0.url.path == v.url.path } && !isDestinationHost(v) && !v.isInternal }
+    }
+
+    func sources(in mode: SourceMode) -> [SourceItem] { sources.filter { $0.mode == mode } }
+
+    @discardableResult
+    func addSource(url: URL, name: String, info: CardInfo, used: UInt64, capacity: UInt64?, ejectable: Bool, folder: Bool,
+                   mode: SourceMode? = nil, targets: Set<UUID>? = nil, ruleID: UUID? = nil) -> SourceItem? {
+        guard !sources.contains(where: { $0.url.path == url.path }) else { return nil }
+        dismissedSources.remove(url.path)
+        let m = mode ?? (info.media == .data ? .copy : .offload)
+        let label: String
+        if m == .copy {
+            label = name
+        } else {
+            label = AutoLabel.label(for: info, volumeName: name, cameraLetter: settings.project.cameraLetter, nextCounter: settings.project.nextCounter)
+            if info.reelName == nil && !CardDetector.isReelLike(name) { settings.project.nextCounter += 1 }
+        }
+        // OFFLOAD: the destinations every card goes to. COPY: every destination — unticking is one click,
+        // and a source with no destination looked like a COPY tab that does nothing.
+        let t = targets ?? Set(settings.destinations.filter { m == .offload ? $0.receivesEveryCard : true }.map(\.id))
+        let s = SourceItem(url: url, name: name, label: label, info: info, usedBytes: used, capacity: capacity,
+                           isEjectable: ejectable, isFolder: folder, targets: t, mode: m, ruleID: ruleID)
+        sources.append(s)
+        if selectedSourceID == nil { selectedSourceID = url.path }
+        return s
+    }
+
+    func addSourceFolder(_ url: URL, mode: SourceMode? = nil) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
+        if let v = volumes.first(where: { $0.url.path == url.path }) {
+            let info = CardDetector.detect(root: url, volumeName: v.name)
+            addSource(url: url, name: v.name, info: info, used: v.used, capacity: v.total, ejectable: !v.isInternal, folder: false, mode: mode)
+            return
+        }
+        let info = CardDetector.detect(root: url)
+        addSource(url: url, name: url.lastPathComponent, info: info, used: 0, capacity: nil, ejectable: false, folder: true, mode: mode)
+        let path = url.path
+        Task.detached(priority: .utility) {
+            let size = Self.folderSize(url)
+            await MainActor.run { if let i = self.sources.firstIndex(where: { $0.url.path == path }) { self.sources[i].usedBytes = size } }
+        }
+    }
+
+    nonisolated static func folderSize(_ url: URL) -> UInt64 {
+        var total: UInt64 = 0
+        let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: [.skipsHiddenFiles])
+        while let f = e?.nextObject() as? URL {
+            if let v = try? f.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true { total += UInt64(v.fileSize ?? 0) }
+        }
+        return total
+    }
+
+    func removeSource(_ s: SourceItem) {
+        sources.removeAll { $0.id == s.id }
+        if !s.isFolder { dismissedSources.insert(s.url.path) }
+    }
+
+    func rename(_ s: SourceItem, to label: String) {
+        guard let i = sources.firstIndex(where: { $0.id == s.id }) else { return }
+        let t = label.trimmingCharacters(in: .whitespaces)
+        if !t.isEmpty { sources[i].label = t }
+    }
+
+    func move(_ s: SourceItem, to mode: SourceMode) {
+        guard let i = sources.firstIndex(where: { $0.id == s.id }) else { return }
+        sources[i].mode = mode
+        if mode == .copy { sources[i].label = s.name }
+    }
+
+    func toggleLink(source: SourceItem, destination: UUID) {
+        guard let i = sources.firstIndex(where: { $0.id == source.id }) else { return }
+        if sources[i].targets.contains(destination) { sources[i].targets.remove(destination) } else { sources[i].targets.insert(destination) }
+    }
+
+    func link(sourceIDs: [String], to destination: UUID) {
+        for id in sourceIDs { if let i = sources.firstIndex(where: { $0.id == id }) { sources[i].targets.insert(destination) } }
+    }
+
+    // MARK: Destinations
+
+    @discardableResult
+    func addDestination(_ url: URL, kind: DestinationKind? = nil, remoteURL: String? = nil, remoteUser: String? = nil) -> DestinationConfig? {
+        guard !settings.destinations.contains(where: { $0.path == url.path }) else { return nil }
+        let vol = volumes.first { url.path == $0.url.path || url.path.hasPrefix($0.url.path + "/") }
+            ?? VolumeMonitor.list().first { url.path == $0.url.path || url.path.hasPrefix($0.url.path + "/") }
+        let k = kind ?? Self.guessKind(name: vol?.name ?? url.lastPathComponent, volume: vol)
+        let d = DestinationConfig(path: url.path, name: url.lastPathComponent, kind: k, receivesEveryCard: true,
+                                  remoteURL: remoteURL, remoteUser: remoteUser)
+        settings.destinations.append(d)
+        for i in sources.indices where sources[i].mode == .offload || sources[i].targets.isEmpty { sources[i].targets.insert(d.id) }
+        // A volume that now hosts a destination is no longer offered as a source.
+        sources.removeAll { s in !s.isFolder && (url.path == s.url.path || url.path.hasPrefix(s.url.path + "/")) }
+        return d
+    }
+
+    nonisolated static func guessKind(name: String, volume: MountedVolume?) -> DestinationKind {
+        let g = DestinationGuess.kind(name: name, isNetwork: volume?.isNetwork ?? false,
+                                      isInternal: volume?.isInternal ?? true, totalBytes: volume?.total ?? 0)
+        return DestinationKind(rawValue: g.rawValue) ?? .raid
+    }
+
+    func setKind(_ k: DestinationKind, for d: DestinationConfig) {
+        if let i = settings.destinations.firstIndex(where: { $0.id == d.id }) { settings.destinations[i].kind = k }
+    }
+
+    func removeDestination(_ d: DestinationConfig) {
+        settings.destinations.removeAll { $0.id == d.id }
+        for i in sources.indices { sources[i].targets.remove(d.id) }
+        for i in settings.rules.indices { settings.rules[i].destinationIDs.removeAll { $0 == d.id } }
+    }
+
+    /// The configured destination a copied folder lives in, by name; else its folder name.
+    func destinationName(forPath p: String) -> String {
+        settings.destinations.first { p == $0.path || p.hasPrefix($0.path + "/") }?.name ?? URL(fileURLWithPath: p).lastPathComponent
+    }
+
+    func destination(_ id: UUID) -> DestinationConfig? { settings.destinations.first { $0.id == id } }
+
+    func space(of d: DestinationConfig) -> (free: UInt64, total: UInt64)? { VolumeSpace.query(d.url) }
+
+    func isOnline(_ d: DestinationConfig) -> Bool { FileManager.default.fileExists(atPath: d.path) }
+
+    /// Bytes queued or running towards a destination and not yet written.
+    func queuedBytes(for d: DestinationConfig) -> UInt64 {
+        jobs.filter { $0.isActive && $0.destinationIDs.contains(d.id) }.reduce(UInt64(0)) { acc, j in
+            let total = j.progress?.totalBytes ?? (sources.first { $0.id == j.sourceID }?.usedBytes ?? 0)
+            let idx = j.destinationIDs.firstIndex(of: d.id) ?? 0
+            let done = j.phase == .copying ? (j.progress?.destinationBytes[safe: idx] ?? 0) : (j.state == .running ? total : 0)
+            return acc + (total > done ? total - done : 0)
+        }
+    }
+
+    // MARK: SMB
+
+    /// Mount a share and add it as a destination (or the folder `subpath` inside it).
+    func connectShare(_ urlString: String, user: String, password: String, subpath: String = "") async {
+        // A password typed into the address (smb://user:pw@server/share) is used, then kept only in the keychain:
+        // settings.json stores smb://server/share and the user name.
+        let parts = SMBAddress.split(urlString)
+        let u = user.isEmpty ? (parts.user ?? "") : user, p = password.isEmpty ? (parts.password ?? "") : password, s = parts.url
+        do {
+            let mount = try await Task.detached { try SMB.mount(s, user: u.isEmpty ? nil : u, password: p.isEmpty ? nil : p) }.value
+            let folder = subpath.isEmpty ? mount : mount.appendingPathComponent(subpath, isDirectory: true)
+            VolumeMonitor().refresh()
+            addDestination(folder, kind: .nas, remoteURL: s, remoteUser: u.isEmpty ? nil : u)
+        } catch {
+            lastError = "\(error)"
+        }
+    }
+
+    /// Mount again any share AlphaReplica mounted itself and that has gone away.
+    func reconnectShares() {
+        for d in settings.destinations where d.remoteURL != nil && !isOnline(d) {
+            let url = d.remoteURL!, user = d.remoteUser
+            Task.detached(priority: .utility) { _ = try? SMB.mount(url, user: user, password: nil) }
+        }
+    }
+
+    // MARK: Folder rules
+
+    private func rebuildFolderWatchers() {
+        let folderRules = settings.rules.filter { $0.enabled && $0.folderPath != nil && !$0.destinationIDs.isEmpty }
+        let ids = Set(folderRules.map(\.id))
+        for id in watchers.keys where !ids.contains(id) { watchers[id] = nil; settle[id] = nil }
+        for r in folderRules where watchers[r.id] == nil {
+            guard case .folder(let path, let secs) = r.trigger, FileManager.default.fileExists(atPath: path) else { continue }
+            settle[r.id] = SettleTracker(settle: TimeInterval(secs))
+            let id = r.id
+            watchers[r.id] = FolderWatcher(path: path) { [weak self] in Task { @MainActor in self?.folderChanged(id) } }
+            folderChanged(id)
+        }
+        if settleTimer == nil && !folderRules.isEmpty {
+            settleTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.watchers.keys.forEach { self?.folderChanged($0) } }
+            }
+        }
+    }
+
+    /// Called on FSEvents and every 5 s while folder rules exist: start a job once the folder settles.
+    private func folderChanged(_ ruleID: UUID) {
+        guard let rule = settings.rules.first(where: { $0.id == ruleID }), case .folder(let path, _) = rule.trigger else { return }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        if jobs.contains(where: { $0.sourceID == url.path && $0.isActive }) { return }
+        let listing = FolderWatcher.listing(url)
+        guard settle[ruleID]?.observe(listing, at: Date()) == true else { return }
+        settle[ruleID]?.reset()
+        // Anything not sealed yet? (Cheap check: compare with the last sealed job's file count and bytes.)
+        let total = listing.values.reduce(0, +)
+        if let last = jobs.first(where: { $0.sourceID == url.path && $0.state == .sealed })?.result,
+           last.fileCount == listing.count && last.byteCount == total { return }
+        if !sources.contains(where: { $0.id == url.path }) {
+            let info = CardDetector.detect(root: url)
+            addSource(url: url, name: url.lastPathComponent, info: info, used: total, capacity: nil, ejectable: false, folder: true,
+                      mode: .copy, targets: Set(rule.destinationIDs), ruleID: rule.id)
+        }
+        if let s = sources.first(where: { $0.id == url.path }) { enqueue(s); runNext() }
+    }
+
+    // MARK: Paths
+
+    func context(for s: SourceItem) -> FolderTemplate.Context {
+        FolderTemplate.Context(project: settings.project.name, shootDay: settings.project.shootDay,
+                               shootDate: ShootDate.date(for: Date(), rolloverHour: settings.preset.dayRolloverHour),
+                               media: s.info.media.rawValue, card: s.label, source: s.name, dit: settings.project.operatorName,
+                               counter: settings.project.nextCounter)
+    }
+
+    func template(for mode: SourceMode) -> FolderTemplate {
+        mode == .offload ? settings.preset.folderTemplate : settings.preset.dataTemplate
+    }
+
+    func relativePath(for s: SourceItem) -> String {
+        let p = template(for: s.mode).resolve(context(for: s))
+        // The template dropped everything (e.g. a label ".."): fall back to the label as one safe folder name.
+        return p.isEmpty ? FolderTemplate.safeComponent(s.label) : p
+    }
+
+    func templatePreview(_ mode: SourceMode) -> String {
+        let sample = sources.first(where: { $0.id == selectedSourceID && $0.mode == mode }) ?? sources(in: mode).first
+            ?? SourceItem(url: URL(fileURLWithPath: mode == .offload ? "/Volumes/A012_SXS" : "/Volumes/SHOOT_DRIVE"),
+                          name: mode == .offload ? "A012_SXS" : "SHOOT_DRIVE", label: mode == .offload ? "A012_SXS" : "SHOOT_DRIVE",
+                          info: CardInfo(kind: .sony, media: mode == .offload ? .camera : .data, formatDescription: "", clipCount: 0, reelName: nil),
+                          usedBytes: 0, capacity: nil, isEjectable: true, isFolder: false, targets: [], mode: mode)
+        return relativePath(for: sample) + "/"
+    }
+
+    // MARK: Transfers
+
+    /// Sources with at least one destination and no finished or active job to the same destinations.
+    func pendingSources(_ mode: SourceMode? = nil) -> [SourceItem] {
+        sources.filter { s in
+            (mode == nil || s.mode == mode) && !s.targets.isEmpty &&
+            !jobs.contains { j in j.sourceID == s.id && (j.isActive || j.state == .sealed || j.state == .copied) && Set(j.destinationIDs).isSuperset(of: s.targets) }
+        }
+    }
+
+    var isRunning: Bool { jobs.contains { $0.state == .running } }
+
+    func jobs(in mode: SourceMode) -> [TransferJob] { jobs.filter { $0.mode == mode } }
+
+    func startPending(_ mode: SourceMode) {
+        for s in pendingSources(mode) { enqueue(s) }
+        runNext()
+    }
+
+    private func enqueue(_ s: SourceItem) {
+        let dests = settings.destinations.filter { s.targets.contains($0.id) }
+        guard !dests.isEmpty else { return }
+        let rel = relativePath(for: s)
+        var opts = settings.preset.copyOptions(authors: settings.project.operatorName.isEmpty ? [] : [settings.project.operatorName])
+        let rule = s.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
+        opts.incremental = rule?.incremental ?? (s.mode == .copy)
+        let spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
+        let job = TransferJob(sourceID: s.id, label: s.label, info: s.info, spec: spec, destinationIDs: dests.map(\.id), mode: s.mode, ruleID: s.ruleID)
+        job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(dests.map(\.name).joined(separator: ", "))/\(rel)")
+        if opts.incremental { job.append("Incremental: files already sealed on the destinations are kept as they are") }
+        jobs.insert(job, at: 0)
+        selectedJobID = selectedJobID ?? job.id
+    }
+
+    /// One job at a time: cards usually share destination drives, and two
+    /// writers on one RAID are slower than one after the other.
+    private func runNext() {
+        guard !running, let job = jobs.last(where: { $0.state == .queued }) else { return }
+        // Shares AlphaReplica mounted: make sure they are there before writing.
+        for id in job.destinationIDs {
+            if let d = destination(id), !isOnline(d), let r = d.remoteURL { _ = try? SMB.mount(r, user: d.remoteUser, password: nil) }
+        }
+        running = true
+        job.state = .running
+        job.startedAt = Date()
+        selectedJobID = job.id
+        let engine = CopyEngine(journal: journal)
+        self.engine = engine
+        let spec = job.spec
+        Task.detached(priority: .userInitiated) {
+            let pending = Locked<CopyProgress?>(nil)
+            let flush = { @Sendable in
+                DispatchQueue.main.async { if let p = pending.take() { job.update(p) } }
+            }
+            do {
+                let r = try engine.run(spec) { e in
+                    switch e {
+                    case .progress(let p): pending.set(p); flush()
+                    case .phase(let ph): DispatchQueue.main.async { job.phase = ph; if ph != .done { job.append(Self.phaseText(ph)) } }
+                    case .warning(let w): DispatchQueue.main.async { job.append(w, .warning) }
+                    case .fileFailed(let d, let f): DispatchQueue.main.async { job.append("Destination \(d + 1): \(f)", .error) }
+                    }
+                }
+                await MainActor.run { self.finish(job, result: r) }
+            } catch {
+                await MainActor.run {
+                    job.state = .interrupted
+                    job.append("\(error)", .error)
+                    Notifier.post(title: "\(job.label) stopped", body: "\(error)", failure: true, settings: self.settings.notifications)
+                    self.running = false
+                    self.engine = nil
+                    self.runNext()
+                }
+            }
+        }
+    }
+
+    nonisolated static func phaseText(_ p: CopyPhase) -> String {
+        switch p {
+        case .scanning: "Scanning the source"
+        case .copying: "Copying and hashing"
+        case .verifying: "Reading every copy back"
+        case .rereadingSource: "Re-reading the source"
+        case .healing: "Copying mismatched files again"
+        case .sealing: "Writing ASC MHL"
+        case .done: "Done"
+        }
+    }
+
+    private func finish(_ job: TransferJob, result r: CopyResult) {
+        job.result = r
+        job.progress?.phase = .done
+        job.state = r.isSealed ? .sealed : r.destinations.allSatisfy({ $0.state != .failed }) ? .copied : .failed
+        let secs = r.finished.timeIntervalSince(r.started)
+        let unchanged = r.destinations.first?.unchanged ?? 0
+        job.append("\(job.state == .sealed ? "Sealed" : job.state == .copied ? "Copied (size only)" : "Not sealed") · \(r.fileCount) files"
+                   + (unchanged > 0 ? " (\(unchanged) already sealed)" : "") + " · \(ByteCount.format(r.byteCount)) · \(String(format: "%.0f", secs)) s",
+                   job.state == .failed ? .error : .info)
+
+        var certPath: String?
+        if settings.preset.writeCertificate {
+            let number = String(format: "%04d", settings.nextReportNumber)
+            settings.nextReportNumber += 1
+            var project = settings.project
+            if job.mode == .copy { project.shootDay = "" }
+            let cert = Certificate(result: r, options: job.spec.options, project: project, card: job.label, info: job.info,
+                                   reportNumber: number)
+            let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
+            let folder = reportsFolder.appendingPathComponent(df.string(from: Date()))
+            // Shoot cards get a picture report, read from the sealed copy (never the card).
+            let sealedCopy = r.destinations.first { $0.state == .sealed }?.url
+            let clipPaths = sealedCopy.map { ClipAnalyzer.clips(in: $0, paths: Array(r.sourceHashes.keys)) } ?? []
+            if job.mode == .offload && settings.preset.pictureReport && !clipPaths.isEmpty, let copy = sealedCopy {
+                job.append("Building the picture report (\(clipPaths.count) clip\(clipPaths.count == 1 ? "" : "s"))")
+                let historyID = job.id
+                Task.detached(priority: .utility) {
+                    var c = cert
+                    c.clips = clipPaths.map { ClipAnalyzer.analyze(copy.appendingPathComponent($0), relativePath: $0) }
+                    let written = Result { try c.write(to: folder) }
+                    await MainActor.run { self.certificateWritten(job, written, historyID: historyID) }
+                }
+            } else {
+                let w = Result { try cert.write(to: folder) }
+                certificateWritten(job, w, historyID: nil)
+                certPath = job.certificate?.path
+            }
+        }
+        history.insert(HistoryEntry(id: job.id, date: Date(), project: settings.project.name,
+                                    shootDay: job.mode == .offload ? settings.project.shootDay : "",
+                                    card: job.label, files: r.fileCount, bytes: r.byteCount, sealed: r.isSealed,
+                                    destinations: r.destinations.map(\.url.path), states: r.destinations.map(\.state.rawValue),
+                                    certificate: certPath, mode: job.mode), at: 0)
+        saveHistory()
+        let ok = job.state == .sealed
+        Notifier.post(title: ok ? "\(job.label) sealed" : "\(job.label) needs attention",
+                      body: ok ? "\(r.fileCount) files verified on \(r.destinations.map { destinationName(forPath: $0.url.path) }.joined(separator: " + "))."
+                               : "Open AlphaReplica to see what failed.",
+                      failure: !ok, settings: settings.notifications)
+
+        let rule = job.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
+        let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && settings.preset.ejectWhenSealed)
+        if ok, wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable,
+           !jobs.contains(where: { $0.sourceID == s.id && $0.isActive }) {
+            eject(s, force: true)
+        }
+        running = false
+        engine = nil
+        runNext()
+    }
+
+    private func certificateWritten(_ job: TransferJob, _ w: Result<Certificate.Written, Error>, historyID: UUID?) {
+        switch w {
+        case .success(let out):
+            job.certificate = out.pdf
+            job.append("Certificate: \(out.pdf?.lastPathComponent ?? "")")
+            if let id = historyID, let i = history.firstIndex(where: { $0.id == id }) {
+                history[i].certificate = out.pdf?.path
+                saveHistory()
+            }
+        case .failure(let e):
+            job.append("Could not write the certificate: \(e)", .error)
+        }
+    }
+
+    // MARK: ARRIRAW → HDE
+
+    /// A sealed ARRIRAW card (new-style MXF) can be encoded to HDE with ARRI's transcoder.
+    func canCreateHDE(_ job: TransferJob) -> Bool {
+        job.mode == .offload && job.state == .sealed && job.hde == nil &&
+        (job.result?.sourceHashes.keys.contains { ARRIHDE.isNewStyleARRIRAW(($0 as NSString).lastPathComponent) } ?? false)
+    }
+
+    /// Encode once, from the sealed RAID copy, into `<card>_HDE` beside it; then copy that
+    /// folder to the job's other destinations with the normal engine (read-back, seal).
+    /// The ARRIRAW originals are never touched: ARRI recommends keeping them until the HDE passed QC.
+    func createHDE(_ job: TransferJob) {
+        guard let r = job.result, let first = r.destinations.first(where: { $0.state == .sealed }) else { return }
+        guard ARRIHDE.tool != nil else {
+            lastError = "ARRI's arrirawhde is not installed. Copy it to /usr/local/bin (download: ARRIRAW HDE Transcoder, arri.com)."
+            return
+        }
+        let input = first.url
+        let output = input.deletingLastPathComponent().appendingPathComponent(input.lastPathComponent + "_HDE", isDirectory: true)
+        if FileManager.default.fileExists(atPath: output.path) {
+            lastError = "\(output.lastPathComponent) already exists. Each HDE encode gives new checksums, so AlphaReplica never encodes into an existing folder."
+            return
+        }
+        job.hde = "running"
+        job.append("HDE: encoding \(input.path) → \(output.lastPathComponent) (arrirawhde, ASC MHL xxh128)")
+        let others = zip(job.destinationIDs, r.destinations).filter { $0.1.url != input }.map { ($0.0, $0.1.url) }
+        let opts = job.spec.options
+        Task.detached(priority: .userInitiated) {
+            let res = ARRIHDE.encode(input: input, output: output) { line in
+                if line.lowercased().contains("encod") || line.lowercased().contains("error") {
+                    DispatchQueue.main.async { job.append("HDE: \(line)") }
+                }
+            }
+            await MainActor.run {
+                guard res.ok else {
+                    job.hde = "failed"
+                    if res.blockedByGatekeeper {
+                        job.append("HDE: macOS blocked arrirawhde, a downloaded program it has not approved yet (“\(ARRIHDE.tool?.path ?? "/usr/local/bin/arrirawhde")”). If it came from ARRI, open System Settings › Privacy & Security, click Open Anyway next to arrirawhde, then press Create HDE again.", .error)
+                    } else {
+                        job.append("HDE failed (exit \(res.exitCode)): \(res.output.suffix(300))", .error)
+                    }
+                    return
+                }
+                job.hde = "done"
+                job.append("HDE: \(output.path) written, report \(res.report.lastPathComponent)")
+                // Copy the HDE folder to the other destinations, verified and sealed like any card.
+                guard !others.isEmpty else { return }
+                let spec = CopyJobSpec(source: output,
+                                       destinations: others.map { $0.1.deletingLastPathComponent().appendingPathComponent(output.lastPathComponent, isDirectory: true) },
+                                       options: opts)
+                let info = CardInfo(kind: .arri, media: .camera, formatDescription: "ARRI · MXF HDE", clipCount: job.info.clipCount, reelName: nil)
+                let copy = TransferJob(sourceID: output.path, label: job.label + "_HDE", info: info, spec: spec,
+                                       destinationIDs: others.map(\.0), mode: .offload)
+                copy.append("HDE copy: \(output.path) → \(others.map { self.destinationName(forPath: $0.1.path) }.joined(separator: ", "))")
+                self.jobs.insert(copy, at: 0)
+                self.runNext()
+            }
+        }
+    }
+
+    func stop() {
+        engine?.cancel()
+        for j in jobs where j.state == .queued { j.state = .interrupted; j.append("Not started", .warning) }
+    }
+
+    /// Run an interrupted job again: the journal skips what is already safe.
+    func resume(_ job: TransferJob) {
+        let again = TransferJob(sourceID: job.sourceID, label: job.label, info: job.info, spec: job.spec,
+                                destinationIDs: job.destinationIDs, mode: job.mode, ruleID: job.ruleID)
+        again.append("Resuming job \(job.spec.id.uuidString)")
+        jobs.removeAll { $0.id == job.id }
+        jobs.insert(again, at: 0)
+        runNext()
+    }
+
+    func clearFinished(_ mode: SourceMode) { jobs.removeAll { !$0.isActive && $0.mode == mode } }
+
+    // MARK: Eject
+
+    /// Sealed on every destination it is linked to.
+    func isSealed(_ s: SourceItem) -> Bool {
+        let sealed = jobs.filter { $0.sourceID == s.id && $0.state == .sealed }.flatMap(\.destinationIDs)
+        return !s.targets.isEmpty && s.targets.isSubset(of: Set(sealed))
+    }
+
+    func status(of s: SourceItem) -> (String, Pill.Style) {
+        let mine = jobs.filter { $0.sourceID == s.id }
+        if mine.contains(where: { $0.state == .running }) {
+            let ph = mine.first { $0.state == .running }?.phase
+            return (ph == .verifying || ph == .healing ? "Verifying" : ph == .sealing ? "Sealing" : "Copying", .warn)
+        }
+        if mine.contains(where: { $0.state == .queued }) { return ("Queued", .neutral) }
+        if isSealed(s) { return ("Sealed", .ok) }
+        if mine.contains(where: { $0.state == .failed || $0.state == .interrupted }) { return ("Attention", .error) }
+        if mine.contains(where: { $0.state == .copied }) { return ("Copied", .neutral) }
+        if s.ruleID != nil { return ("Watch", .accent) }
+        return (s.targets.isEmpty ? "No destination" : "Ready", .neutral)
+    }
+
+    func requestEject(_ s: SourceItem) {
+        if jobs.contains(where: { $0.sourceID == s.id && $0.isActive }) {
+            lastError = "\(s.label) is still being copied. Stop the transfer first."
+            return
+        }
+        if isSealed(s) { eject(s, force: true) } else { ejectWarning = s }
+    }
+
+    func eject(_ s: SourceItem, force: Bool) {
+        do {
+            try VolumeMonitor.eject(s.url)
+            sources.removeAll { $0.id == s.id }
+        } catch {
+            lastError = "Could not eject \(s.name): \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: Rules
+
+    func saveRule(_ r: WatchRule) {
+        if let i = settings.rules.firstIndex(where: { $0.id == r.id }) { settings.rules[i] = r } else { settings.rules.append(r) }
+        // A drive rule applies to a matching drive that is already plugged in.
+        for v in volumes where !sources.contains(where: { $0.url.path == v.url.path }) && !isDestinationHost(v) && !v.isInternal {
+            let info = CardDetector.detect(root: v.url, volumeName: v.name)
+            if r.matches(volumeName: v.name, info: info) { volumeDetected(v, info: info, justMounted: false) }
+        }
+    }
+
+    func deleteRule(_ r: WatchRule) { settings.rules.removeAll { $0.id == r.id } }
+
+    // MARK: History
+
+    private var historyURL: URL { AppSettings.folder.appendingPathComponent("history.json") }
+
+    private func loadHistory() {
+        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: historyURL), let h = try? d.decode([HistoryEntry].self, from: data) { history = h }
+    }
+
+    private func saveHistory() {
+        guard persist else { return }
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = .prettyPrinted
+        try? FileManager.default.createDirectory(at: AppSettings.folder, withIntermediateDirectories: true)
+        try? e.encode(Array(history.prefix(5000))).write(to: historyURL, options: .atomic)
+    }
+
+    // MARK: Totals
+
+    var sealedToday: Int {
+        let cal = Calendar.current
+        return history.filter { $0.sealed && cal.isDateInToday($0.date) }.count
+    }
+
+    var bytesInFlight: UInt64 {
+        jobs.filter(\.isActive).reduce(UInt64(0)) { acc, job in
+            acc + (job.progress?.totalBytes ?? (sources.first { $0.id == job.sourceID }?.usedBytes ?? 0))
+        }
+    }
+}
+
+final class Locked<T>: @unchecked Sendable {
+    private var v: T
+    private let l = NSLock()
+    init(_ v: T) { self.v = v }
+    func set(_ n: T) { l.lock(); v = n; l.unlock() }
+    func get() -> T { l.lock(); defer { l.unlock() }; return v }
+    /// Replace the value and return the previous one, atomically.
+    func exchange(_ n: T) -> T { l.lock(); defer { l.unlock() }; let old = v; v = n; return old }
+}
+
+extension Locked where T == CopyProgress? {
+    func take() -> CopyProgress? { exchange(nil) }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}

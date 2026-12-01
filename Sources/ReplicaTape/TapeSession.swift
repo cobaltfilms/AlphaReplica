@@ -1,0 +1,210 @@
+import Foundation
+import ReplicaHash
+import ReplicaEngine
+import ReplicaMHL
+
+/// Writes planned units to one tape and records them in the catalogue.
+///
+/// Each unit goes through the normal copy engine onto the LTFS mount with
+/// read-back verification, so a unit on tape is sealed exactly like a card on a
+/// RAID: an `ascmhl/` history inside the unit's folder. The catalogue gets every
+/// file with its hashes, and a JSONL index of the tape is also written on the tape
+/// itself (`AlphaReplica/<tape>.jsonl`), so the tape describes itself without us.
+public final class TapeSession {
+    public struct Unit: Equatable, Sendable, Codable, Identifiable {
+        public var id: String { name }
+        public var name: String
+        /// The folder to archive (usually on the primary RAID).
+        public var source: URL
+        /// Where it lands on the tape, relative to the tape root.
+        public var pathOnTape: String
+        public var bytes: UInt64
+        public init(name: String, source: URL, pathOnTape: String, bytes: UInt64) {
+            self.name = name; self.source = source; self.pathOnTape = pathOnTape; self.bytes = bytes
+        }
+    }
+
+    public struct Result: Sendable {
+        public var tape: String
+        public var sealedUnits: [String]
+        public var failedUnits: [(unit: String, why: String)]
+        public var copyResults: [CopyResult]
+        public var isComplete: Bool { failedUnits.isEmpty }
+    }
+
+    public enum Event: Sendable {
+        case status(String)
+        case unit(String, CopyEvent)
+    }
+
+    let driver: TapeDriver
+    let catalog: TapeCatalog
+    let journal: Journal?
+    public private(set) var engine: CopyEngine?
+    private var cancelled = false
+
+    public init(driver: TapeDriver, catalog: TapeCatalog, journal: Journal? = nil) {
+        self.driver = driver; self.catalog = catalog; self.journal = journal
+    }
+
+    public func cancel() { cancelled = true; engine?.cancel() }
+
+    /// Write `units` onto the tape loaded in `drive`, which must be `tape` (or blank when `formatIfBlank`).
+    /// A unit whose tape path is not a plain relative path, or whose source lies outside
+    /// `allowedSourceRoots` (when that list is not empty), is refused before the drive is touched.
+    public func write(units: [Unit], to tape: String, drive: String, generation: Int?, formatIfBlank: Bool,
+                      options: CopyOptions, allowedSourceRoots: [String] = [],
+                      onEvent: @escaping (Event) -> Void = { _ in }) throws -> Result {
+        guard TapeName.isSafe(tape) else { throw TapeError("“\(TapeName.safeFileName(tape))” cannot be used as a tape name (no /, \\, :, control characters or leading dot).") }
+        var refused: [(unit: String, why: String)] = []
+        var units = units
+        units.removeAll { u in
+            do {
+                try TapePath.validate(u.pathOnTape)
+                guard TapePath.isAllowed(source: u.source, roots: allowedSourceRoots) else {
+                    throw TapePath.Refusal("\(u.source.path) is outside the folders this Mac archives from (Settings › Archive only from)")
+                }
+                return false
+            } catch {
+                refused.append((u.name, "\(error)"))
+                onEvent(.status("Refused \(u.name): \(error)"))
+                return true
+            }
+        }
+        if units.isEmpty && !refused.isEmpty {
+            return Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
+        }
+        onEvent(.status("Checking the tape in drive \(drive)"))
+        let loaded = try driver.loadedTape(in: drive)
+        if loaded == nil {
+            guard formatIfBlank else { throw TapeError("The tape in the drive is blank. Format it as \(tape) first.") }
+            onEvent(.status("Formatting \(tape)"))
+            try driver.format(drive: drive, name: tape, serial: Self.serial(for: tape))
+        } else if loaded != tape {
+            // The loaded name comes from the tape itself; it is only compared, never used as a path.
+            throw TapeError("The drive holds \(loaded!), not \(tape). Insert \(tape).")
+        }
+        let gen = generation ?? TapeName.generation(tape)
+        try catalog.upsertTape(tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
+
+        onEvent(.status("Mounting \(tape)"))
+        let root = try driver.mount(drive: drive)
+        defer { try? driver.unmount(drive: drive) }
+
+        var opts = options
+        opts.verification = .readBack
+        if !opts.algorithms.contains(.xxh64) { opts.algorithms.append(.xxh64) }   // what Cockpit and Canister catalogues read
+        var result = Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
+
+        for u in units {
+            if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            let dest: URL
+            do { dest = try TapePath.destination(for: u.pathOnTape, root: root) }
+            catch { result.failedUnits.append((u.name, "\(error)")); continue }
+            onEvent(.status("Writing \(u.name) to \(tape)/\(u.pathOnTape)"))
+            let engine = CopyEngine(journal: journal)
+            self.engine = engine
+            do {
+                let r = try engine.run(CopyJobSpec(source: u.source, destinations: [dest], options: opts)) { onEvent(.unit(u.name, $0)) }
+                result.copyResults.append(r)
+                let rows = r.sourceHashes.map { path, h in
+                    TapeCatalog.FileRow(tape: tape, path: u.pathOnTape + "/" + path,
+                                        size: FileIO2.size(dest.appendingPathComponent(path)) ?? 0,
+                                        modified: (try? dest.appendingPathComponent(path).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                                        xxh64: h[.xxh64], xxh128: h[.xxh128])
+                }
+                if r.isSealed {
+                    try catalog.addFiles(rows)
+                    result.sealedUnits.append(u.name)
+                } else {
+                    result.failedUnits.append((u.name, r.destinations.first?.failures.first?.description ?? "not sealed"))
+                }
+            } catch {
+                result.failedUnits.append((u.name, "\(error)"))
+            }
+        }
+        self.engine = nil
+
+        // The tape's own index of everything AlphaReplica knows is on it.
+        onEvent(.status("Writing the tape index"))
+        try? CatalogExport.writeJSONL(tape: tape, catalog: catalog,
+                                      to: root.appendingPathComponent("AlphaReplica", isDirectory: true).appendingPathComponent("\(TapeName.safeFileName(tape)).jsonl"))
+        return result
+    }
+
+    /// LTFS volume serial: 6 characters. Digits of the tape number, padded with the label's letters.
+    static func serial(for tape: String) -> String {
+        let alnum = tape.uppercased().filter { $0.isLetter || $0.isNumber }
+        return String(alnum.suffix(6)).padding(toLength: 6, withPad: "0", startingAt: 0)
+    }
+}
+
+/// Restore files from tape and prove they are the bytes that were archived.
+public enum TapeRestore {
+    public struct Result: Sendable {
+        public var copy: CopyResult
+        /// Restored files whose hash differs from the catalogue's.
+        public var catalogMismatches: [String]
+        public var isVerified: Bool { copy.isSealed && catalogMismatches.isEmpty }
+    }
+
+    /// `paths` are relative to the tape root (files or folders). They land under `destination` with the same structure.
+    public static func restore(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
+                               destination: URL, onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
+        let loaded = try driver.loadedTape(in: drive)
+        guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
+        let root = try driver.mount(drive: drive)
+        defer { try? driver.unmount(drive: drive) }
+        let expected = try catalog.files(onTape: tape)
+        let byPath = Dictionary(expected.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        // Hash with what the catalogue has: xxh128 for our tapes, xxh64 for Canister's.
+        var algos: [HashAlgorithm] = [.xxh128]
+        if expected.contains(where: { $0.xxh128 == nil && $0.xxh64 != nil }) { algos.append(.xxh64) }
+        var o = CopyOptions(); o.algorithms = algos
+        let r = try CopyEngine(journal: nil).run(CopyJobSpec(source: root, destinations: [destination], options: o, include: paths), onEvent: onEvent)
+        var mismatches: [String] = []
+        for (path, h) in r.sourceHashes {
+            guard let row = byPath[path] else { continue }
+            if let want = row.xxh128, let got = h[.xxh128], want != got { mismatches.append(path) }
+            else if row.xxh128 == nil, let want = row.xxh64, let got = h[.xxh64], want.lowercased() != got.lowercased() { mismatches.append(path) }
+        }
+        return Result(copy: r, catalogMismatches: mismatches.sorted())
+    }
+}
+
+/// The catalogue in an open, stable form for other tools (Cockpit, a MAM, a script).
+/// One JSON object per line: {"tape","path","size","mtime","xxh64","xxh128"}.
+public enum CatalogExport {
+    public static func writeJSONL(tape: String, catalog: TapeCatalog, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var out = Data()
+        let iso = ISO8601DateFormatter()
+        for f in try catalog.files(onTape: tape) {
+            var o: [String: Any] = ["tape": f.tape, "path": f.path, "size": f.size]
+            if let m = f.modified { o["mtime"] = iso.string(from: m) }
+            if let h = f.xxh64 { o["xxh64"] = h }
+            if let h = f.xxh128 { o["xxh128"] = h }
+            out.append(try JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes]))
+            out.append(0x0A)
+        }
+        try out.write(to: url, options: .atomic)
+    }
+
+    /// `<folder>/tapes/<TAPE>.jsonl` for every tape plus `<folder>/tapes.json` (the list).
+    public static func exportAll(catalog: TapeCatalog, to folder: URL) throws -> Int {
+        let tapes = try catalog.tapes()
+        // Names come from tapes and Canister catalogues: one safe file name each, never a path.
+        for t in tapes { try writeJSONL(tape: t.name, catalog: catalog, to: folder.appendingPathComponent("tapes/\(TapeName.safeFileName(t.name)).jsonl")) }
+        let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
+        try e.encode(tapes).write(to: folder.appendingPathComponent("tapes.json"), options: .atomic)
+        return tapes.count
+    }
+}
+
+enum FileIO2 {
+    static func size(_ url: URL) -> UInt64? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return UInt64(st.st_size)
+    }
+}
