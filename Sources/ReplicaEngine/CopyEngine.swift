@@ -456,10 +456,11 @@ public final class CopyEngine {
             if !deadDest[d] && failures[d].isEmpty {
                 if opt.verification == .readBack {
                     do {
-                        mhl = try seal(destination: dest, sourceRoot: spec.source, sourceHistory: sourceHistory,
-                                       scan: scan, hashes: sourceHashes, options: opt, skip: carried)
+                        mhl = try MHLSeal.seal(destination: dest, sourceHistory: sourceHistory,
+                                               files: scan.files.map { SealFile(path: $0.path, size: $0.size, modified: $0.modified, created: $0.created) },
+                                               directories: scan.directories, hashes: sourceHashes, options: opt, skip: carried)
                         state = .sealed
-                    } catch let c as SealConflict {
+                    } catch let c as MHLSealConflict {
                         for f in c.failures { fail(d, f) }
                         verifiedCount[d] = max(0, verifiedCount[d] - c.failures.count)
                     } catch {
@@ -601,13 +602,8 @@ public final class CopyEngine {
 
     // MARK: Never replace a different file
 
-    /// The algorithm, recorded digest and new digest where `hashes` contradict the record of the same name.
     static func contradiction(_ hashes: [HashAlgorithm: String], record: MHLFileEntry?) -> (HashAlgorithm, String, String)? {
-        guard let rec = record else { return nil }
-        for (a, v) in hashes.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
-            if let r = rec.hash(a), r.lowercased() != v.lowercased() { return (a, r, v) }
-        }
-        return nil
+        MHLSeal.contradiction(hashes, record: record)
     }
 
     /// A file about to replace the copy this job wrote earlier under a name the destination's MHL has
@@ -669,75 +665,7 @@ public final class CopyEngine {
         }
         return hashes
     }
-
-    private func seal(destination: URL, sourceRoot: URL, sourceHistory: MHLHistory?, scan: Scan,
-                      hashes: [String: [HashAlgorithm: String]], options opt: CopyOptions, skip: Set<String> = []) throws -> URL? {
-        let fm = FileManager.default
-        // A generation that contradicts the destination's own history ("failed") is never written:
-        // checked before anything is added to its ascmhl/ folder.
-        let ownHistory = try MHLHistory.load(root: destination)
-        let own = ownHistory.latestEntries()
-        var conflicts: [FileFailure] = []
-        for f in scan.files where !skip.contains(f.path) {
-            guard let (a, then, now) = Self.contradiction(hashes[f.path] ?? [:], record: own[f.path]) else { continue }
-            let g = ownHistory.generations.last { $0.list.files.contains { $0.path == f.path } }
-            let when = g.map { "generation \($0.sequence) (\($0.fileName))" } ?? "an earlier generation"
-            conflicts.append(FileFailure(path: f.path, kind: .conflict, detail:
-                "this file is not the one the destination's MHL recorded under the same name in \(when): \(a.name) \(then) then, \(now) now. "
-                + "It was copied and verified, but the destination is not sealed: its history would have to say the file failed. "
-                + "To keep both, copy to a new destination folder; to start a new history here, move its ascmhl folder aside, then press Start again."))
-        }
-        if !conflicts.isEmpty { throw SealConflict(failures: conflicts) }
-        // Carry the card's own history over first, so the new generation continues its chain.
-        if let sh = sourceHistory, !sh.isEmpty {
-            let destFolder = destination.appendingPathComponent(MHLHistory.folderName)
-            try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
-            for g in sh.generations {
-                let to = destFolder.appendingPathComponent(g.fileName)
-                if !fm.fileExists(atPath: to.path) { try fm.copyItem(at: sh.folder.appendingPathComponent(g.fileName), to: to) }
-            }
-            let chainTo = destFolder.appendingPathComponent(MHLHistory.chainFileName)
-            if !fm.fileExists(atPath: chainTo.path) {
-                try fm.copyItem(at: sh.folder.appendingPathComponent(MHLHistory.chainFileName), to: chainTo)
-            }
-        }
-        let history = try MHLHistory.load(root: destination)
-        let prior = history.latestEntries()
-        let now = Date()
-        let order = opt.algorithms
-        var entries: [MHLFileEntry] = []
-        for f in scan.files where !skip.contains(f.path) {
-            let h = hashes[f.path] ?? [:]
-            let list = order.compactMap { a -> MHLHash? in
-                guard let v = h[a] else { return nil }
-                var action = MHLAction.original
-                if let p = prior[f.path]?.hash(a) { action = p.lowercased() == v.lowercased() ? .verified : .failed }
-                return MHLHash(algorithm: a, value: v, action: action, hashDate: now)
-            }
-            entries.append(MHLFileEntry(path: f.path, size: f.size, creationDate: f.created, lastModificationDate: f.modified, hashes: list))
-        }
-        let contradicted = entries.filter { $0.hashes.contains { $0.action == .failed } }
-        if !contradicted.isEmpty {
-            throw SealConflict(failures: contradicted.map { FileFailure(path: $0.path, kind: .conflict,
-                                                                        detail: "differs from what this folder's MHL history records; not sealed") })
-        }
-        // Nothing new: the existing history already seals everything.
-        if entries.isEmpty && !skip.isEmpty { return history.generations.last.map { history.folder.appendingPathComponent($0.fileName) } }
-        // A partial generation cannot carry directory hashes: they would describe only part of a folder.
-        let dirs = skip.isEmpty ? MHLDirectoryHasher.compute(files: entries, directories: scan.directories, hashDate: now)
-                                : (directories: [], rootContent: [], rootStructure: [])
-        let creator = MHLCreatorInfo(creationDate: now, hostName: Host.name,
-                                     authors: opt.mhlAuthors.map { MHLAuthor(name: $0) },
-                                     location: opt.mhlLocation, comment: opt.mhlComment)
-        let list = MHLHashList(creator: creator, process: .transfer, rootContent: dirs.rootContent, rootStructure: dirs.rootStructure,
-                               ignorePatterns: MHLIgnore.defaultPatterns + MHLIgnore.volumeNoise + opt.extraIgnorePatterns,
-                               files: entries, directories: dirs.directories)
-        return try history.append(list)
-    }
 }
-
-/// Files whose hashes contradict the destination's MHL history: the destination is not sealed.
-struct SealConflict: Error { var failures: [FileFailure] }
 
 // MARK: - Small helpers
 

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Build AlphaReplica.app (universal unless --native) into ./build and sign it.
 #
+# rclone (MIT, the program behind every cloud and server destination) is fetched at the version
+# pinned in scripts/fetch-rclone.sh, checked against its SHA-256, and shipped as
+# Contents/MacOS/rclone with its licence in Contents/Resources/ThirdParty/. It adds about 90 MB per
+# architecture. It is a separate program, never linked.
+#
 # Signing
 #   With a "Developer ID Application" identity in the keychain, every Mach-O is signed
 #   inside-out (the `replica` CLI first, then the app) with the hardened runtime and a
@@ -29,7 +34,9 @@ fi
 
 VERSION=$(sed -n 's/.*static let string = "\(.*\)".*/\1/p' Sources/ReplicaMHL/MHLModel.swift)
 ARCHS=(--arch arm64 --arch x86_64)
-[[ "${1:-}" == "--native" ]] && ARCHS=()
+RCLONE_ARGS=()
+[[ "${1:-}" == "--native" ]] && ARCHS=() && RCLONE_ARGS=(--native)
+scripts/fetch-rclone.sh ${RCLONE_ARGS[@]+"${RCLONE_ARGS[@]}"}
 swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --product AlphaReplica
 swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --product replica
 BIN=$(swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --show-bin-path)
@@ -37,6 +44,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/AlphaReplica" "$APP/Contents/MacOS/AlphaReplica"
 cp "$BIN/replica" "$APP/Contents/MacOS/replica"
+cp build/rclone/rclone "$APP/Contents/MacOS/rclone"
+mkdir -p "$APP/Contents/Resources/ThirdParty"
+cp Resources/ThirdParty/rclone-COPYING.txt "$APP/Contents/Resources/ThirdParty/rclone-COPYING.txt"
 cp Resources/AlphaReplica.icns "$APP/Contents/Resources/AlphaReplica.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -82,10 +92,12 @@ else
 WARN
     SIGN=(codesign --force --sign - --options runtime)
 fi
-# Inside-out: the helper executable first, then the bundle (which signs the main executable).
+# Inside-out: the helper executables first, then the bundle (which signs the main executable).
+"${SIGN[@]}" "$APP/Contents/MacOS/rclone"
 "${SIGN[@]}" "$APP/Contents/MacOS/replica"
 "${SIGN[@]}" "$APP"
 codesign --verify --strict --verbose=2 "$APP"
+"$APP/Contents/MacOS/rclone" version >/dev/null || { echo "✗ the signed rclone does not run" >&2; exit 1; }
 codesign -dv "$APP" 2>&1 | grep -E "^(Authority|TeamIdentifier|Timestamp|CodeDirectory)" || true
 
 # ---- Notarizing (opt-in) ----------------------------------------------------

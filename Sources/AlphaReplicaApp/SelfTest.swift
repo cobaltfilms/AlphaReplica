@@ -3,6 +3,7 @@ import ReplicaKit
 import ReplicaMHL
 import ReplicaEngine
 import ReplicaMedia
+import ReplicaCloud
 
 /// `AlphaReplica --selftest`: drives the real model end to end — source,
 /// destinations, Start, queue, engine, certificate, history — on a generated
@@ -60,8 +61,76 @@ enum SelfTest {
         ok = automation(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok
+        ok = cloudFlow(tmp: tmp, check: check) && ok
         print(ok ? "selftest passed" : "selftest FAILED")
         return ok ? 0 : 1
+    }
+
+    /// Cloud destinations through rclone's local backend (a folder stands in for the cloud; the
+    /// accounts file is a throwaway one, so the keychain is not touched): the card goes to the RAID,
+    /// the cloud copy is sent from the sealed RAID copy and sealed there; a card linked only to the
+    /// cloud is hashed and sent from itself.
+    static func cloudFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        guard let exe = Rclone.locate() else { print("– cloud: rclone not found (scripts/fetch-rclone.sh), skipped"); return true }
+        var ok = true
+        let fm = FileManager.default
+        let root = tmp.appendingPathComponent("cloudflow")
+        let card = root.appendingPathComponent("B002_SXS"), raid = root.appendingPathComponent("RAID"), cloud = root.appendingPathComponent("CLOUD")
+        do {
+            try fm.createDirectory(at: card.appendingPathComponent("XDROOT/Clip"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: raid, withIntermediateDirectories: true)
+            for i in 1...3 { try Data((0..<(1_500_000 + i)).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ i) })
+                .write(to: card.appendingPathComponent("XDROOT/Clip/B002C00\(i).MXF")) }
+        } catch { return check(false, "cloud setup: \(error)") }
+
+        // A cloud destination whose details are unreadable stays a cloud destination, never a local folder.
+        let odd = #"{"destinations":[{"id":"0B2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B10","kind":"cloud","name":"W","path":"wasabi:bucket","cloud":{"remote":7}}]}"#
+        let oddURL = root.appendingPathComponent("settings-cloud.json")
+        try? Data(odd.utf8).write(to: oddURL)
+        let oddSettings = AppSettings.load(from: oddURL)
+        ok = check(oddSettings.destinations.first?.isCloud == true && oddSettings.destinations.first?.cloud?.target.problem != nil,
+                   "an unreadable cloud destination stays a cloud destination that refuses to run") && ok
+
+        var s = AppSettings()
+        s.project = ProjectInfo(name: "Cloudtest", shootDay: "DAY02", operatorName: "CI")
+        let m = OffloadModel(settings: s, persist: false, journal: try? Journal(url: root.appendingPathComponent("journal.sqlite")))
+        m.reportsFolder = root.appendingPathComponent("Reports")
+        m.rclone.override = Rclone(executable: exe, config: RcloneConfig(url: root.appendingPathComponent("rclone.conf"), password: nil))
+        m.addDestination(raid, kind: .raid)
+        let cd = m.addCloudDestination(remote: "", path: cloud.path, name: "CLOUD")
+        ok = check(cd?.isCloud == true && m.settings.destinations.count == 2, "cloud destination added") && ok
+        m.addSourceFolder(card, mode: .offload)
+        ok = check(m.sources.first?.targets.count == 2, "card linked to the RAID and the cloud") && ok
+        m.startPending(.offload)
+        wait(m, seconds: 120) { !m.jobs.contains { $0.isActive || $0.cloud.contains(where: \.isActive) } }
+        let job = m.jobs.first
+        let up = job?.cloud.first
+        ok = check(job?.state == .sealed && job?.destinationIDs.count == 1, "card sealed on the RAID (\(job?.state.rawValue ?? "none"))") && ok
+        ok = check(up?.state == .sealed, "cloud copy sealed (\(up?.state.rawValue ?? "none") \(up?.note ?? up?.result?.failures.first?.description ?? ""))") && ok
+        ok = check(up?.spec?.source.path.hasPrefix(raid.path) == true, "cloud copy sent from the sealed RAID copy, not the card") && ok
+        if let t = up?.target {
+            let folder = URL(fileURLWithPath: t.path)
+            let v = try? MHLVerifier.verify(root: folder)
+            ok = check(v?.isClean == true && v?.verified.count == 3, "cloud folder verifies against its MHL") && ok
+            ok = check((try? MHLHistory.load(root: folder))?.generations.count == 2, "cloud history continues the RAID's (2 generations)") && ok
+        }
+        ok = check(up?.certificate.map { fm.fileExists(atPath: $0.path) } == true, "cloud certificate written") && ok
+        ok = check(m.history.first?.destinations.count == 2 && m.history.first?.states == ["sealed", "sealed"], "history lists the RAID and the cloud") && ok
+        ok = check(m.sources.first.map(m.isSealed) == true, "card safe to eject") && ok
+
+        // Only the cloud: the card itself is hashed and sent.
+        let card2 = root.appendingPathComponent("SND_003")
+        try? fm.createDirectory(at: card2, withIntermediateDirectories: true)
+        try? Data((0..<400_000).map { UInt8(truncatingIfNeeded: $0 &* 3) }).write(to: card2.appendingPathComponent("T001.WAV"))
+        m.addSourceFolder(card2, mode: .copy)
+        if let i = m.sources.firstIndex(where: { $0.url.path == card2.path }), let cid = cd?.id { m.sources[i].targets = [cid] }
+        m.startPending(.copy)
+        wait(m, seconds: 120) { !m.jobs.contains { $0.isActive || $0.cloud.contains(where: \.isActive) } }
+        let only = m.jobs.first { $0.sourceID == card2.path }
+        ok = check(only?.state == .sealed && only?.cloud.first?.state == .sealed,
+                   "a folder sent only to the cloud is sealed there (\(only?.state.rawValue ?? "none"))") && ok
+        ok = check(fm.fileExists(atPath: cloud.appendingPathComponent("SND_003/T001.WAV").path), "it landed under its own name") && ok
+        return ok
     }
 
     static func wait(_ m: OffloadModel, seconds: TimeInterval, until done: () -> Bool) {

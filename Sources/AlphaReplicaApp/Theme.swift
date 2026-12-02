@@ -18,7 +18,7 @@ enum Theme {
 
     static let ok = rgb(0x3BD671), warn = rgb(0xFFB224), error = rgb(0xFF5247)
 
-    static let raid = rgb(0x4A9EEB), nas = rgb(0x33C2C2), lto = rgb(0xF0943D), shuttle = rgb(0xB582ED)
+    static let raid = rgb(0x4A9EEB), nas = rgb(0x33C2C2), lto = rgb(0xF0943D), shuttle = rgb(0xB582ED), cloud = rgb(0xE683B8)
 
     static func ui(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight) }
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight, design: .monospaced) }

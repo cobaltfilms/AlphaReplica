@@ -1,8 +1,9 @@
 # AlphaReplica — product & architecture spec (draft v0.1, 2026-12-01)
 
 Verified offload for set and post. Copy camera cards, sound cards, shuttle SSDs and
-folders to local drives, SMB shares and LTO, prove every byte arrived, and hand out a
-copy certificate and a picture report. Open-source member of the Alpha suite.
+folders to local drives, SMB shares, LTO and any cloud or server (through rclone), prove
+every byte arrived, and hand out a copy certificate and a picture report. Open-source
+member of the Alpha suite.
 
 UI proposal: `design/alphareplica-ui.html` (Offload window, report, Tape window).
 Competitor notes (Hedge OffShoot / Canister / FoolCat, ShotPut Pro / Studio): `docs/`.
@@ -67,6 +68,7 @@ Sources/
   ReplicaReports/   certificate + picture report → PDF (CoreGraphics), HTML, CSV, JSON
   ReplicaTape/      LTFS driver layer, tape catalog, spanning planner, label printing
   ReplicaBridge/    catalog export + job inbox (generic) — Cockpit is one consumer
+  ReplicaCloud/     cloud and server destinations through rclone (separate process): upload stage, accounts
   ReplicaUI/        console theme, cards, lanes, panels
   AlphaReplica/     @main app
   replica/          CLI (same engine): `replica copy`, `replica verify`, `replica tapes --json`…
@@ -126,6 +128,29 @@ heal it from another destination (from OffShoot).
     seal, eject, notify.
 - **Notifications:** macOS, ntfy (self-hosted), Slack webhook, email via SMTP. None of
   them are paywalled.
+
+### 3.3b Cloud and server destinations (Paul, 2026-12-02)
+Any cloud or server rclone reaches (S3 and compatibles, Google Drive, OneDrive/SharePoint, Dropbox,
+Box, Nextcloud/WebDAV, iCloud Drive, Proton Drive, Azure, SFTP/SSH, FTP/FTPS…) is a destination.
+Details for operators: `docs/cloud.md`.
+- **rclone, shipped inside the app** (MIT, `Contents/MacOS/rclone`, a separate process, never linked),
+  at a version pinned with its SHA-256 (`scripts/fetch-rclone.sh`, from rclone's PGP-signed sums).
+- **Cascade, in parallel.** Cloud destinations are out of the card's lockstep copy (a slow uplink
+  would throttle the drives). Each one is sent from the first *sealed* drive copy, in its own queue
+  beside the next offloads (N uploads at once, each sending several files at once): the card can be
+  ejected as soon as the drives are sealed. A source linked only to clouds is hashed, then sent
+  from itself.
+- **Verification per destination.** *Read-back* (default): every file downloaded again and hashed;
+  only then is an ASC MHL generation appended in the cloud folder, continuing the drive copy's
+  history → **Sealed**. *Provider checksum*: the service's own hash (MD5/SHA-1/SHA-256,
+  QuickXorHash, server-side md5sum over SFTP…) compared with the drive copy, no download →
+  **Verified by the provider**, never sealed. No checksum on the service: read-back.
+- Same rules as a drive: never replace a different file, heal once, resume from the journal (what
+  was sent is read back, not re-sent), incremental by the cloud folder's MHL, certificate per upload.
+- **Accounts** in AlphaReplica's own rclone config, encrypted with a random password in the login
+  keychain, handed to rclone on stdin. Added from the app (forms for the usual services, any rclone
+  backend under *Other service…*, rclone's own questions for browser sign-in and 2FA) or with
+  `replica cloud add` / `replica cloud config`.
 
 ### 3.4 Presets & naming
 - Presets are shareable JSON (`.replicapreset`) and install on double-click.
@@ -283,7 +308,8 @@ for any MAM; Cockpit is simply the first consumer.
 | **M3 Automation** ✅ 2026-12-01 | watch drives/folders, ReplicaAgent, SMB first-class, notifications | NAVETTE plugged in → sealed on RAID + NAS → ntfy |
 | **M4 LTO + bridge** ✅ 2026-12-01 (simulated; to validate on the archive Mac's drive) | LTFS phase A, catalogue, Canister importer, spanning, restore, labels, Cockpit bridge | **Canister switched off on the archive Mac** |
 | **M5 Reports+** ✅ 2026-12-01 (RAW plugins pending) | picture report, ffprobe metadata, wrap report, RAW plugins | report parity with FoolCat |
-| later | native LTFS, libraries, S3, transcode proxies | |
+| **M6 Cloud** ✅ 2026-12-02 (tested against rclone's local backend; to try on real accounts) | rclone shipped in the app, cloud destinations, parallel upload queue from the sealed copy, read-back seal / provider checksum, accounts, CLI `upload` / `cloud` | a card sealed on the RAID is sealed on Wasabi and Drive while the next card offloads |
+| later | native LTFS, libraries, transcode proxies | |
 
 Because retiring Canister is the business goal, M4 can be pulled ahead of M3/M5 if
 the archive Mac matters more than the set.
@@ -308,8 +334,20 @@ OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
 4. **Accent: violet `#A48CFF`.**
 5. **RAW decoding = optional plugins** around vendor SDKs, never committed to the repo.
 6. macOS floor 14, like the suite.
+7. **Clouds through rclone, shipped inside the .app** (Paul, 2026-12-02), not downloaded on first use
+   nor left to the operator: about 90 MB per architecture.
+8. **Cloud verification: read-back by default** (Paul, 2026-12-02); the provider's checksum is a choice
+   per destination and gives "verified by the provider", never "sealed".
 
 ## To do
+
+- **Cloud on real accounts**: everything is tested through rclone's local backend; run a card to Wasabi
+  (or another S3), Google Drive (own OAuth client) and an SFTP server before relying on it on set.
+  Watch Google's 750 GB/day upload cap and OneDrive's 250 GB file limit.
+- **Two uploads to one OAuth account at once** (Drive, OneDrive, Box): each rclone process may refresh the
+  token and rewrite the accounts file. Check that rclone keeps it consistent (Box refresh tokens are
+  single-use); if not, run uploads to the same OAuth account one after the other.
+- **HDE folders** (Create HDE) are copied to the other drives but not yet to the cloud destinations.
 
 - **Updates and bug reports through AlphaShared** (Paul, 2026-12-01). Not unified yet: AlphaShared's updater
   only knows AlphaSUB and AlphaDCP (a per-app feed configuration is being added), and its bug reports still go

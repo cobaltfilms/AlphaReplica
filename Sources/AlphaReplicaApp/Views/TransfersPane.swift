@@ -1,5 +1,6 @@
 import SwiftUI
 import ReplicaEngine
+import ReplicaCloud
 
 struct TransfersPane: View {
     @EnvironmentObject var model: OffloadModel
@@ -84,12 +85,15 @@ struct JobRow: View {
                 }
                 if job.state == .interrupted {
                     HStack {
-                        Text("Stopped. Already copied files are kept and will not be read again.").font(Theme.ui(11)).foregroundStyle(Theme.warn)
+                        Text(job.spec.destinations.isEmpty ? "Stopped. What was already sent is read back, not sent again."
+                                                            : "Stopped. Already copied files are kept and will not be read again.")
+                            .font(Theme.ui(11)).foregroundStyle(Theme.warn)
                         Spacer()
                         Button("Resume") { model.resume(job) }.buttonStyle(ConsoleButtonStyle(small: true))
                     }
                 }
             }
+            ForEach(job.cloud) { CloudLane(job: $0, parent: job) }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
         .background(selected ? Theme.accent.opacity(0.05) : Theme.b2)
@@ -110,6 +114,8 @@ struct JobRow: View {
         case .sealed: return "SEALED"
         case .copied: return "COPIED · NOT SEALED"
         case .failed: return "NOT SEALED"
+        case .running where job.spec.destinations.isEmpty:
+            return "SENDING TO THE CLOUD"
         case .running:
             var s = OffloadModel.phaseText(job.phase).uppercased()
             if let eta = eta { s += " · \(eta) LEFT" }
@@ -248,4 +254,113 @@ struct LogView: View {
         .background(Theme.rgb(0x161616))
     }
     static let time: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f }()
+}
+
+/// One cloud destination of a card: waits for the drive seal, then sends, reads back and seals.
+struct CloudLane: View {
+    @EnvironmentObject var model: OffloadModel
+    @ObservedObject var job: CloudJob
+    let parent: TransferJob
+
+    var body: some View {
+        let p = job.progress
+        let total = max(p?.totalBytes ?? 0, 1)
+        let done = job.isDone ? total : (p?.bytes ?? 0)
+        let tint = tagColor
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
+                HStack(spacing: 7) {
+                    Image(systemName: "icloud.and.arrow.up").font(.system(size: 9)).foregroundStyle(Theme.cloud).frame(width: 8)
+                    Text(job.name).lineLimit(1)
+                }
+                .frame(width: 150, alignment: .leading).foregroundStyle(Theme.t2)
+                Bar(fraction: job.state == .waiting || job.state == .queued ? 0 : Double(done) / Double(total),
+                    color: job.state == .failed ? Theme.error : job.isDone || job.phase == .verifying ? Theme.ok : Theme.cloud, height: 6)
+                Text(rate).frame(width: 92, alignment: .trailing)
+                Text(job.state == .running && p != nil ? "\(ByteCount.format(done)) / \(ByteCount.format(total))" : left)
+                    .frame(width: 118, alignment: .trailing).lineLimit(1).minimumScaleFactor(0.75)
+                Text(tag).font(.system(size: 9.5, weight: .semibold)).tracking(0.7).foregroundStyle(tint).frame(width: 56, alignment: .trailing)
+            }
+            .font(Theme.mono(11))
+            .help(job.target.rcloneSpec)
+            if let n = job.note, !job.isActive {
+                HStack {
+                    Text(n).font(Theme.ui(10.5)).foregroundStyle(job.state == .interrupted ? Theme.warn : Theme.error).lineLimit(2)
+                    Spacer()
+                    if job.spec != nil { Button("Resume") { model.resumeCloud(job) }.buttonStyle(ConsoleButtonStyle(small: true)) }
+                }
+            } else if let r = job.result {
+                HStack(spacing: 8) {
+                    Text(summary(r)).font(Theme.ui(10.5)).foregroundStyle(r.state == .failed ? Theme.error : Theme.t3).lineLimit(2)
+                    Spacer()
+                    if r.state == .failed { Button("Try again") { model.resumeCloud(job) }.buttonStyle(ConsoleButtonStyle(small: true)) }
+                    if let c = job.certificate { Button("Certificate") { NSWorkspace.shared.open(c) }.buttonStyle(ConsoleButtonStyle(small: true)) }
+                }
+            } else if job.state == .running, let f = p?.current.first {
+                Text("\(phaseText) \(f)" + ((p?.current.count ?? 0) > 1 ? " + \((p?.current.count ?? 1) - 1) more" : ""))
+                    .font(Theme.mono(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+            }
+        }
+    }
+
+    var phaseText: String {
+        switch job.phase {
+        case .hashing: "Hashing"
+        case .uploading: "Sending"
+        case .verifying: "Reading back"
+        case .healing: "Sending again"
+        default: ""
+        }
+    }
+
+    var tag: String {
+        switch job.state {
+        case .waiting: return "WAIT"
+        case .queued: return "QUEUED"
+        case .sealed: return "SEALED"
+        case .verified: return "VERIFIED"
+        case .failed: return "FAILED"
+        case .interrupted: return "STOPPED"
+        case .running:
+            switch job.phase {
+            case .scanning, .listing: return "LIST"
+            case .hashing: return "HASH"
+            case .uploading: return "SEND"
+            case .verifying: return "VERIFY"
+            case .healing: return "RESEND"
+            case .sealing, .done: return "SEAL"
+            }
+        }
+    }
+
+    var tagColor: Color {
+        switch job.state {
+        case .sealed, .verified: return Theme.ok
+        case .failed: return Theme.error
+        case .interrupted: return Theme.warn
+        case .waiting, .queued: return Theme.t3
+        case .running: return job.phase == .verifying ? Theme.ok : Theme.cloud
+        }
+    }
+
+    var left: String {
+        switch job.state {
+        case .waiting: return parent.spec.destinations.isEmpty ? "—" : "after the drives"
+        case .queued: return "queued"
+        default: return "—"
+        }
+    }
+
+    func summary(_ r: CloudResult) -> String {
+        var s = "\(r.filesVerified)/\(r.fileCount) files · sent \(ByteCount.format(r.uploadedBytes))"
+        s += r.state == .verified ? " · provider \(r.verificationHash)" : " · read back \(r.verificationHash)"
+        if !r.healed.isEmpty { s += " · \(r.healed.count) sent again" }
+        if let f = r.failures.first { s += " · ✗ \(f.description)" }
+        return s
+    }
+
+    var rate: String {
+        guard job.state == .running, let r = job.rate else { return "—" }
+        return ByteCount.format(UInt64(r)) + "/s"
+    }
 }

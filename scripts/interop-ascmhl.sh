@@ -19,6 +19,23 @@ for d in RAID NAS; do
   ours=$(grep -A3 "<roothash>" "$WORK/$d/A001/ascmhl/0001_"*.mhl | grep -m1 -o '>[0-9a-f]\{32\}<' | tr -d '<>')
   echo "$out" | grep -q "root hash  xxh128: $ours" || { echo "✗ $d: root hash differs ($ours)"; exit 1; }
 done
+# Cloud: the sealed RAID copy sent through rclone (local backend standing in for a cloud), read back,
+# and sealed there with a second generation continuing the RAID's history.
+if .build/debug/replica upload "$WORK/RAID/A001" "$WORK/CLOUD" --hash xxh128,md5 --journal "$WORK/j.sqlite" \
+       --rclone-config "$WORK/rclone.conf" >"$WORK/upload.txt" 2>&1; then
+  out=$("$WORK/venv/bin/ascmhl" create -v -h xxh128 "$WORK/CLOUD/A001")
+  echo "$out" | grep -E "verified|root hash" | tail -2
+  if echo "$out" | grep -qE "^ +(failed|new|missing|mismatch)" || echo "$out" | grep -qiE "error"; then
+    echo "✗ cloud: ascmhl disagrees"; echo "$out"; exit 1
+  fi
+  ours=$(grep -A3 "<roothash>" "$WORK/CLOUD/A001/ascmhl/0002_"*.mhl | grep -m1 -o '>[0-9a-f]\{32\}<' | tr -d '<>')
+  echo "$out" | grep -q "root hash  xxh128: $ours" || { echo "✗ cloud: root hash differs ($ours)"; echo "$out"; exit 1; }
+  echo "✓ ascmhl verifies the history AlphaReplica sealed in the cloud folder"
+elif grep -q "rclone was not found" "$WORK/upload.txt"; then
+  echo "– cloud step skipped: rclone not found (scripts/fetch-rclone.sh)"
+else
+  cat "$WORK/upload.txt"; echo "✗ cloud upload failed"; exit 1
+fi
 # Incremental pass: a new clip on the "shuttle" adds a partial generation.
 head -c 1234567 /dev/urandom > "$WORK/A001/Clip/A001C004.mov"
 .build/debug/replica copy "$WORK/A001" "$WORK/RAID" --incremental --journal "$WORK/j.sqlite" >/dev/null

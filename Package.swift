@@ -1,9 +1,11 @@
 // swift-tools-version: 5.10
 import PackageDescription
 
-// AlphaReplica — verified offload, copy certificates, picture reports, LTO.
+// AlphaReplica — verified offload, copy certificates, picture reports, LTO, cloud.
 // GPL-3.0. Zero external package dependencies, on purpose: the app must build
 // from a public clone with a stock toolchain. xxHash is vendored C (BSD-2).
+// Clouds and servers go through rclone (MIT), a separate program shipped inside the app
+// (scripts/fetch-rclone.sh), never linked.
 let package = Package(
     name: "AlphaReplica",
     defaultLocalization: "en",
@@ -18,6 +20,7 @@ let package = Package(
         .library(name: "ReplicaReports", targets: ["ReplicaReports"]),
         .library(name: "ReplicaTape", targets: ["ReplicaTape"]),
         .library(name: "ReplicaMedia", targets: ["ReplicaMedia"]),
+        .library(name: "ReplicaCloud", targets: ["ReplicaCloud"]),
     ],
     targets: [
         .target(name: "CXXHash", path: "Sources/CXXHash"),
@@ -29,12 +32,13 @@ let package = Package(
         .target(name: "ReplicaTape", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine"],
                 linkerSettings: [.linkedLibrary("sqlite3")]),
         .target(name: "ReplicaMedia"),
-        .target(name: "ReplicaReports", dependencies: ["ReplicaHash", "ReplicaEngine", "ReplicaMHL", "ReplicaKit", "ReplicaMedia"]),
+        .target(name: "ReplicaCloud", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine"]),
+        .target(name: "ReplicaReports", dependencies: ["ReplicaHash", "ReplicaEngine", "ReplicaMHL", "ReplicaKit", "ReplicaMedia", "ReplicaCloud"]),
         .executableTarget(name: "AlphaReplica",
-                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia"],
+                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia", "ReplicaCloud"],
                           path: "Sources/AlphaReplicaApp",
                           linkerSettings: [.linkedFramework("NetFS")]),
-        .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia"]),
+        .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia", "ReplicaCloud"]),
 
         .testTarget(name: "ReplicaHashTests", dependencies: ["ReplicaHash"]),
         .testTarget(name: "ReplicaMHLTests", dependencies: ["ReplicaMHL", "ReplicaHash"],
@@ -45,5 +49,6 @@ let package = Package(
         .testTarget(name: "ReplicaKitTests", dependencies: ["ReplicaKit"]),
         .testTarget(name: "ReplicaReportsTests", dependencies: ["ReplicaReports", "ReplicaEngine", "ReplicaKit", "ReplicaMHL", "ReplicaMedia"]),
         .testTarget(name: "ReplicaEngineTests", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
+        .testTarget(name: "ReplicaCloudTests", dependencies: ["ReplicaCloud", "ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
     ]
 )

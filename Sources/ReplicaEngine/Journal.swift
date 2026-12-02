@@ -13,6 +13,9 @@ public final class Journal {
         public var size: UInt64
         public var mtime: Double
         public var hashes: [HashAlgorithm: String]
+        public init(path: String, size: UInt64, mtime: Double, hashes: [HashAlgorithm: String]) {
+            self.path = path; self.size = size; self.mtime = mtime; self.hashes = hashes
+        }
     }
 
     private var db: OpaquePointer?
@@ -37,6 +40,8 @@ public final class Journal {
                                          hashes TEXT NOT NULL, PRIMARY KEY(job, path));
         CREATE TABLE IF NOT EXISTS written(job TEXT NOT NULL, path TEXT NOT NULL, dest INTEGER NOT NULL, PRIMARY KEY(job, path, dest));
         CREATE TABLE IF NOT EXISTS write_tracking(job TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS stages(id TEXT PRIMARY KEY, kind TEXT NOT NULL, spec BLOB NOT NULL, state TEXT NOT NULL,
+                                          created REAL NOT NULL, updated REAL NOT NULL);
         """)
     }
 
@@ -78,6 +83,36 @@ public final class Journal {
             if let spec = try? JSONDecoder().decode(CopyJobSpec.self, from: data),
                let s = JobState(rawValue: String(cString: sqlite3_column_text(st, 1))) {
                 out.append((spec, s, Date(timeIntervalSince1970: sqlite3_column_double(st, 2))))
+            }
+        }
+        return out
+    }
+
+    // MARK: stages
+
+    /// A stage that runs after (or beside) a copy job, such as an upload to a cloud: its own id, a
+    /// `kind` ("cloud"), and its spec as the module that runs it encodes it. Its files use the same
+    /// `files` and `written` tables as jobs, under the stage's id (destination index 0).
+    public func saveStage(id: UUID, kind: String, spec: Data, state: JobState) throws {
+        let now = Date().timeIntervalSince1970
+        try run("INSERT INTO stages(id, kind, spec, state, created, updated) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec, state=excluded.state, updated=excluded.updated",
+                [.text(id.uuidString), .text(kind), .blob(spec), .text(state.rawValue), .real(now), .real(now)])
+    }
+
+    public func setStageState(_ id: UUID, _ state: JobState) throws {
+        try run("UPDATE stages SET state=?, updated=? WHERE id=?", [.text(state.rawValue), .real(Date().timeIntervalSince1970), .text(id.uuidString)])
+    }
+
+    public func stages(kind: String, state: JobState? = nil) throws -> [(id: UUID, spec: Data, state: JobState, updated: Date)] {
+        var out: [(UUID, Data, JobState, Date)] = []
+        let sql = state == nil ? "SELECT id, spec, state, updated FROM stages WHERE kind=? ORDER BY updated DESC"
+                               : "SELECT id, spec, state, updated FROM stages WHERE kind=? AND state=? ORDER BY updated DESC"
+        try query(sql, [.text(kind)] + (state.map { [.text($0.rawValue)] } ?? [])) { st in
+            let n = Int(sqlite3_column_bytes(st, 1))
+            let data = n > 0 ? Data(bytes: sqlite3_column_blob(st, 1), count: n) : Data()
+            if let id = UUID(uuidString: String(cString: sqlite3_column_text(st, 0))),
+               let s = JobState(rawValue: String(cString: sqlite3_column_text(st, 2))) {
+                out.append((id, data, s, Date(timeIntervalSince1970: sqlite3_column_double(st, 3))))
             }
         }
         return out

@@ -11,8 +11,9 @@ Read `SPEC.md` (product, decisions, milestones) and `README.md` (layout, command
 ## Commands
 
 ```bash
+scripts/fetch-rclone.sh --native        # pinned rclone into build/rclone (cloud tests, swift run)
 swift build
-swift test                              # run serially; media tests need ffmpeg
+swift test                              # run serially; media tests need ffmpeg, cloud tests rclone
 .build/debug/AlphaReplica --selftest    # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png [--copy|--tape|--history|--automation]
 scripts/interop-ascmhl.sh               # cross-check MHLs with the ASC reference tool (needs uv)
@@ -32,6 +33,9 @@ scripts/make-app.sh [--native]          # build/AlphaReplica.app — never while
 - **No secrets in sources or history** (the suite is public).
 - Vendor SDKs / tools (RAW SDKs, ARRI `arrirawhde`, `art-cmd`, IBM ITDT) are never committed or
   linked; they are separate processes (see docs/plugins.md).
+- rclone (clouds, docs/cloud.md) ships inside the app but is never committed: `scripts/fetch-rclone.sh`
+  downloads the pinned version and checks its SHA-256. Cloud tests and the self-test use rclone's local
+  backend and a throwaway config: they never touch the real accounts file or the keychain item `rclone-config`.
 - Competitor manuals in `docs/*.pdf` are copyrighted and git-ignored.
 
 ## Dependencies

@@ -167,7 +167,9 @@ public enum CertificatePDF {
             let items: [(String, String)] = [
                 ("Source", c.source), ("Media", c.format.isEmpty ? c.media : c.format),
                 ("Files", "\(c.fileCount)"), ("Size", size),
-                ("Checksums", c.algorithms.joined(separator: " + ")), ("Verification", (c.verification.hasPrefix("Size") ? "Size only" : "Read-back") + (c.rereadSource ? " + source re-read" : "")),
+                ("Checksums", c.algorithms.joined(separator: " + ")), ("Verification", (c.verification.hasPrefix("Size") ? "Size only"
+                                    : c.verification.hasPrefix("Provider") ? "Provider checksum (\(c.upload?.checkedWith ?? "?"))"
+                                    : "Read-back") + (c.rereadSource ? " + source re-read" : "")),
                 ("Operator", c.operatorName.isEmpty ? "—" : c.operatorName), ("Duration", String(format: "%.0f s · %@", c.seconds, rate)),
             ]
             let cols = 4
@@ -190,8 +192,12 @@ public enum CertificatePDF {
         func verdict() {
             let sealedDests = c.destinations.filter { $0.state == "sealed" }
             let body: String
+            let providerOK = c.providerVerified
             if c.sealed {
                 body = "All \(c.fileCount) files were read back from \(c.destinations.count == 1 ? "the destination" : "all \(c.destinations.count) destinations") and matched the source checksums. Each destination carries an ASC MHL generation recording them."
+                    + (c.upload.map { $0.files > 0 ? " \($0.files) files (\(ByteCount.format($0.bytes))) were sent to the cloud and downloaded again to check them." : "" } ?? "")
+            } else if providerOK {
+                body = "All \(c.fileCount) files matched the checksum the provider keeps (\(c.upload?.checkedWith ?? "?")), compared with the local copy. They were not downloaded again, so the cloud copy is verified by the provider, not sealed: no new ASC MHL generation was written there."
             } else if c.verification.hasPrefix("Size") {
                 body = "Files were copied and checked by size only. No checksum was read back from the destinations, so this copy is not sealed."
             } else {
@@ -199,9 +205,10 @@ public enum CertificatePDF {
             }
             let h = measure(body, font: ui(8.5), width: width - 110) + 16
             need(h + 10)
-            fill(CGRect(x: margin, y: y, width: width, height: h), c.sealed ? okFill : badFill, radius: 2)
-            text(c.sealed ? "VERIFIED" : "NOT SEALED", at: CGPoint(x: margin + 10, y: y + 8), font: ui(10, .bold),
-                 color: c.sealed ? okInk : badInk, width: 90, kern: 0.6)
+            let good = c.sealed || providerOK
+            fill(CGRect(x: margin, y: y, width: width, height: h), good ? okFill : badFill, radius: 2)
+            text(c.sealed ? "VERIFIED" : providerOK ? "CHECKSUM OK" : "NOT SEALED", at: CGPoint(x: margin + 10, y: y + 8), font: ui(10, .bold),
+                 color: good ? okInk : badInk, width: 90, kern: 0.6)
             text(body, at: CGPoint(x: margin + 100, y: y + 8), font: ui(8.5), width: width - 110)
             y += h + 16
         }
@@ -219,7 +226,7 @@ public enum CertificatePDF {
                 let h = pathH + CGFloat(4 + 10 * lines.count)
                 need(h + 4)
                 let state = d.state.uppercased()
-                let color: NSColor = d.state == "sealed" ? okInk : d.state == "copied" ? ink2 : badInk
+                let color: NSColor = d.state == "sealed" || d.state == "verified" ? okInk : d.state == "copied" ? ink2 : badInk
                 text(state, at: CGPoint(x: margin, y: y), font: ui(7.5, .bold), color: color, width: 60, kern: 0.5)
                 text(d.path, at: CGPoint(x: margin + 62, y: y - 0.5), font: mono(8, .medium), width: width - 62, wrap: .chars)
                 var yy = y + pathH + 2

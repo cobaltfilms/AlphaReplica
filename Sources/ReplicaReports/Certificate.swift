@@ -5,6 +5,7 @@ import ReplicaEngine
 import ReplicaMHL
 import ReplicaKit
 import ReplicaMedia
+import ReplicaCloud
 
 /// Everything a copy certificate states. Built from a finished job; written
 /// as PDF (for people), CSV (for spreadsheets) and JSON (for Cockpit, MAMs, scripts).
@@ -49,6 +50,19 @@ public struct Certificate: Codable, Sendable {
     public var files: [File]
     /// Picture report: one entry per clip, stills kept out of the JSON.
     public var clips: [ClipInfo] = []
+    /// A cloud copy: what was sent, at what rate. Nil for drives, shares and tape.
+    public var upload: Upload?
+
+    public struct Upload: Codable, Sendable {
+        public var files: Int
+        public var bytes: UInt64
+        /// The checksum compared: "xxh128" for a read-back, the provider's ("md5", "quickxor") otherwise.
+        public var checkedWith: String
+        public var readBack: Bool
+    }
+
+    /// Every destination matched the provider's own checksum (cloud, no download): verified, not sealed.
+    public var providerVerified: Bool { !destinations.isEmpty && destinations.allSatisfy { $0.state == "verified" } }
 
     public var seconds: Double { max(finished.timeIntervalSince(started), 0.001) }
     public var throughput: Double { Double(byteCount) / seconds }
@@ -96,6 +110,38 @@ public struct Certificate: Codable, Sendable {
         }
     }
 
+    /// The certificate of a cloud copy: one destination (the cloud folder), the files it was checked
+    /// against, and how (read-back or the provider's checksum).
+    public init(cloud r: CloudResult, options: CloudOptions, project: ProjectInfo, card: String, info: CardInfo?,
+                reportNumber: String, host: String = ProcessInfo.processInfo.hostName) {
+        self.reportNumber = reportNumber
+        jobID = r.jobID.uuidString
+        self.project = project.name
+        shootDay = project.shootDay
+        self.card = card
+        media = info?.media.rawValue ?? "DATA"
+        format = info?.formatDescription ?? ""
+        source = r.source.path
+        operatorName = project.operatorName
+        self.host = host
+        tool = "AlphaReplica \(ReplicaVersion.string) · rclone"
+        algorithms = (options.algorithms.isEmpty ? [.xxh128] : options.algorithms).map(\.name)
+        verification = r.verification
+        rereadSource = false
+        started = r.started
+        finished = r.finished
+        fileCount = r.fileCount
+        byteCount = r.byteCount
+        sealed = r.state == .sealed
+        warnings = r.warnings
+        destinations = [Destination(path: r.target.rcloneSpec, state: r.state.rawValue, filesVerified: r.filesVerified, healed: r.healed,
+                                    failures: r.failures.map(\.description), mhlFile: r.mhlGeneration, mhlSHA256: r.mhlSHA256)]
+        files = r.hashes.keys.sorted().map { p in
+            File(path: p, size: r.sizes[p] ?? 0, hashes: Dictionary(uniqueKeysWithValues: (r.hashes[p] ?? [:]).map { ($0.key.name, $0.value) }))
+        }
+        upload = Upload(files: r.uploadedFiles, bytes: r.uploadedBytes, checkedWith: r.verificationHash, readBack: !r.verification.hasPrefix("Provider"))
+    }
+
     // MARK: Output
 
     public struct Written: Sendable { public var pdf: URL?; public var csv: URL; public var json: URL }
@@ -129,7 +175,7 @@ public struct Certificate: Codable, Sendable {
             var row = [q(f.path), String(f.size)] + algorithms.map { q(f.hashes[$0] ?? "") }
             for d in destinations {
                 let failed = d.failures.contains { $0.hasPrefix(f.path + ":") }
-                row.append(failed ? "failed" : d.state == "sealed" ? "verified" : d.state)
+                row.append(failed ? "failed" : d.state == "sealed" ? "verified" : d.state == "verified" ? "provider checksum" : d.state)
             }
             lines.append(row.joined(separator: ","))
         }

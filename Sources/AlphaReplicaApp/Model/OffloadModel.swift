@@ -5,6 +5,7 @@ import ReplicaEngine
 import ReplicaKit
 import ReplicaReports
 import ReplicaMedia
+import ReplicaCloud
 
 /// OFFLOAD is the shoot: camera and sound cards, filed by day and media, eject guard.
 /// COPY is a plain verified copy of a drive or folder, kept as it is under its own name.
@@ -51,6 +52,8 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var certificate: URL?
     /// ARRIRAW → HDE step: nil (not started), "running", "done", "failed".
     @Published var hde: String?
+    /// Uploads of this card to cloud destinations: they start from its sealed drive copy.
+    @Published var cloud: [CloudJob] = []
     var startedAt: Date?
     /// When the current phase started and where each lane stood then — rates and time left per phase.
     private(set) var phaseStartedAt: Date?
@@ -155,6 +158,11 @@ final class OffloadModel: ObservableObject {
     @Published var history: [HistoryEntry] = []
     @Published var ejectWarning: SourceItem?
     @Published var lastError: String?
+    /// AlphaReplica's cloud accounts (rclone remotes) and rclone's state ("rclone 1.76.0" or why it cannot run).
+    @Published var cloudAccounts: [CloudRemote] = []
+    @Published var cloudStatus: String?
+    var cloudCopiers: [UUID: CloudCopier] = [:]
+    let rclone = RcloneProvider()
 
     /// Volumes the operator moved out of the sources (kept as "other drives").
     private var dismissedSources: Set<String> = []
@@ -164,7 +172,7 @@ final class OffloadModel: ObservableObject {
     private let persist: Bool
     /// Where certificates go. Tests and the self-test point it at a temporary folder.
     var reportsFolder = AppSettings.reportsFolder
-    private let journal: Journal?
+    let journal: Journal?
     private var watchers: [UUID: FolderWatcher] = [:]
     private var settle: [UUID: SettleTracker] = [:]
     private var settleTimer: Timer?
@@ -365,9 +373,10 @@ final class OffloadModel: ObservableObject {
 
     func destination(_ id: UUID) -> DestinationConfig? { settings.destinations.first { $0.id == id } }
 
-    func space(of d: DestinationConfig) -> (free: UInt64, total: UInt64)? { VolumeSpace.query(d.url) }
+    func space(of d: DestinationConfig) -> (free: UInt64, total: UInt64)? { d.isCloud ? nil : VolumeSpace.query(d.url) }
 
-    func isOnline(_ d: DestinationConfig) -> Bool { FileManager.default.fileExists(atPath: d.path) }
+    /// A cloud folder is not stat-able: it counts as online, and its upload says otherwise if it is not.
+    func isOnline(_ d: DestinationConfig) -> Bool { d.isCloud || FileManager.default.fileExists(atPath: d.path) }
 
     /// Bytes queued or running towards a destination and not yet written.
     func queuedBytes(for d: DestinationConfig) -> UInt64 {
@@ -479,7 +488,8 @@ final class OffloadModel: ObservableObject {
     func pendingSources(_ mode: SourceMode? = nil) -> [SourceItem] {
         sources.filter { s in
             (mode == nil || s.mode == mode) && !s.targets.isEmpty &&
-            !jobs.contains { j in j.sourceID == s.id && (j.isActive || j.state == .sealed || j.state == .copied) && Set(j.destinationIDs).isSuperset(of: s.targets) }
+            !jobs.contains { j in j.sourceID == s.id && (j.isActive || j.state == .sealed || j.state == .copied)
+                && Set(j.destinationIDs + j.cloud.map(\.destinationID)).isSuperset(of: s.targets) }
         }
     }
 
@@ -493,18 +503,34 @@ final class OffloadModel: ObservableObject {
     }
 
     private func enqueue(_ s: SourceItem) {
-        let dests = settings.destinations.filter { s.targets.contains($0.id) }
-        guard !dests.isEmpty else { return }
+        let all = settings.destinations.filter { s.targets.contains($0.id) }
+        guard !all.isEmpty else { return }
+        let dests = all.filter { !$0.isCloud }
+        let clouds = all.filter(\.isCloud)
         let rel = relativePath(for: s)
         var opts = settings.preset.copyOptions(authors: settings.project.operatorName.isEmpty ? [] : [settings.project.operatorName])
         let rule = s.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
         opts.incremental = rule?.incremental ?? (s.mode == .copy)
         let spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
         let job = TransferJob(sourceID: s.id, label: s.label, info: s.info, spec: spec, destinationIDs: dests.map(\.id), mode: s.mode, ruleID: s.ruleID)
-        job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(dests.map(\.name).joined(separator: ", "))/\(rel)")
+        job.cloud = makeCloudJobs(for: s, destinations: clouds, options: opts, relativePath: rel)
+        job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(all.map(\.name).joined(separator: ", "))/\(rel)")
         if opts.incremental { job.append("Incremental: files already sealed on the destinations are kept as they are") }
+        if !clouds.isEmpty && !dests.isEmpty {
+            job.append("☁ \(clouds.map(\.name).joined(separator: ", ")): sent from the first sealed drive copy, beside the next cards")
+        }
         jobs.insert(job, at: 0)
         selectedJobID = selectedJobID ?? job.id
+        // Only clouds: nothing to wait for, the source itself is sent (hashed first).
+        if dests.isEmpty {
+            job.state = .running
+            job.startedAt = Date()
+            for c in job.cloud {
+                c.spec = CloudStageSpec(source: s.url, target: c.target, options: c.options)
+                c.state = .queued
+            }
+            runCloud()
+        }
     }
 
     /// One job at a time: cards usually share destination drives, and two
@@ -612,6 +638,7 @@ final class OffloadModel: ObservableObject {
                                : "Open AlphaReplica to see what failed.",
                       failure: !ok, settings: settings.notifications)
 
+        releaseCloudJobs(of: job, result: r)
         let rule = job.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
         let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && settings.preset.ejectWhenSealed)
         if ok, wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable,
@@ -699,27 +726,40 @@ final class OffloadModel: ObservableObject {
 
     func stop() {
         engine?.cancel()
+        stopCloud()
         for j in jobs where j.state == .queued { j.state = .interrupted; j.append("Not started", .warning) }
     }
 
     /// Run an interrupted job again: the journal skips what is already safe.
     func resume(_ job: TransferJob) {
+        // Sent only to clouds: its uploads resume (what they sent is read back, not sent again).
+        if job.spec.destinations.isEmpty {
+            for c in job.cloud where !c.isActive && !c.isDone { resumeCloud(c) }
+            return
+        }
         let again = TransferJob(sourceID: job.sourceID, label: job.label, info: job.info, spec: job.spec,
                                 destinationIDs: job.destinationIDs, mode: job.mode, ruleID: job.ruleID)
+        again.cloud = job.cloud
         again.append("Resuming job \(job.spec.id.uuidString)")
         jobs.removeAll { $0.id == job.id }
         jobs.insert(again, at: 0)
         runNext()
     }
 
-    func clearFinished(_ mode: SourceMode) { jobs.removeAll { !$0.isActive && $0.mode == mode } }
+    func clearFinished(_ mode: SourceMode) { jobs.removeAll { !$0.isActive && !$0.cloud.contains(where: \.isActive) && $0.mode == mode } }
 
     // MARK: Eject
 
-    /// Sealed on every destination it is linked to.
+    /// Safe to eject: sealed on every drive it is linked to. Its cloud copies are sent from a sealed
+    /// drive copy, not from the card; a card linked only to clouds is safe once they are sealed or verified.
     func isSealed(_ s: SourceItem) -> Bool {
-        let sealed = jobs.filter { $0.sourceID == s.id && $0.state == .sealed }.flatMap(\.destinationIDs)
-        return !s.targets.isEmpty && s.targets.isSubset(of: Set(sealed))
+        let mine = jobs.filter { $0.sourceID == s.id }
+        let sealed = mine.filter { $0.state == .sealed }.flatMap(\.destinationIDs)
+        let cloudDone = mine.flatMap(\.cloud).filter(\.isDone).map(\.destinationID)
+        let clouds = Set(settings.destinations.filter(\.isCloud).map(\.id))
+        let drives = s.targets.subtracting(clouds)
+        if drives.isEmpty { return !s.targets.isEmpty && s.targets.isSubset(of: Set(cloudDone)) }
+        return drives.isSubset(of: Set(sealed))
     }
 
     func status(of s: SourceItem) -> (String, Pill.Style) {
@@ -729,7 +769,12 @@ final class OffloadModel: ObservableObject {
             return (ph == .verifying || ph == .healing ? "Verifying" : ph == .sealing ? "Sealing" : "Copying", .warn)
         }
         if mine.contains(where: { $0.state == .queued }) { return ("Queued", .neutral) }
-        if isSealed(s) { return ("Sealed", .ok) }
+        if isSealed(s) {
+            if let up = mine.flatMap(\.cloud).first(where: { $0.state == .running }), let p = up.progress, p.totalBytes > 0 {
+                return ("Sealed · ☁ \(Int(Double(p.bytes) / Double(p.totalBytes) * 100)) %", .ok)
+            }
+            return ("Sealed", .ok)
+        }
         if mine.contains(where: { $0.state == .failed || $0.state == .interrupted }) { return ("Attention", .error) }
         if mine.contains(where: { $0.state == .copied }) { return ("Copied", .neutral) }
         if s.ruleID != nil { return ("Watch", .accent) }
@@ -775,7 +820,7 @@ final class OffloadModel: ObservableObject {
         if let data = try? Data(contentsOf: historyURL), let h = try? d.decode([HistoryEntry].self, from: data) { history = h }
     }
 
-    private func saveHistory() {
+    func saveHistory() {
         guard persist else { return }
         let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; e.outputFormatting = .prettyPrinted
         try? FileManager.default.createDirectory(at: AppSettings.folder, withIntermediateDirectories: true)

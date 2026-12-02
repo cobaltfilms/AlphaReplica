@@ -4,6 +4,7 @@ import ReplicaEngine
 import ReplicaKit
 import ReplicaHash
 import ReplicaTape
+import ReplicaCloud
 
 /// Renders RootView with a realistic, partly real state: the sealed job is a
 /// genuine copy of a small generated card (engine, MHL, certificate), the
@@ -67,9 +68,12 @@ enum Snapshot {
             DestinationConfig(path: raid.path, name: "RAID_A", kind: .raid),
             DestinationConfig(path: nas.path, name: "NAS · rushes", kind: .nas),
             DestinationConfig(path: shuttle.path, name: "NAVETTE_01", kind: .shuttle, receivesEveryCard: false),
+            DestinationConfig(path: "wasabi:cobalt-rushes/PEX", name: "WASABI", kind: .cloud,
+                              cloud: CloudDestination(remote: "wasabi", path: "cobalt-rushes/PEX", transfers: 8, bandwidthLimit: "40M")),
         ]
         let m = OffloadModel(settings: s, persist: false, journal: nil)
         let ids = s.destinations.map(\.id)
+        let cloudID = ids[3]
 
         // A real sound card, really copied and sealed.
         let card = tmp.appendingPathComponent("F8N_DAY04")
@@ -80,11 +84,11 @@ enum Snapshot {
         let soundInfo = CardDetector.detect(root: card)
         m.sources = [
             SourceItem(url: URL(fileURLWithPath: "/Volumes/A012_SXS"), name: "A012_SXS", label: "A012_SXS", info: sonyInfo,
-                       usedBytes: 96_400_000_000, capacity: 128_000_000_000, isEjectable: true, isFolder: false, targets: Set(ids.prefix(2)), mode: .offload),
+                       usedBytes: 96_400_000_000, capacity: 128_000_000_000, isEjectable: true, isFolder: false, targets: Set(ids.prefix(2)).union([cloudID]), mode: .offload),
             SourceItem(url: URL(fileURLWithPath: "/Volumes/B_0007_1Q2X"), name: "B_0007_1Q2X", label: "B_0007_1Q2X", info: arriInfo,
                        usedBytes: 412_000_000_000, capacity: 1_024_000_000_000, isEjectable: true, isFolder: false, targets: Set(ids.prefix(2)), mode: .offload),
             SourceItem(url: card, name: "F8N_DAY04", label: "F8N_DAY04", info: soundInfo, usedBytes: 4_800_078, capacity: nil,
-                       isEjectable: false, isFolder: true, targets: Set(ids.prefix(2)), mode: .offload),
+                       isEjectable: false, isFolder: true, targets: Set(ids.prefix(2)).union([cloudID]), mode: .offload),
         ]
         m.selectedSourceID = m.sources[0].id
         let driveInfo = CardInfo(kind: .generic, media: .data, formatDescription: "Drive · 212 clips, 958 WAV", clipCount: 212, reelName: nil)
@@ -124,6 +128,22 @@ enum Snapshot {
         a.progress = CopyProgress(phase: .copying, currentFile: "XDROOT/Clip/A012C029_261201_R3KQ.MXF", totalBytes: 96_400_000_000,
                                   totalFiles: 1284, sourceBytesRead: 65_600_000_000, destinationBytes: [65_600_000_000, 39_500_000_000], filesDone: 873)
         for t in ["Queued: /Volumes/A012_SXS → RAID_A, NAS · rushes", "Scanning the source", "Copying and hashing"] { a.append(t) }
+
+        // Cloud: the sound card's sealed RAID copy is on its way to Wasabi; A012 waits for its drives.
+        var co = CloudOptions(copy: o)
+        co.transfers = 8
+        co.bandwidthLimit = "40M"
+        let wasabi = CloudTarget(remote: "wasabi", path: "cobalt-rushes/PEX")
+        let up = CloudJob(destinationID: cloudID, name: "WASABI", target: wasabi.appending(rel), options: co)
+        up.spec = CloudStageSpec(source: raid.appendingPathComponent(rel), target: up.target, options: co)
+        up.state = .running
+        up.phase = .uploading
+        up.update(CloudProgress(phase: .uploading, totalBytes: 4_800_078, bytes: 2_950_000, totalFiles: 12, filesDone: 7,
+                                speed: 38_400_000, current: ["FOLDER01/261201_008.WAV", "FOLDER01/261201_009.WAV"]))
+        sealed.cloud = [up]
+        sealed.append("☁ WASABI: queued, from RAID_A → wasabi:cobalt-rushes/PEX/\(rel)")
+        sealed.append("☁ WASABI: sending, then reading every file back · 8 at a time · limit 40M")
+        a.cloud = [CloudJob(destinationID: cloudID, name: "WASABI", target: wasabi.appending("Projet Exemple/DAY04_261201/CAMERA/A012_SXS"), options: co)]
 
         let b = TransferJob(sourceID: "/Volumes/B_0007_1Q2X", label: "B_0007_1Q2X", info: arriInfo,
                             spec: CopyJobSpec(source: URL(fileURLWithPath: "/Volumes/B_0007_1Q2X"), destinations: [raid, nas], options: o),

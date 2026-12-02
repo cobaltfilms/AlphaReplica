@@ -4,6 +4,7 @@ import ReplicaEngine
 import ReplicaKit
 import ReplicaHash
 import ReplicaMedia
+import ReplicaCloud
 
 /// The three-pane copy screen. OFFLOAD (shoot cards) and COPY (drives and folders as they are)
 /// share it; each shows its own sources and transfers, and the same destinations.
@@ -240,6 +241,7 @@ struct DestinationsPane: View {
     @State private var dropHover = false
     @State private var connecting = false
     @State private var browsing = false
+    @State private var addingCloud = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -250,6 +252,7 @@ struct DestinationsPane: View {
         }
         .background(Theme.b2)
         .sheet(isPresented: $connecting) { ConnectShareSheet().environmentObject(model) }
+        .sheet(isPresented: $addingCloud) { CloudDestinationSheet().environmentObject(model) }
         .sheet(isPresented: $browsing) {
             FolderBrowser(title: "Choose where copies go", action: "Add", allowsNewFolder: true) { model.addDestination($0) }
         }
@@ -273,6 +276,12 @@ struct DestinationsPane: View {
                         .background(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
                 .buttonStyle(.plain).help("Connect to an SMB share; AlphaReplica mounts it again whenever it drops")
+                Button { addingCloud = true } label: {
+                    Label("Cloud", systemImage: "icloud.and.arrow.up").font(Theme.ui(11)).foregroundStyle(Theme.t3)
+                        .frame(width: 80, height: 40)
+                        .background(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                }
+                .buttonStyle(.plain).help("S3, Google Drive, OneDrive, Dropbox, Nextcloud, SFTP, FTP, iCloud Drive…: sent from the sealed drive copy, read back, sealed")
             }
             .padding(.horizontal, 10).padding(.vertical, 6)
 
@@ -288,8 +297,64 @@ struct DestinationCard: View {
     @EnvironmentObject var model: OffloadModel
     let destination: DestinationConfig
     @State private var dropHover = false
+    @State private var editingCloud = false
 
     var body: some View {
+        if destination.isCloud { cloudCard } else { driveCard }
+    }
+
+    /// A cloud folder: no free space to show; how it is checked, and what is on its way there.
+    var cloudCard: some View {
+        let d = destination
+        let c = d.cloud ?? CloudDestination(remote: "", path: "")
+        let ups = model.jobs.flatMap(\.cloud).filter { $0.destinationID == d.id }
+        let running = ups.filter { $0.state == .running }
+        let queued = ups.filter { $0.state == .queued || $0.state == .waiting }
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 3).fill(d.kind.color).frame(width: 10, height: 26)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(d.name).font(Theme.ui(12.5, .semibold)).lineLimit(1)
+                    Text(c.target.rcloneSpec).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                Text(c.verification == .readBack ? "READ-BACK" : "PROVIDER")
+                    .font(.system(size: 9, weight: .semibold)).tracking(0.5)
+                    .padding(.horizontal, 5).padding(.vertical, 3)
+                    .foregroundStyle(c.verification == .readBack ? d.kind.color : Theme.warn)
+                    .background(RoundedRectangle(cornerRadius: 3).fill((c.verification == .readBack ? d.kind.color : Theme.warn).opacity(0.14)))
+                    .help(c.verification == .readBack ? "Every file is downloaded again and hashed; sealed with an ASC MHL" : "The provider's checksum is compared, nothing downloaded: verified, not sealed")
+            }
+            HStack {
+                Text("\(c.transfers) at a time" + (c.bandwidthLimit.isEmpty ? "" : " · ≤ \(c.bandwidthLimit)")).foregroundStyle(Theme.t2)
+                Spacer(minLength: 6)
+                if !running.isEmpty || !queued.isEmpty {
+                    Text("\(running.count) sending" + (queued.isEmpty ? "" : " · \(queued.count) waiting")).foregroundStyle(Theme.t2)
+                }
+            }
+            .font(Theme.mono(10.5)).lineLimit(1).minimumScaleFactor(0.8)
+            if let p = c.target.problem {
+                Text("Cannot be used: \(p)").font(Theme.ui(10.5)).foregroundStyle(Theme.error).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 11).padding(.vertical, 10)
+        .raised()
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? d.kind.color : Color.clear, lineWidth: 1.5))
+        .padding(.horizontal, 10).padding(.bottom, 8)
+        .dropDestination(for: String.self) { ids, _ in model.link(sourceIDs: ids, to: d.id); return !ids.isEmpty } isTargeted: { dropHover = $0 }
+        .contextMenu {
+            Button("Edit…") { editingCloud = true }
+            Toggle("Every new shoot card goes here", isOn: Binding(get: { d.receivesEveryCard }, set: { v in
+                if let i = model.settings.destinations.firstIndex(where: { $0.id == d.id }) { model.settings.destinations[i].receivesEveryCard = v }
+            }))
+            Divider()
+            Button("Remove destination") { model.removeDestination(d) }
+        }
+        .onTapGesture(count: 2) { editingCloud = true }
+        .sheet(isPresented: $editingCloud) { CloudDestinationSheet(editing: d).environmentObject(model) }
+    }
+
+    @ViewBuilder var driveCard: some View {
         let d = destination
         let online = model.isOnline(d)
         let space = model.space(of: d)
@@ -304,7 +369,7 @@ struct DestinationCard: View {
                 Spacer(minLength: 4)
                 if online {
                     Menu {
-                        ForEach(DestinationKind.allCases) { k in
+                        ForEach(DestinationKind.local) { k in
                             Button { model.setKind(k, for: d) } label: { Text(k == d.kind ? "✓ \(k.title)" : k.title) }
                         }
                     } label: {
@@ -351,7 +416,7 @@ struct DestinationCard: View {
         .dropDestination(for: String.self) { ids, _ in model.link(sourceIDs: ids, to: d.id); return !ids.isEmpty } isTargeted: { dropHover = $0 }
         .contextMenu {
             Picker("Kind", selection: Binding(get: { d.kind }, set: { model.setKind($0, for: d) })) {
-                ForEach(DestinationKind.allCases) { Text($0.title).tag($0) }
+                ForEach(DestinationKind.local) { Text($0.title).tag($0) }
             }
             Toggle("Every new shoot card goes here", isOn: Binding(get: { d.receivesEveryCard }, set: { v in
                 if let i = model.settings.destinations.firstIndex(where: { $0.id == d.id }) { model.settings.destinations[i].receivesEveryCard = v }
@@ -475,6 +540,7 @@ struct SettingsPanel: View {
                 ReadersList().padding(.leading, 20)
                 Toggle("Eject the card once it is sealed", isOn: preset.ejectWhenSealed).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
             }
+            CloudSettings()
             Spacer(minLength: 16)
         }
         .font(Theme.ui(11.5))

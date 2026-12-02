@@ -1,9 +1,10 @@
 # AlphaReplica
 
 Verified offload for set and post, part of the Alpha suite (AlphaSUB, AlphaDCP).
-Copy cards, shuttle drives and folders to local drives, SMB shares and LTO;
-read every copy back; seal it with an ASC MHL; hand out a copy certificate and
-a picture report. GPL-3.0.
+Copy cards, shuttle drives and folders to local drives, SMB shares, LTO and any
+cloud or server (S3, Google Drive, OneDrive, Dropbox, Nextcloud, SFTP, FTP, iCloud
+Drive… through rclone); read every copy back; seal it with an ASC MHL; hand out a
+copy certificate and a picture report. GPL-3.0.
 
 - Product & architecture: [`SPEC.md`](SPEC.md)
 - Interface proposal: [`design/alphareplica-ui.html`](design/alphareplica-ui.html)
@@ -26,23 +27,30 @@ a picture report. GPL-3.0.
   [docs/plugins.md](docs/plugins.md): REDline adapter (R3D), ARRI Reference Tool adapter
   (ARRIRAW/HDE/ARRICORE), Blackmagic RAW plugin source (`Plugins/braw`, MIT, build with the
   SDK), plugin protocol for anything else. Camera metadata (EI, WB, lens, shutter) in the report.
+- **M6 cloud** — done, tested through rclone's local backend: cloud and server destinations
+  (see [docs/cloud.md](docs/cloud.md)), sent from the sealed drive copy in a queue beside the
+  offloads, several at once; read back and sealed with an MHL in the cloud, or verified with
+  the provider's checksum; accounts in an encrypted rclone config (password in the keychain).
 - **ARRIRAW → HDE** — "Create HDE" on a sealed ALEXA 35/265 card, via ARRI's `arrirawhde`
   (installed by the user): encoded once from the RAID copy, then copied and sealed elsewhere.
 
 ## Build & test
 
 ```bash
+scripts/fetch-rclone.sh --native  # rclone at the pinned version, checked (cloud tests and `swift run` use it)
 swift build
-swift test                      # run serially; media tests need ffmpeg
+swift test                      # run serially; media tests need ffmpeg, cloud tests rclone
 scripts/interop-ascmhl.sh       # cross-check with the ASC reference tool (needs uv)
 swift run AlphaReplica          # the app (or scripts/make-app.sh → build/AlphaReplica.app)
-scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning
+scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning; ships rclone
 NOTARIZE=1 scripts/make-app.sh  # release: notarize, staple, zip + SHA-256 to publish
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data
 ```
 
-Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2).
+Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2). rclone 1.76.0 (MIT) is
+shipped inside the app as a separate program, fetched and checked by `scripts/fetch-rclone.sh`;
+its licence is in `Resources/ThirdParty/`.
 
 ## CLI
 
@@ -58,6 +66,10 @@ replica tapes                                                   # LTFS drives + 
 replica catalog import-canister "<Canister data folder>" --pad 3
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export
+replica cloud add wasabi-cobalt wasabi endpoint=s3.eu-central-2.wasabisys.com   # keys asked without echo
+replica copy /Volumes/A012_SXS /Volumes/RAID/PEX/DAY04 --cloud wasabi-cobalt:rushes/PEX/DAY04
+replica upload /Volumes/RAID/PEX/DAY04/A012_SXS gdrive:Rushes/PEX/DAY04 --transfers 8 --provider-check
+replica cloud config                                            # rclone's own setup, on AlphaReplica's accounts
 ```
 
 `copy` reads the source once and writes every destination in parallel, reads
@@ -88,5 +100,6 @@ Unicode forms) are refused before anything is written.
 | `ReplicaReports` | copy certificate + picture report: PDF, CSV, JSON; tape labels |
 | `ReplicaMedia` | clip metadata and stills (ffprobe/ffmpeg when installed, AVFoundation otherwise) |
 | `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, Cockpit bridge |
+| `ReplicaCloud` | cloud and server destinations through rclone: upload stage (read-back, heal, MHL seal in the cloud), encrypted accounts |
 | `AlphaReplica` | the macOS app (`Sources/AlphaReplicaApp`) |
 | `replica` | command-line tool |

@@ -1,13 +1,43 @@
 import Foundation
 import SwiftUI
 import ReplicaKit
+import ReplicaCloud
 
 enum DestinationKind: String, Codable, CaseIterable, Identifiable {
-    case raid, nas, shuttle
+    case raid, nas, shuttle, cloud
     var id: String { rawValue }
-    var title: String { switch self { case .raid: "RAID / drive"; case .nas: "NAS / SMB share"; case .shuttle: "Shuttle drive" } }
-    var short: String { switch self { case .raid: "RAID"; case .nas: "NAS"; case .shuttle: "SHUTTLE" } }
-    var color: Color { switch self { case .raid: Theme.raid; case .nas: Theme.nas; case .shuttle: Theme.shuttle } }
+    var title: String { switch self { case .raid: "RAID / drive"; case .nas: "NAS / SMB share"; case .shuttle: "Shuttle drive"; case .cloud: "Cloud / server" } }
+    var short: String { switch self { case .raid: "RAID"; case .nas: "NAS"; case .shuttle: "SHUTTLE"; case .cloud: "CLOUD" } }
+    var color: Color { switch self { case .raid: Theme.raid; case .nas: Theme.nas; case .shuttle: Theme.shuttle; case .cloud: Theme.cloud } }
+    /// What a folder on a mounted volume can be (a cloud destination is one from the start and stays one).
+    static let local: [DestinationKind] = [.raid, .nas, .shuttle]
+}
+
+/// A folder in a cloud or on a server, reached through rclone: an account of AlphaReplica's
+/// cloud accounts and a folder on it. Credentials are in the (encrypted) accounts file, never here.
+struct CloudDestination: Codable, Equatable {
+    var remote: String
+    var path: String
+    var verification: CloudVerification = .readBack
+    /// Files sent and read back at the same time.
+    var transfers = 4
+    /// rclone `--bwlimit`: "20M", "08:00,5M 19:00,off"… Empty: no limit.
+    var bandwidthLimit = ""
+
+    init(remote: String, path: String, verification: CloudVerification = .readBack, transfers: Int = 4, bandwidthLimit: String = "") {
+        self.remote = remote; self.path = path; self.verification = verification; self.transfers = transfers; self.bandwidthLimit = bandwidthLimit
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        remote = try c.decodeIfPresent(String.self, forKey: .remote) ?? ""
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        verification = (try? c.decodeIfPresent(CloudVerification.self, forKey: .verification)) ?? .readBack
+        transfers = (try? c.decodeIfPresent(Int.self, forKey: .transfers)) ?? 4
+        bandwidthLimit = (try? c.decodeIfPresent(String.self, forKey: .bandwidthLimit)) ?? ""
+    }
+
+    var target: CloudTarget { CloudTarget(remote: remote, path: path) }
 }
 
 /// A destination the operator chose: a folder (often a volume root) and what it is.
@@ -22,12 +52,16 @@ struct DestinationConfig: Codable, Identifiable, Equatable {
     /// Never holds a password (it goes to the keychain); shown through `SMBAddress.redacted`.
     var remoteURL: String?
     var remoteUser: String?
+    /// Set for a cloud destination (kind `.cloud`); `path` then only names it ("wasabi:bucket/PEX").
+    var cloud: CloudDestination?
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+    /// Copied through rclone after (or instead of) the drives, never written by the copy engine.
+    var isCloud: Bool { kind == .cloud || cloud != nil }
 
     init(id: UUID = UUID(), path: String, name: String, kind: DestinationKind, receivesEveryCard: Bool = true,
-         remoteURL: String? = nil, remoteUser: String? = nil) {
+         remoteURL: String? = nil, remoteUser: String? = nil, cloud: CloudDestination? = nil) {
         self.id = id; self.path = path; self.name = name; self.kind = kind; self.receivesEveryCard = receivesEveryCard
-        self.remoteURL = remoteURL; self.remoteUser = remoteUser
+        self.remoteURL = remoteURL; self.remoteUser = remoteUser; self.cloud = cloud
     }
 
     init(from d: Decoder) throws {
@@ -39,6 +73,11 @@ struct DestinationConfig: Codable, Identifiable, Equatable {
         receivesEveryCard = try c.decodeIfPresent(Bool.self, forKey: .receivesEveryCard) ?? true
         remoteURL = try c.decodeIfPresent(String.self, forKey: .remoteURL)
         remoteUser = try c.decodeIfPresent(String.self, forKey: .remoteUser)
+        cloud = try? c.decodeIfPresent(CloudDestination.self, forKey: .cloud)
+        // A cloud destination whose details cannot be read stays a cloud destination (one that refuses to
+        // run, with a reason), never a local folder named "remote:path" the copy engine would write to.
+        if kind == .cloud && cloud == nil { cloud = CloudDestination(remote: "", path: "") }
+        if cloud != nil { kind = .cloud }
     }
 }
 
@@ -120,6 +159,8 @@ struct AppSettings: Codable, Equatable {
     /// Keep watching from the menu bar when the window is closed.
     var keepRunningInMenuBar = true
     var tape = TapeSettings()
+    /// Cloud uploads running at the same time (each sends several files at once).
+    var cloudUploadsAtOnce = 2
 
     init() {}
 
@@ -134,6 +175,7 @@ struct AppSettings: Codable, Equatable {
         notifications = (try? c.decodeIfPresent(NotificationSettings.self, forKey: .notifications)) ?? NotificationSettings()
         keepRunningInMenuBar = (try? c.decodeIfPresent(Bool.self, forKey: .keepRunningInMenuBar)) ?? true
         tape = (try? c.decodeIfPresent(TapeSettings.self, forKey: .tape)) ?? TapeSettings()
+        cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
     }
 
     /// Shares saved by an earlier version as smb://user:password@server/share: the password goes to the

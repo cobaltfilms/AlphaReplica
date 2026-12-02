@@ -6,6 +6,7 @@ import ReplicaKit
 import ReplicaReports
 import ReplicaTape
 import ReplicaMedia
+import ReplicaCloud
 
 // replica — AlphaReplica's engine on the command line. Same code as the app.
 
@@ -28,7 +29,40 @@ USAGE
         --certificate DIR   write the copy certificate (PDF, CSV, JSON) into DIR
         --project NAME      project name on the certificate
         --pictures          add a picture report (stills + clip details) to the certificate
+        --cloud ACCOUNT:FOLDER
+                            also send the first sealed copy to this cloud folder (repeatable), as
+                            `replica upload` does, once the drives are sealed. Without any drive
+                            destination the source itself is sent.
         --json              print the result as JSON
+
+  replica upload <folder> <account:folder>... [options]
+      Sends <folder> into each <account:folder>/<label> with rclone, downloads every file
+      back and compares it (read-back), and seals the cloud folder with an ASC MHL generation.
+      A sealed copy (with its ascmhl/) is checked against its own MHL and its history is
+      continued in the cloud; a folder without one is hashed first. Files already in the
+      cloud are never replaced by different ones.
+        --label NAME        folder name in the cloud (default: the folder's name)
+        --hash LIST         checksums (default: xxh128), first one read back
+        --provider-check    compare the provider's own checksum (MD5, SHA-1, QuickXorHash…)
+                            instead of downloading: "verified", not sealed
+        --transfers N       files sent and read back at the same time (default 4)
+        --bwlimit RATE      rclone bandwidth limit: 20M, or a timetable "08:00,5M 19:00,off"
+        --incremental       files the cloud folder's MHL sealed are neither sent nor read again
+        --certificate DIR, --project NAME, --author NAME, --json, --journal PATH
+        --rclone-config PATH   use this rclone config instead of AlphaReplica's accounts
+      <account:folder> may also be an absolute local path (a folder rclone writes like a cloud).
+
+  replica cloud accounts [--json]       AlphaReplica's cloud accounts
+  replica cloud services                services that can be added by name
+  replica cloud add <name> <service> [key=value]...
+      Add an account, e.g. `replica cloud add wasabi-cobalt wasabi endpoint=s3.eu-central-2.wasabisys.com`.
+      Settings left out are asked for (secrets without echo); a browser sign-in opens the browser.
+  replica cloud remove <name>
+  replica cloud check <account:folder>  reach the folder and list it
+  replica cloud config                  rclone's own interactive setup on AlphaReplica's accounts
+                                        (any of the 70 services rclone supports)
+  replica cloud stages [--journal PATH] uploads in the journal
+  replica cloud resume <stage-id>       continue an interrupted upload
 
   replica resume <job-id> [--journal PATH] [--json]
       Continue an interrupted job. Files already copied are not read again.
@@ -69,7 +103,7 @@ struct Args {
     var options: [String: [String]] = [:]
     var flags: Set<String> = []
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
-                                      "--file", "--confirm", "--device"]
+                                      "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -147,6 +181,11 @@ func report(_ r: CopyResult, json: Bool) -> Int32 {
 }
 
 func runCopy(_ spec: CopyJobSpec, journal j: Journal, json: Bool, certificate: URL? = nil, project: String = "", label: String = "", pictures: Bool = false) throws -> Int32 {
+    try runCopyResult(spec, journal: j, json: json, certificate: certificate, project: project, label: label, pictures: pictures).status
+}
+
+func runCopyResult(_ spec: CopyJobSpec, journal j: Journal, json: Bool, certificate: URL? = nil, project: String = "", label: String = "",
+                   pictures: Bool = false) throws -> (status: Int32, result: CopyResult) {
     let engine = CopyEngine(journal: j)
     let printer = Printer()
     signal(SIGINT, SIG_IGN)
@@ -169,7 +208,199 @@ func runCopy(_ spec: CopyJobSpec, journal j: Journal, json: Bool, certificate: U
         let w = try cert.write(to: dir)
         if !json { stderr("certificate: \(t(w.pdf?.path ?? w.json.path))") }
     }
-    return report(r, json: json)
+    return (report(r, json: json), r)
+}
+
+// MARK: Cloud
+
+final class CloudPrinter {
+    let tty = isatty(STDERR_FILENO) == 1
+    func event(_ e: CloudEvent) {
+        switch e {
+        case .phase(let p):
+            if tty { FileHandle.standardError.write(Data("\r\u{1B}[K".utf8)) }
+            if p != .done { stderr("· \(p.rawValue)") }
+        case .info(let i): stderr("  \(t(i))")
+        case .warning(let w): stderr("! \(t(w))")
+        case .fileFailed(let f): stderr("✗ \(t(f.description))")
+        case .progress(let p):
+            guard tty else { return }
+            let pct = p.totalBytes > 0 ? Double(p.bytes) / Double(p.totalBytes) * 100 : Double(p.filesDone) / Double(max(p.totalFiles, 1)) * 100
+            let rate = p.speed > 0 ? "  \(ByteCount.format(UInt64(p.speed)))/s" : ""
+            let line = String(format: "  %5.1f%%  %@ / %@  %d/%d files%@  %@", pct, ByteCount.format(p.bytes), ByteCount.format(p.totalBytes),
+                              p.filesDone, p.totalFiles, rate, t(String((p.current.first ?? "").suffix(40))))
+            FileHandle.standardError.write(Data("\r\u{1B}[K\(line)".utf8))
+        }
+    }
+}
+
+func cloudOptions(_ a: Args, base: CopyOptions) throws -> CloudOptions {
+    var o = CloudOptions(copy: base)
+    if a.flags.contains("--provider-check") { o.verification = .provider }
+    if let n = a.value("--transfers") {
+        guard let v = Int(n), (1...64).contains(v) else { throw UsageError("--transfers takes a number from 1 to 64") }
+        o.transfers = v
+    }
+    o.bandwidthLimit = a.value("--bwlimit") ?? ""
+    return o
+}
+
+func cloudTargets(_ list: [String]) throws -> [CloudTarget] {
+    try list.map { s in
+        guard let t = CloudTarget.parse(s) else {
+            throw UsageError("“\(s)” is not a cloud folder: write account:folder (see `replica cloud accounts`) or an absolute path")
+        }
+        return t
+    }
+}
+
+func rclone(_ a: Args) throws -> Rclone {
+    try Rclone.standard(configURL: a.value("--rclone-config").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) })
+}
+
+func runUpload(_ spec: CloudStageSpec, rclone r: Rclone, journal j: Journal, json: Bool, certificate: URL? = nil, project: String = "",
+               label: String = "") throws -> Int32 {
+    let copier = CloudCopier(rclone: r, journal: j)
+    let printer = CloudPrinter()
+    signal(SIGINT, SIG_IGN)
+    let sig = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+    sig.setEventHandler { stderr("\nStopping… (resume with: replica cloud resume \(spec.id.uuidString))"); copier.cancel() }
+    sig.resume()
+    if !json { stderr("upload \(spec.id.uuidString): \(t(spec.source.path)) → \(t(spec.target.rcloneSpec))") }
+    let res = try copier.run(spec) { printer.event($0) }
+    if let dir = certificate {
+        let author = spec.options.mhlAuthors.first ?? ""
+        let cert = Certificate(cloud: res, options: spec.options, project: ProjectInfo(name: project, shootDay: "", operatorName: author),
+                               card: label.isEmpty ? spec.source.lastPathComponent : label, info: CardDetector.detect(root: spec.source),
+                               reportNumber: String(spec.id.uuidString.prefix(8)))
+        let w = try cert.write(to: dir)
+        if !json { stderr("certificate: \(t(w.pdf?.path ?? w.json.path))") }
+    }
+    if json {
+        let obj: [String: Any] = ["stage": res.jobID.uuidString, "source": res.source.path, "target": res.target.rcloneSpec,
+                                  "state": res.state.rawValue, "files": res.fileCount, "bytes": res.byteCount,
+                                  "uploadedFiles": res.uploadedFiles, "uploadedBytes": res.uploadedBytes,
+                                  "filesVerified": res.filesVerified, "unchanged": res.unchanged, "healed": res.healed,
+                                  "verification": res.verification, "checkedWith": res.verificationHash,
+                                  "mhl": res.mhlGeneration as Any, "mhlSHA256": res.mhlSHA256 as Any,
+                                  "seconds": res.finished.timeIntervalSince(res.started), "warnings": res.warnings,
+                                  "failures": res.failures.map { ["path": $0.path, "kind": $0.kind.rawValue, "detail": $0.detail] }]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
+    } else {
+        let secs = max(res.finished.timeIntervalSince(res.started), 0.001)
+        let mark = res.state == .sealed ? "SEALED  " : res.state == .verified ? "VERIFIED" : "FAILED  "
+        print("")
+        print("\(mark) \(t(res.target.rcloneSpec))  \(res.filesVerified)/\(res.fileCount) verified"
+              + (res.unchanged > 0 ? " (\(res.unchanged) already sealed)" : "") + (res.healed.isEmpty ? "" : ", \(res.healed.count) sent again"))
+        print("         sent \(res.uploadedFiles) files, \(ByteCount.format(res.uploadedBytes)) in \(String(format: "%.1f", secs)) s · \(res.verification)")
+        if let g = res.mhlGeneration { print("         ascmhl/\(t(g))") }
+        for f in res.failures.prefix(20) { print("         ✗ \(t(f.description))") }
+        if res.failures.count > 20 { print("         … \(res.failures.count - 20) more") }
+        print("  stage \(res.jobID.uuidString)")
+    }
+    return res.state == .failed ? 1 : 0
+}
+
+/// A line typed on the terminal; without echo for a secret.
+func ask(_ prompt: String, secret: Bool) -> String? {
+    if secret {
+        var buf = [CChar](repeating: 0, count: 4096)
+        guard let p = readpassphrase(prompt, &buf, buf.count, RPP_REQUIRE_TTY) else { return nil }
+        let v = String(cString: p)
+        for i in buf.indices { buf[i] = 0 }
+        return v
+    }
+    FileHandle.standardError.write(Data(prompt.utf8))
+    return readLine()
+}
+
+func runCloud(_ a: Args) throws -> Int32 {
+    let sub = a.positional.first ?? "accounts"
+    switch sub {
+    case "accounts":
+        let list = try CloudAccounts(rclone: rclone(a)).remotes()
+        if a.flags.contains("--json") {
+            let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: try e.encode(list), as: UTF8.self))
+        } else {
+            if list.isEmpty { print("No cloud account yet: `replica cloud add <name> <service>` (see `replica cloud services`).") }
+            for r in list { print("\(t(r.name)):\t\(t(r.type))") }
+        }
+        return 0
+    case "services":
+        for s in CloudService.all {
+            print("\(s.id.padding(toLength: 10, withPad: " ", startingAt: 0)) \(s.title)" + (s.browserSignIn ? " (browser sign-in)" : ""))
+            if !s.fields.isEmpty { print("           settings: " + s.fields.map { $0.key + ($0.optional ? "?" : "") }.joined(separator: " ")) }
+        }
+        print("Any other rclone backend: `replica cloud config`.")
+        return 0
+    case "add":
+        guard a.positional.count >= 3 else { throw UsageError("cloud add needs a name and a service (replica cloud services)") }
+        let name = a.positional[1]
+        guard let service = CloudService.named(a.positional[2]) else { throw UsageError("unknown service \(a.positional[2]); see `replica cloud services`") }
+        var values: [String: String] = [:]
+        for kv in a.positional.dropFirst(3) {
+            guard let eq = kv.firstIndex(of: "=") else { throw UsageError("settings are key=value, not \(kv)") }
+            values[String(kv[..<eq])] = String(kv[kv.index(after: eq)...])
+        }
+        for f in service.fields where values[f.key] == nil && !f.optional {
+            if f.kind == .toggle { continue }
+            guard let v = ask("\(f.label)\(f.placeholder.isEmpty ? "" : " (\(f.placeholder))"): ", secret: f.kind == .secret), !v.isEmpty else {
+                throw UsageError("\(f.key) is needed")
+            }
+            values[f.key] = v
+        }
+        let accounts = try CloudAccounts(rclone: rclone(a))
+        var q = try accounts.create(name: name, type: service.type, parameters: service.parameters(values))
+        do {
+            while let question = q {
+                if !question.error.isEmpty { stderr("! \(t(question.error))") }
+                if question.isBrowserSignIn {
+                    stderr("Sign in in the browser that opens now; AlphaReplica waits for it.")
+                    q = try accounts.answer(question, with: "true")
+                    continue
+                }
+                let o = question.option
+                stderr(t(o.help))
+                for e in o.examples { stderr("  \(t(e.value))\(e.help.isEmpty ? "" : " — \(t(e.help))")") }
+                let typed = ask("\(o.name)\(o.defaultValue.isEmpty ? "" : " [\(o.defaultValue)]"): ", secret: o.isPassword) ?? ""
+                q = try accounts.answer(question, with: typed.isEmpty ? o.defaultValue : typed)
+            }
+        } catch {
+            try? accounts.delete(name)
+            throw error
+        }
+        print("\(t(name)): ready. Use it as \(t(name)):<folder>, e.g. `replica cloud check \(t(name)):\(service.pathHint)`.")
+        if !service.note.isEmpty { print(t(service.note)) }
+        return 0
+    case "remove":
+        guard a.positional.count >= 2 else { throw UsageError("cloud remove needs an account name") }
+        try CloudAccounts(rclone: rclone(a)).delete(a.positional[1])
+        return 0
+    case "check":
+        guard a.positional.count >= 2, let target = CloudTarget.parse(a.positional[1]) else { throw UsageError("cloud check needs account:folder") }
+        let n = try CloudAccounts(rclone: rclone(a)).check(target)
+        print("\(t(target.rcloneSpec)): reachable, \(n) item\(n == 1 ? "" : "s") at the top level")
+        return 0
+    case "config":
+        return try rclone(a).runInteractive(["config"])
+    case "stages":
+        let j = try journal(a)
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
+        for st in try j.stages(kind: "cloud") {
+            guard let spec = try? JSONDecoder().decode(CloudStageSpec.self, from: st.spec) else { continue }
+            print("\(st.id.uuidString)  \(st.state.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) \(f.string(from: st.updated))  \(t(spec.source.path)) → \(t(spec.target.rcloneSpec))")
+        }
+        return 0
+    case "resume":
+        guard a.positional.count >= 2, let id = UUID(uuidString: a.positional[1]) else { throw UsageError("cloud resume needs a stage id") }
+        let j = try journal(a)
+        guard let st = try j.stages(kind: "cloud").first(where: { $0.id == id }),
+              let spec = try? JSONDecoder().decode(CloudStageSpec.self, from: st.spec) else { throw UsageError("no upload \(id) in \(j.url.path)") }
+        return try runUpload(spec, rclone: rclone(a), journal: j, json: a.flags.contains("--json"))
+    default:
+        throw UsageError("cloud: accounts, services, add, remove, check, config, stages or resume")
+    }
 }
 
 /// Run an async call from the synchronous CLI.
@@ -189,7 +420,7 @@ func main() -> Int32 {
         let a = try Args(argv.dropFirst(2))
         switch argv[1] {
         case "copy":
-            guard a.positional.count >= 2 else { throw UsageError("copy needs a source and at least one destination") }
+            guard a.positional.count >= 1 else { throw UsageError("copy needs a source and at least one destination") }
             let src = URL(fileURLWithPath: (a.positional[0] as NSString).expandingTildeInPath).standardizedFileURL
             let label = a.value("--label") ?? src.lastPathComponent
             let dests = a.positional.dropFirst().map {
@@ -202,9 +433,55 @@ func main() -> Int32 {
             if a.flags.contains("--incremental") { opt.incremental = true }
             opt.mhlAuthors = a.options["--author"] ?? []
             let cert = a.value("--certificate").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
-            return try runCopy(CopyJobSpec(source: src, destinations: Array(dests), options: opt), journal: journal(a),
-                               json: a.flags.contains("--json"), certificate: cert, project: a.value("--project") ?? "", label: label,
-                               pictures: a.flags.contains("--pictures"))
+            let clouds = try cloudTargets(a.options["--cloud"] ?? [])
+            let json = a.flags.contains("--json")
+            if dests.isEmpty && clouds.isEmpty { throw UsageError("copy needs a source and at least one destination") }
+            var status: Int32 = 0
+            var from = src
+            if !dests.isEmpty {
+                let r = try runCopyResult(CopyJobSpec(source: src, destinations: Array(dests), options: opt), journal: journal(a),
+                                          json: json, certificate: cert, project: a.value("--project") ?? "", label: label,
+                                          pictures: a.flags.contains("--pictures"))
+                status = r.status
+                guard !clouds.isEmpty else { return status }
+                // The cloud copies come from a sealed copy, never from an unproven one (the card can go back meanwhile).
+                guard let sealed = r.result.destinations.first(where: { $0.state == .sealed })?.url else {
+                    stderr("✗ no destination is sealed: nothing is sent to the cloud")
+                    return 1
+                }
+                from = sealed
+            }
+            let rc = try rclone(a)
+            let j = try journal(a)
+            for target in clouds {
+                let spec = CloudStageSpec(source: from, target: target.appending(label), options: try cloudOptions(a, base: opt))
+                status = max(status, try runUpload(spec, rclone: rc, journal: j, json: json, certificate: cert,
+                                                   project: a.value("--project") ?? "", label: label))
+            }
+            return status
+
+        case "upload":
+            guard a.positional.count >= 2 else { throw UsageError("upload needs a folder and at least one account:folder") }
+            let src = URL(fileURLWithPath: (a.positional[0] as NSString).expandingTildeInPath).standardizedFileURL
+            let label = a.value("--label") ?? src.lastPathComponent
+            var base = CopyOptions()
+            if let h = a.value("--hash") { base.algorithms = try HashAlgorithm.parseList(h) }
+            if a.flags.contains("--incremental") { base.incremental = true }
+            base.mhlAuthors = a.options["--author"] ?? []
+            let targets = try cloudTargets(Array(a.positional.dropFirst()))
+            let rc = try rclone(a)
+            let j = try journal(a)
+            let cert = a.value("--certificate").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            var status: Int32 = 0
+            for target in targets {
+                let spec = CloudStageSpec(source: src, target: target.appending(label), options: try cloudOptions(a, base: base))
+                status = max(status, try runUpload(spec, rclone: rc, journal: j, json: a.flags.contains("--json"), certificate: cert,
+                                                   project: a.value("--project") ?? "", label: label))
+            }
+            return status
+
+        case "cloud":
+            return try runCloud(a)
 
         case "resume":
             guard let s = a.positional.first, let id = UUID(uuidString: s) else { throw UsageError("resume needs a job id") }
