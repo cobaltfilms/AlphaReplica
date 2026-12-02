@@ -2,6 +2,20 @@ import Foundation
 import SwiftUI
 import ReplicaKit
 import ReplicaCloud
+import ReplicaUpdate
+
+/// Automatic updates (github.com/cobaltfilms/AlphaReplica, read anonymously).
+struct UpdateSettings: Codable, Equatable {
+    var automatic = true
+    var channel: UpdateChannel = .stable
+
+    init() {}
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        automatic = (try? c.decodeIfPresent(Bool.self, forKey: .automatic)) ?? true
+        channel = (try? c.decodeIfPresent(UpdateChannel.self, forKey: .channel)) ?? .stable
+    }
+}
 
 enum DestinationKind: String, Codable, CaseIterable, Identifiable {
     case raid, nas, shuttle, cloud
@@ -161,6 +175,7 @@ struct AppSettings: Codable, Equatable {
     var tape = TapeSettings()
     /// Cloud uploads running at the same time (each sends several files at once).
     var cloudUploadsAtOnce = 2
+    var updates = UpdateSettings()
 
     init() {}
 
@@ -176,6 +191,7 @@ struct AppSettings: Codable, Equatable {
         keepRunningInMenuBar = (try? c.decodeIfPresent(Bool.self, forKey: .keepRunningInMenuBar)) ?? true
         tape = (try? c.decodeIfPresent(TapeSettings.self, forKey: .tape)) ?? TapeSettings()
         cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
+        updates = (try? c.decodeIfPresent(UpdateSettings.self, forKey: .updates)) ?? UpdateSettings()
     }
 
     /// Shares saved by an earlier version as smb://user:password@server/share: the password goes to the

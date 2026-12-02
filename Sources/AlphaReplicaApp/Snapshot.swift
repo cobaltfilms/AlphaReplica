@@ -5,6 +5,8 @@ import ReplicaKit
 import ReplicaHash
 import ReplicaTape
 import ReplicaCloud
+import ReplicaUpdate
+import ReplicaMHL
 
 /// Renders RootView with a realistic, partly real state: the sealed job is a
 /// genuine copy of a small generated card (engine, MHL, certificate), the
@@ -26,7 +28,8 @@ enum Snapshot {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let model = demoModel()
         let tape = demoTape(model)
-        let host = NSHostingView(rootView: RootView(workspace: workspace).environmentObject(model).environmentObject(tape))
+        let host = NSHostingView(rootView: RootView(workspace: workspace).environmentObject(model).environmentObject(tape)
+            .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
         host.frame = CGRect(origin: .zero, size: size)
         let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.appearance = NSAppearance(named: .darkAqua)

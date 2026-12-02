@@ -541,6 +541,7 @@ struct SettingsPanel: View {
                 Toggle("Eject the card once it is sealed", isOn: preset.ejectWhenSealed).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
             }
             CloudSettings()
+            UpdateSettingsView()
             Spacer(minLength: 16)
         }
         .font(Theme.ui(11.5))

@@ -1,10 +1,12 @@
 import SwiftUI
 import AppKit
+import ReplicaUpdate
 
 struct AlphaReplicaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model: OffloadModel
     @StateObject private var tape: TapeModel
+    @StateObject private var updater = UpdateManager(feed: .alphaReplica)
 
     init() {
         let m = OffloadModel()
@@ -12,20 +14,56 @@ struct AlphaReplicaApp: App {
         _tape = StateObject(wrappedValue: TapeModel(app: m))
     }
 
+    /// Installing an update quits the app: never while anything is being copied, sent or written to tape.
+    static func installBlocker(_ model: OffloadModel, _ tape: TapeModel) -> String? {
+        if model.jobs.contains(where: { $0.isActive }) {
+            return "Copies are running or queued. Install the update once they are done (or stopped): installing quits AlphaReplica."
+        }
+        if model.cloudJobsActive || model.jobs.contains(where: { $0.cloud.contains { $0.state == .waiting } }) {
+            return "Cloud uploads are running or waiting. Install the update once they are done (or stopped): installing quits AlphaReplica."
+        }
+        if let b = tape.busy { return "The tape drive is busy (\(b)). Install the update once it is done." }
+        return nil
+    }
+
+    /// The automatic check: at launch, then every hour (it asks the feed at most every 6 hours), also
+    /// while the window is closed and AlphaReplica keeps watching from the menu bar.
+    private func startUpdates() {
+        updater.channel = model.settings.updates.channel
+        updater.installBlocker = { [weak model, weak tape] in
+            guard let model, let tape else { return nil }
+            return Self.installBlocker(model, tape)
+        }
+        guard delegate.updateTimer == nil else { return }
+        let tick = { [weak model, weak updater] in
+            guard let model, let updater, model.settings.updates.automatic else { return }
+            updater.checkIfDue()
+        }
+        tick()
+        delegate.updateTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in Task { @MainActor in tick() } }
+    }
+
     var body: some Scene {
         WindowGroup("AlphaReplica", id: "main") {
             RootView()
                 .environmentObject(model)
                 .environmentObject(tape)
+                .environmentObject(updater)
                 .frame(minWidth: 1180, minHeight: 700)
                 .onAppear {
                     model.startMonitoring()
                     delegate.keepRunning = { [weak model] in model?.settings.keepRunningInMenuBar ?? false }
+                    startUpdates()
                 }
+                .onChange(of: model.settings.updates) { _, u in updater.channel = u.channel }
+                .sheet(isPresented: $updater.showingSheet) { UpdateSheet(updater: updater) }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 880)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updater.check(userInitiated: true) }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Add Source Folder…") {
                     let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.allowsMultipleSelection = true
@@ -91,6 +129,7 @@ import ReplicaEngine
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var keepRunning: () -> Bool = { false }
+    var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.regular)

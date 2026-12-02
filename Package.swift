@@ -21,6 +21,7 @@ let package = Package(
         .library(name: "ReplicaTape", targets: ["ReplicaTape"]),
         .library(name: "ReplicaMedia", targets: ["ReplicaMedia"]),
         .library(name: "ReplicaCloud", targets: ["ReplicaCloud"]),
+        .library(name: "ReplicaUpdate", targets: ["ReplicaUpdate"]),
     ],
     targets: [
         .target(name: "CXXHash", path: "Sources/CXXHash"),
@@ -33,9 +34,11 @@ let package = Package(
                 linkerSettings: [.linkedLibrary("sqlite3")]),
         .target(name: "ReplicaMedia"),
         .target(name: "ReplicaCloud", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine"]),
+        // The suite's updater (AlphaShared's, reviewed 2026-12-01), until AlphaShared is public.
+        .target(name: "ReplicaUpdate"),
         .target(name: "ReplicaReports", dependencies: ["ReplicaHash", "ReplicaEngine", "ReplicaMHL", "ReplicaKit", "ReplicaMedia", "ReplicaCloud"]),
         .executableTarget(name: "AlphaReplica",
-                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia", "ReplicaCloud"],
+                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia", "ReplicaCloud", "ReplicaUpdate"],
                           path: "Sources/AlphaReplicaApp",
                           linkerSettings: [.linkedFramework("NetFS")]),
         .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaMedia", "ReplicaCloud"]),
@@ -50,5 +53,6 @@ let package = Package(
         .testTarget(name: "ReplicaReportsTests", dependencies: ["ReplicaReports", "ReplicaEngine", "ReplicaKit", "ReplicaMHL", "ReplicaMedia"]),
         .testTarget(name: "ReplicaEngineTests", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
         .testTarget(name: "ReplicaCloudTests", dependencies: ["ReplicaCloud", "ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
+        .testTarget(name: "ReplicaUpdateTests", dependencies: ["ReplicaUpdate"]),
     ]
 )

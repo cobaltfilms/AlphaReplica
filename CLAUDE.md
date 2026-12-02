@@ -18,6 +18,7 @@ swift test                              # run serially; media tests need ffmpeg,
 .build/debug/AlphaReplica --snapshot out.png [--copy|--tape|--history|--automation]
 scripts/interop-ascmhl.sh               # cross-check MHLs with the ASC reference tool (needs uv)
 scripts/make-app.sh [--native]          # build/AlphaReplica.app — never while the app is running
+scripts/release.sh <version> --notes f.md  # release for the updater (local; --publish is Paul's call)
 ```
 
 ## Rules learnt the hard way
@@ -37,6 +38,10 @@ scripts/make-app.sh [--native]          # build/AlphaReplica.app — never while
   downloads the pinned version and checks its SHA-256. Cloud tests and the self-test use rclone's local
   backend and a throwaway config: they never touch the real accounts file or the keychain item `rclone-config`.
 - Competitor manuals in `docs/*.pdf` are copyrighted and git-ignored.
+
+- **Updates** (docs/releasing.md): `appcast.json` on GitHub `main` is live for every copy as soon as it is
+  pushed: push it only after the release zip downloads (release.sh does it in that order). The
+  updater code in `Sources/ReplicaUpdate` mirrors AlphaShared's; fix both together.
 
 ## Dependencies
 

@@ -31,6 +31,9 @@ copy certificate and a picture report. GPL-3.0.
   (see [docs/cloud.md](docs/cloud.md)), sent from the sealed drive copy in a queue beside the
   offloads, several at once; read back and sealed with an MHL in the cloud, or verified with
   the provider's checksum; accounts in an encrypted rclone config (password in the keychain).
+- **Automatic updates** — from this repository's releases, read anonymously; installed only if signed
+  by the same Developer ID team, notarized and newer, never while copies run
+  ([docs/releasing.md](docs/releasing.md)).
 - **ARRIRAW → HDE** — "Create HDE" on a sealed ALEXA 35/265 card, via ARRI's `arrirawhde`
   (installed by the user): encoded once from the RAID copy, then copied and sealed elsewhere.
 
@@ -43,7 +46,8 @@ swift test                      # run serially; media tests need ffmpeg, cloud t
 scripts/interop-ascmhl.sh       # cross-check with the ASC reference tool (needs uv)
 swift run AlphaReplica          # the app (or scripts/make-app.sh → build/AlphaReplica.app)
 scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning; ships rclone
-NOTARIZE=1 scripts/make-app.sh  # release: notarize, staple, zip + SHA-256 to publish
+NOTARIZE=1 scripts/make-app.sh  # notarize, staple, zip + SHA-256
+scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (local; --publish to publish)
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data
 ```
@@ -100,6 +104,7 @@ Unicode forms) are refused before anything is written.
 | `ReplicaReports` | copy certificate + picture report: PDF, CSV, JSON; tape labels |
 | `ReplicaMedia` | clip metadata and stills (ffprobe/ffmpeg when installed, AVFoundation otherwise) |
 | `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, Cockpit bridge |
+| `ReplicaUpdate` | automatic updates: feed, signature / notarization / version checks, install helper (the suite's updater) |
 | `ReplicaCloud` | cloud and server destinations through rclone: upload stage (read-back, heal, MHL seal in the cloud), encrypted accounts |
 | `AlphaReplica` | the macOS app (`Sources/AlphaReplicaApp`) |
 | `replica` | command-line tool |

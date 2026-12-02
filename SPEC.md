@@ -69,6 +69,7 @@ Sources/
   ReplicaTape/      LTFS driver layer, tape catalog, spanning planner, label printing
   ReplicaBridge/    catalog export + job inbox (generic) — Cockpit is one consumer
   ReplicaCloud/     cloud and server destinations through rclone (separate process): upload stage, accounts
+  ReplicaUpdate/    automatic updates (the suite's updater, from AlphaShared, until it is public)
   ReplicaUI/        console theme, cards, lanes, panels
   AlphaReplica/     @main app
   replica/          CLI (same engine): `replica copy`, `replica verify`, `replica tapes --json`…
@@ -338,6 +339,8 @@ OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
    nor left to the operator: about 90 MB per architecture.
 8. **Cloud verification: read-back by default** (Paul, 2026-12-02); the provider's checksum is a choice
    per destination and gives "verified by the provider", never "sealed".
+9. **Automatic updates** (Paul, 2026-12-02) with the suite's updater: AlphaShared's, copied into
+   `ReplicaUpdate` while AlphaShared is private (a public clone must build), feed on this repository.
 
 ## To do
 
@@ -348,10 +351,12 @@ OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
   token and rewrite the accounts file. Check that rclone keeps it consistent (Box refresh tokens are
   single-use); if not, run uploads to the same OAuth account one after the other.
 - **HDE folders** (Create HDE) are copied to the other drives but not yet to the cloud destinations.
-
-- **Updates and bug reports through AlphaShared** (Paul, 2026-12-01). Not unified yet: AlphaShared's updater
-  only knows AlphaSUB and AlphaDCP (a per-app feed configuration is being added), and its bug reports still go
-  to the licence server that is being retired. Adopt both once AlphaShared takes a per-app feed (appcast on
-  GitHub, Developer ID + notarization + newer-version checks), bug reports have a destination that does not
-  need that server, and AlphaShared itself is published on GitHub. Until then AlphaReplica has no updater and
-  no network calls of its own besides the ones the operator configures (Cockpit, ntfy, webhook, SMB).
+- **Automatic updates** ✅ 2026-12-02 (Paul): AlphaShared's reviewed updater (public GitHub feed, no token,
+  Developer ID + team + notarization + version gate) with AlphaNote's install-location fix, kept in
+  `Sources/ReplicaUpdate` until AlphaShared is public (then: depend on the package, same appcast format).
+  Never installs while copies, uploads or tape run. Releases: `scripts/release.sh`, see docs/releasing.md.
+  First release with it: 0.2.0 (not published yet).
+- **Bug reports through AlphaShared**: still to adopt once they have a destination that does not need the
+  retired licence server and AlphaShared is public. Besides the update check (which can be turned off),
+  AlphaReplica makes no network call of its own beyond the ones the operator configures (Cockpit, ntfy,
+  webhook, SMB, clouds).
