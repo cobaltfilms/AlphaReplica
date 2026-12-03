@@ -17,8 +17,8 @@ Homebrew rclone); `$ALPHAREPLICA_RCLONE` points at another one.
 2. As soon as one drive copy is **sealed**, each cloud destination gets its own upload, **from that
    sealed copy**, never from the card. The card can go back to camera while the uploads run, and a
    copy that failed verification is never sent anywhere.
-3. Uploads run in their own queue, beside the next cards' offloads: *Settings › Cloud › Uploads at the
-   same time* (default 2). Each upload sends several files at once (*Files at the same time*,
+3. Uploads run in their own queue, beside the next cards' offloads: *Settings (⌘,) › Cloud › Uploads at
+   the same time* (default 2). Each upload sends several files at once (*Files at the same time*,
    per destination, default 4) and large files in parallel chunks.
 4. A source linked only to clouds (no drive) is hashed first, then sent from itself.
 

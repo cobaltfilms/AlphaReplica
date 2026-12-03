@@ -44,12 +44,17 @@ struct AlphaReplicaApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("AlphaReplica", id: "main") {
+        // One window, not a WindowGroup: a WindowGroup opens another window for every project file
+        // double-clicked in Finder (AlphaSUB and AlphaDCP learnt it too). The file reaches the window
+        // through onOpenURL; with the window closed (menu bar), SwiftUI opens it again first.
+        Window("AlphaReplica", id: "main") {
             RootView()
                 .environmentObject(model)
                 .environmentObject(tape)
                 .environmentObject(updater)
                 .frame(minWidth: 1180, minHeight: 700)
+                // Only files: no URL scheme is registered, and nothing else is opened.
+                .onOpenURL { url in if url.isFileURL { model.openProjectFile(url) } }
                 .onAppear {
                     model.startMonitoring()
                     delegate.keepRunning = { [weak model] in model?.settings.keepRunningInMenuBar ?? false }
@@ -65,6 +70,11 @@ struct AlphaReplicaApp: App {
                 Button("Check for Updates…") { updater.check(userInitiated: true) }
             }
             CommandGroup(replacing: .newItem) {
+                Button("New Project…") { model.showingNewProject = true }
+                    .keyboardShortcut("n").disabled(!model.canSwitchProject)
+                Button("Open Project…") { ProjectPanels.open(model) }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                Divider()
                 Button("Add Source Folder…") {
                     let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.allowsMultipleSelection = true
                     if p.runModal() == .OK { p.urls.forEach { model.addSourceFolder($0) } }
@@ -75,8 +85,20 @@ struct AlphaReplicaApp: App {
                 }.keyboardShortcut("d", modifiers: [.command, .shift])
             }
             CommandGroup(after: .newItem) {
+                Divider()
+                Button("Show Project in Finder") { model.showProjectInFinder() }
+                Button("Export Project…") { ProjectPanels.export(model) }
+                Divider()
                 Button("Show Reports Folder") { NSWorkspace.shared.open(AppSettings.reportsFolder) }
             }
+        }
+
+        // AlphaReplica › Settings… (⌘,): this Mac and its operator. A project's settings are in OFFLOAD.
+        Settings {
+            AppSettingsView()
+                .environmentObject(model)
+                .environmentObject(tape)
+                .environmentObject(updater)
         }
 
         MenuBarExtra {
@@ -91,6 +113,7 @@ struct AlphaReplicaApp: App {
 struct MenuBarContent: View {
     @EnvironmentObject var model: OffloadModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         if let j = model.jobs.first(where: { $0.state == .running }) {
@@ -117,6 +140,10 @@ struct MenuBarContent: View {
             } else { openWindow(id: "main") }
         }
         Button("Show Reports Folder") { NSWorkspace.shared.open(AppSettings.reportsFolder) }
+        Button("Settings…") {
+            openSettings()
+            NSApp.activate(ignoringOtherApps: true)
+        }
         Divider()
         Button("Quit AlphaReplica") {
             if model.isRunning { model.stop() }

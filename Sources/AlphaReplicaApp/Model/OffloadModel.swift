@@ -170,6 +170,11 @@ final class OffloadModel: ObservableObject {
     @Published var history: [HistoryEntry] = []
     @Published var ejectWarning: SourceItem?
     @Published var lastError: String?
+    /// A project file opened from elsewhere for a project this Mac already has, differently: replace or keep both?
+    @Published var projectImport: ProjectImport?
+    /// Which tab the right-hand pane of OFFLOAD and COPY shows (0 Destinations, 1 Project / Settings).
+    @Published var paneTab: [SourceMode: Int] = [:]
+    @Published var showingNewProject = false
     /// AlphaReplica's cloud accounts (rclone remotes) and rclone's state ("rclone 1.76.0" or why it cannot run).
     @Published var cloudAccounts: [CloudRemote] = []
     @Published var cloudStatus: String?
@@ -480,11 +485,101 @@ final class OffloadModel: ObservableObject {
         for i in sources.indices where sources[i].mode == .offload && !hasStarted(sources[i]) { sources[i].targets = every }
     }
 
-    func showProjectsFolder() {
+    /// The open project's .arproj, selected in Finder (the projects folder if it has not been saved yet).
+    func showProjectInFinder() {
         guard let f = settingsFolder else { return }
         let dir = AppSettings.projectsFolder(in: f)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(dir)
+        if let file = ProjectStore.file(for: settings.currentProject.id, named: settings.project.name, in: dir) {
+            NSWorkspace.shared.activateFileViewerSelecting([file])
+        } else {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(dir)
+        }
+    }
+
+    /// A copy of the open project's file, with its destinations, wherever the operator wants it.
+    func exportProject(to url: URL) {
+        let file = ProjectFile(project: settings.currentProject, destinations: settings.destinations(for: .offload))
+        if !AppSettings.write(file, to: url) { lastError = "\(url.lastPathComponent) could not be written." }
+    }
+
+    /// A double-clicked (or File › Open Project…) .arproj. One of this Mac's own projects is opened. One
+    /// from elsewhere is imported into the projects, then opened: its destinations are matched to this
+    /// Mac's (same destination, else same folder or cloud folder) and the others are added. A project
+    /// this Mac has already, saved differently, asks first (`projectImport`).
+    func openProjectFile(_ url: URL) {
+        guard let f = settingsFolder else { return }
+        guard let file = ProjectFile.read(url) else {
+            lastError = "“\(url.lastPathComponent)” is not an AlphaReplica project, or it could not be read."
+            return
+        }
+        let dir = AppSettings.projectsFolder(in: f)
+        if url.deletingLastPathComponent().standardizedFileURL.path == dir.standardizedFileURL.path {
+            return openProject(file.project.id)
+        }
+        guard canSwitchProject || file.project.id == settings.currentProject.id && file.project == settings.currentProject else {
+            lastError = "Shoot cards are being copied for \(settings.project.name): open “\(url.lastPathComponent)” once they are done."
+            return
+        }
+        let mine = file.project.id == settings.currentProject.id ? settings.currentProject : AppSettings.readProject(file.project.id, in: f)
+        if let mine {
+            var incoming = file.project
+            incoming.destinationIDs = adoptedDestinations(file).ids
+            if incoming == mine { return openProject(mine.id) }
+            projectImport = ProjectImport(file: file, fileName: url.lastPathComponent, existingName: mine.info.name)
+            return
+        }
+        importProject(file, as: file.project)
+    }
+
+    /// The answer to `projectImport`: replace this Mac's project with the file's, or keep both (the file's
+    /// becomes a new project with the same name, so its folders are the same).
+    func resolveProjectImport(_ i: ProjectImport, replace: Bool) {
+        projectImport = nil
+        guard canSwitchProject else {
+            lastError = "Shoot cards are being copied for \(settings.project.name): open “\(i.fileName)” once they are done."
+            return
+        }
+        var p = i.file.project
+        if !replace { p.id = UUID() }
+        importProject(i.file, as: p)
+    }
+
+    private func importProject(_ file: ProjectFile, as project: Project) {
+        let adopted = adoptedDestinations(file)
+        var p = project
+        p.destinationIDs = adopted.ids
+        settings.destinations += adopted.added
+        settings.currentProject = p
+        settings.preferences.currentProjectID = p.id
+        relinkWaitingCards()
+        if !adopted.added.isEmpty {
+            let clouds = adopted.added.contains(where: \.isCloud)
+            lastError = "\(p.info.name) is now one of your projects. Destinations added from the file: "
+                + adopted.added.map(\.name).joined(separator: ", ") + "."
+                + (clouds ? " A cloud destination needs an account of the same name on this Mac (Settings › Cloud)." : "")
+        }
+    }
+
+    /// The destinations a project file names, as this Mac knows them: the same destination, else one with
+    /// the same folder (or cloud folder), else the file's own, added. Ids the file does not describe are dropped.
+    private func adoptedDestinations(_ file: ProjectFile) -> (ids: [UUID], added: [DestinationConfig]) {
+        var ids: [UUID] = [], added: [DestinationConfig] = []
+        for id in file.project.destinationIDs {
+            if settings.destinations.contains(where: { $0.id == id }) { ids.append(id); continue }
+            guard let d = file.destinations.first(where: { $0.id == id }) else { continue }
+            if let same = (settings.destinations + added).first(where: { Self.sameFolder($0, d) }) {
+                if !ids.contains(same.id) { ids.append(same.id) }
+            } else {
+                added.append(d); ids.append(d.id)
+            }
+        }
+        return (ids, added)
+    }
+
+    nonisolated static func sameFolder(_ a: DestinationConfig, _ b: DestinationConfig) -> Bool {
+        if let ca = a.cloud, let cb = b.cloud { return ca.remote == cb.remote && ca.path == cb.path }
+        return a.cloud == nil && b.cloud == nil && a.path == b.path
     }
 
     /// The configured destination a copied folder lives in, by name; else its folder name.

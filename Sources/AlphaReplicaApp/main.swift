@@ -26,10 +26,17 @@ if let i = args.firstIndex(of: "--snapshot-cloud-browser"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderCloudBrowser(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)
 }
+if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
+    let tab = args.firstIndex(of: "--tab").flatMap { $0 + 1 < args.count ? SettingsTab(rawValue: args[$0 + 1]) : nil } ?? .general
+    MainActor.assumeIsolated { Snapshot.renderSettings(to: URL(fileURLWithPath: args[i + 1]), tab: tab) }
+    exit(0)
+}
+// `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+    let pane = args.firstIndex(of: "--pane").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
     MainActor.assumeIsolated {
         Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,
-                     size: Snapshot.size(from: args))
+                     size: Snapshot.size(from: args), pane: pane)
     }
     exit(0)
 }

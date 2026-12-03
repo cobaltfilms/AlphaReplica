@@ -61,7 +61,7 @@ Compositions ready to be written.
 ```
 
 - `path` is absolute **as seen from the archive machine**, without `.` or `..`.
-  When the archive Mac lists folders under TAPE › Settings › *Archive only from*,
+  When the archive Mac lists folders under Settings (⌘,) › Tape › *Archive only from*,
   an item outside them is refused (an empty list accepts any folder).
 - `tape` is optional: without it AlphaReplica plans (fills the loaded tape, then new ones).
 - `pathOnTape` is optional (defaults to the folder name). It is a plain relative path:

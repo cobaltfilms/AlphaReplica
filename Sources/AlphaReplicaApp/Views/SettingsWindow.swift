@@ -1,0 +1,307 @@
+import SwiftUI
+import AppKit
+import ServiceManagement
+import ReplicaEngine
+import ReplicaKit
+import ReplicaTape
+
+// MARK: - AlphaReplica › Settings… (⌘,)
+//
+// What belongs to this Mac and its operator, not to a shoot: who signs COPY and TAPE, notifications,
+// running in the background, cloud accounts, the tools that read clips, the LTO drive, updates.
+// The dividing line: nothing here changes how a project's cards are copied, named or checked. That is
+// the project's, in OFFLOAD's right-hand pane, so reopening a shoot never gives different folders or
+// checksums because a preference moved in between. COPY's own checks stay in COPY's pane.
+
+enum SettingsTab: String, CaseIterable {
+    case general, notifications, cloud, media, tape, updates
+
+    var title: String {
+        switch self {
+        case .general: "General"; case .notifications: "Notifications"; case .cloud: "Cloud"
+        case .media: "Media Tools"; case .tape: "Tape"; case .updates: "Updates"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"; case .notifications: "bell.badge"; case .cloud: "icloud"
+        case .media: "film.stack"; case .tape: "externaldrive"; case .updates: "arrow.down.circle"
+        }
+    }
+    /// The tab the Settings window shows; a button elsewhere sets it before opening the window.
+    static let storageKey = "settingsTab"
+}
+
+struct AppSettingsView: View {
+    @AppStorage(SettingsTab.storageKey) private var tab = SettingsTab.general.rawValue
+
+    var body: some View {
+        TabView(selection: $tab) {
+            ForEach(SettingsTab.allCases, id: \.self) { t in
+                SettingsPage(tab: t)
+                    .tabItem { Label(t.title, systemImage: t.symbol) }
+                    .tag(t.rawValue)
+            }
+        }
+        .frame(width: 560, height: 560)
+        .preferredColorScheme(.dark)
+    }
+}
+
+/// One tab's content, in the console style of the panes (also rendered alone by `--snapshot-settings`).
+struct SettingsPage: View {
+    let tab: SettingsTab
+
+    var body: some View {
+        ScrollView {
+            Group {
+                switch tab {
+                case .general: GeneralSettings()
+                case .notifications: NotificationSettingsView()
+                case .cloud: CloudSettings()
+                case .media: MediaToolsSettings()
+                case .tape: TapeSettingsView()
+                case .updates: UpdateSettingsView()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, 16)
+        }
+        .background(Theme.b2)
+        .foregroundStyle(Theme.t1)
+        .font(Theme.ui(11.5))
+    }
+}
+
+/// A button that opens Settings on one tab.
+struct SettingsButton: View {
+    let title: String
+    let tab: SettingsTab
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        Button(title) {
+            UserDefaults.standard.set(tab.rawValue, forKey: SettingsTab.storageKey)
+            openSettings()
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
+// MARK: General
+
+struct GeneralSettings: View {
+    @EnvironmentObject var model: OffloadModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "Operator", note: "COPY and TAPE")
+            ConsoleField(text: $model.settings.preferences.operatorName, prompt: "Name")
+            note("Signs the MHLs and certificates of COPY and TAPE. In OFFLOAD the project's DIT signs (project settings).")
+
+            SectionLabel(title: "Projects", note: ".\(ProjectFile.fileExtension)")
+            note("One file per project, named after it. Double-click one, or open it with File › Open Project…: a project from another Mac is added to yours with its destinations.")
+            HStack(spacing: 8) {
+                Button("Show Projects in Finder") {
+                    guard let f = model.settingsFolder else { return }
+                    let dir = AppSettings.projectsFolder(in: f)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(dir)
+                }
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 6)
+
+            SectionLabel(title: "Reports")
+            Text(model.reportsFolder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                .font(Theme.mono(10.5)).foregroundStyle(Theme.t2).padding(.horizontal, 12).lineLimit(1).truncationMode(.middle)
+            note("Next certificate number: \(String(format: "%04d", model.settings.nextReportNumber)).")
+            Button("Show Reports Folder") { NSWorkspace.shared.open(model.reportsFolder) }
+                .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 6)
+
+            SectionLabel(title: "In the background")
+            Toggle("Keep watching from the menu bar when the window is closed", isOn: $model.settings.keepRunningInMenuBar)
+                .toggleStyle(.checkbox).padding(.horizontal, 12)
+            Toggle("Open at login", isOn: Binding(get: { SMAppService.mainApp.status == .enabled }, set: { on in
+                do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+                catch { model.lastError = "Open at login needs the bundled app (scripts/make-app.sh): \(error.localizedDescription)" }
+            }))
+            .toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 3)
+            note("Watch rules keep copying while the window is closed.")
+        }
+    }
+
+    func note(_ text: String) -> some View {
+        Text(text).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A text field in the panes' console style.
+struct ConsoleField: View {
+    @Binding var text: String
+    var prompt = ""
+    var mono = false
+
+    var body: some View {
+        TextField("", text: $text, prompt: Text(prompt))
+            .textFieldStyle(.plain).font(mono ? Theme.mono(11) : Theme.ui(11.5))
+            .padding(8).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
+            .padding(.horizontal, 12)
+    }
+}
+
+// MARK: Notifications
+
+struct NotificationSettingsView: View {
+    @EnvironmentObject var model: OffloadModel
+    @State private var testResult = ""
+    @State private var ntfyToken = Keychain.get("ntfy-token") ?? ""
+    /// The webhook address is a secret (whoever has it can post): kept in the keychain.
+    @State private var webhook = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "ntfy", note: "phone push, self-hostable")
+            field("Server", text: $model.settings.notifications.ntfyServer, prompt: "https://ntfy.sh")
+            if let why = SecureURL.problem(model.settings.notifications.ntfyServer, defaultScheme: "https") { problem(why) }
+            field("Topic", text: $model.settings.notifications.ntfyTopic, prompt: "cobalt-dit")
+            HStack {
+                Text("Token").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
+                SecureField("optional, kept in the keychain", text: $ntfyToken)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Keychain.set(ntfyToken, account: "ntfy-token") }
+                    .onChange(of: ntfyToken) { _, v in Keychain.set(v, account: "ntfy-token") }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 3)
+            SectionLabel(title: "Webhook", note: "Slack, Mattermost…")
+            HStack {
+                Text("URL").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
+                // Shows the address in use (keychain, or settings.json from an earlier version). Every edit
+                // goes to the keychain and empties settings.json; clearing the field removes it everywhere.
+                SecureField("https://hooks.slack.com/…, kept in the keychain", text: Binding(get: { webhook }, set: { v in
+                    webhook = v
+                    model.settings.notifications.storeWebhook(v, store: { Keychain.set($0, account: Notifier.webhookAccount) },
+                                                              read: { Keychain.get(Notifier.webhookAccount) })
+                }))
+                .textFieldStyle(.roundedBorder)
+                .onAppear { webhook = Notifier.webhookURL(model.settings.notifications) }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 3)
+            if !model.settings.notifications.webhookURL.isEmpty {
+                Text("Saved by an earlier version in settings.json and still used. Edit it here to move it to the keychain; clear it to switch the webhook off.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.warn).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+            }
+            if let why = SecureURL.problem(Notifier.webhookURL(model.settings.notifications)) { problem(why) }
+            SectionLabel(title: "Send when")
+            Toggle("A card or drive is sealed", isOn: $model.settings.notifications.onSealed).toggleStyle(.checkbox).padding(.horizontal, 12)
+            Toggle("Something fails or stops", isOn: $model.settings.notifications.onFailure).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 3)
+            HStack {
+                Button("Send a test") {
+                    testResult = "Sending…"
+                    let s = model.settings.notifications
+                    Task { testResult = await Notifier.test(s) }
+                }
+                .buttonStyle(ConsoleButtonStyle(small: true))
+                Text(testResult).font(Theme.ui(11)).foregroundStyle(Theme.t2).lineLimit(2)
+            }
+            .padding(12)
+        }
+    }
+
+    func problem(_ text: String) -> some View {
+        Text(text).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+    }
+
+    func field(_ label: String, text: Binding<String>, prompt: String) -> some View {
+        HStack {
+            Text(label).font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
+            TextField("", text: text, prompt: Text(prompt)).textFieldStyle(.roundedBorder)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 3)
+    }
+}
+
+// MARK: Media tools
+
+struct MediaToolsSettings: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "Clip readers", note: "picture reports")
+            Text("What reads clips on this Mac for picture reports: stills, timecode, camera settings. A project chooses whether it makes picture reports.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+            ReadersList().padding(.horizontal, 12).padding(.top, 4)
+        }
+    }
+}
+
+// MARK: Tape
+
+struct TapeSettingsView: View {
+    @EnvironmentObject var app: OffloadModel
+    @EnvironmentObject var tape: TapeModel
+    @State private var cockpitToken = Keychain.get("cockpit-token") ?? ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "Drive")
+            Picker("", selection: Binding(get: { app.settings.tape.driver }, set: { app.settings.tape.driver = $0; tape.driverChanged() })) {
+                Text("LTFS (real drive)").tag("ltfs")
+                Text("Simulated library").tag("simulated")
+            }
+            .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12)
+            row("Device") { TextField("0", text: $app.settings.tape.drive).textFieldStyle(.roundedBorder) }
+            SectionLabel(title: "New tapes")
+            row("Name") { TextField("ARCLTO8_", text: $app.settings.tape.newTapePrefix).textFieldStyle(.roundedBorder) }
+            row("Generation") {
+                Picker("", selection: $app.settings.tape.generation) { ForEach([6, 7, 8, 9, 10], id: \.self) { Text("LTO-\($0)").tag($0) } }.labelsHidden()
+            }
+            row("Digits") { Stepper(app.settings.tape.padDigits == 0 ? "as written" : "\(app.settings.tape.padDigits)", value: $app.settings.tape.padDigits, in: 0...5) }
+            Text("Next new tape: \(tape.nextNewTapeName(0)). Usable capacity \(ByteCount.format(LTOGeneration.usable(app.settings.tape.generation))) (5 % kept for the LTFS index).")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
+            SectionLabel(title: "Cockpit bridge", note: "optional")
+            row("URL") { TextField("https://cockpit.local", text: $app.settings.tape.cockpitURL).textFieldStyle(.roundedBorder) }
+            row("Token") {
+                SecureField("kept in the keychain", text: $cockpitToken).textFieldStyle(.roundedBorder)
+                    .onChange(of: cockpitToken) { _, v in Keychain.set(v, account: "cockpit-token") }
+            }
+            if let p = tape.cockpitProblem {
+                Text(p).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("AlphaReplica asks Cockpit for compositions and reports what it archived. Cockpit never writes on this Mac. See docs/bridge.md.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
+            SectionLabel(title: "Archive only from", note: app.settings.tape.archiveRoots.isEmpty ? "any folder" : "\(app.settings.tape.archiveRoots.count) folder\(app.settings.tape.archiveRoots.count == 1 ? "" : "s")")
+            ForEach(app.settings.tape.archiveRoots, id: \.self) { r in
+                HStack {
+                    Text(r.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button { app.settings.tape.archiveRoots.removeAll { $0 == r } } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(Theme.t3)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 2)
+            }
+            Button("Add folder…") {
+                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.allowsMultipleSelection = true
+                p.message = "Folders this Mac may archive from (e.g. the RAID volumes)."
+                if p.runModal() == .OK {
+                    for u in p.urls where !app.settings.tape.archiveRoots.contains(u.path) { app.settings.tape.archiveRoots.append(u.path) }
+                }
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.vertical, 3)
+            Text(app.settings.tape.archiveRoots.isEmpty
+                 ? "Empty: any folder can be archived, as before, so the Cockpit bridge keeps working unchanged. Add the volumes you archive from and a composition can no longer make this Mac read anything else."
+                 : "A composition item or a dropped folder outside these folders is refused. Remove them all to archive from anywhere again.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
+            SectionLabel(title: "Catalogue export")
+            Text(app.settings.tape.exportFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+                .padding(.horizontal, 12).lineLimit(2).truncationMode(.middle)
+        }
+    }
+
+    func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack {
+            Text(label).foregroundStyle(Theme.t2).frame(width: 80, alignment: .leading)
+            content()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 3)
+    }
+}

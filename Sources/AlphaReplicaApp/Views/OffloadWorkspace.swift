@@ -275,7 +275,6 @@ struct CardIcon: View {
 struct DestinationsPane: View {
     @EnvironmentObject var model: OffloadModel
     let mode: SourceMode
-    @State private var tab = 0
     @State private var dropHover = false
     @State private var connecting = false
     @State private var browsing = false
@@ -283,9 +282,12 @@ struct DestinationsPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PaneHeader(tabs: ["Destinations", "Settings"], selected: $tab, note: "\(model.settings.destinations(for: mode).count)")
+            // OFFLOAD: the open project's settings. COPY: its own (it has no project). The rest is in Settings (⌘,).
+            let tab = Binding(get: { model.paneTab[mode] ?? 0 }, set: { model.paneTab[mode] = $0 })
+            PaneHeader(tabs: ["Destinations", mode == .offload ? "Project" : "Settings"], selected: tab,
+                       note: tab.wrappedValue == 0 ? "\(model.settings.destinations(for: mode).count)" : "")
             ScrollView {
-                if tab == 0 { destinations } else { SettingsPanel(mode: mode) }
+                if tab.wrappedValue == 0 { destinations } else { SettingsPanel(mode: mode) }
             }
         }
         .background(Theme.b2)
@@ -335,7 +337,7 @@ struct DestinationsPane: View {
             SectionLabel(title: mode == .offload ? "Folder for shoot cards" : "Folder for copies")
             Text(model.templatePreview(mode)).font(Theme.mono(11)).foregroundStyle(Theme.t2)
                 .padding(.horizontal, 12).lineLimit(2).truncationMode(.middle)
-            Text("Change it under Settings.").font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 3)
+            Text(mode == .offload ? "Change it under Project." : "Change it under Settings.").font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 3)
         }
     }
 }
@@ -542,15 +544,18 @@ struct SettingsPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(mode == .offload ? "These settings belong to the project \(model.settings.project.name)."
-                                  : "COPY has no project: these settings are your preferences.")
-                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 10).fixedSize(horizontal: false, vertical: true)
-            if mode == .copy {
-                SectionLabel(title: "Operator")
-                TextField("", text: $model.settings.preferences.operatorName, prompt: Text("Signs copies and tapes"))
-                    .textFieldStyle(.plain).font(Theme.ui(11.5))
-                    .padding(8).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
-                    .padding(.horizontal, 12)
+            if mode == .offload {
+                projectSection
+            } else {
+                Text("COPY has no project: these settings are COPY's, on this Mac.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 10).fixedSize(horizontal: false, vertical: true)
+                let signer = model.settings.preferences.operatorName
+                HStack(spacing: 8) {
+                    Text(signer.isEmpty ? "No operator signs COPY's certificates yet." : "Signed by \(signer).")
+                        .font(Theme.ui(11)).foregroundStyle(signer.isEmpty ? Theme.warn : Theme.t2)
+                    SettingsButton(title: "Change…", tab: .general).buttonStyle(ConsoleButtonStyle(small: true))
+                }
+                .padding(.horizontal, 12).padding(.top, 6)
             }
             SectionLabel(title: mode == .offload ? "Folder for shoot cards" : "Folder for copies")
             TextField("", text: templateBinding)
@@ -607,14 +612,75 @@ struct SettingsPanel: View {
             if mode == .offload {
                 Toggle("Picture report: 3 stills and clip details", isOn: preset.pictureReport).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
                     .help(ClipAnalyzer.ffprobe == nil ? "Install ffmpeg (brew install ffmpeg) to read MXF and most pro formats; without it only QuickTime-readable clips get stills." : "Uses ffprobe/ffmpeg found on this Mac")
-                ReadersList().padding(.leading, 20)
+                HStack(spacing: 8) {
+                    Text(ClipAnalyzer.ffprobe == nil ? "ffmpeg is not installed: only QuickTime-readable clips get stills." : "What reads clips on this Mac:")
+                        .font(Theme.ui(10.5)).foregroundStyle(ClipAnalyzer.ffprobe == nil ? Theme.warn : Theme.t3).fixedSize(horizontal: false, vertical: true)
+                    SettingsButton(title: "Media tools…", tab: .media).buttonStyle(ConsoleButtonStyle(small: true))
+                }
+                .padding(.leading, 32).padding(.trailing, 12).padding(.vertical, 2)
                 Toggle("Eject the card once it is sealed", isOn: preset.ejectWhenSealed).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+                projectFile
             }
-            CloudSettings()
-            UpdateSettingsView()
+            Text("Notifications, cloud accounts, tape drive, updates: AlphaReplica › Settings… (⌘,)")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 14).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 16)
         }
         .font(Theme.ui(11.5))
+    }
+
+    /// Name, shoot day, DIT, card numbering and night shoots: what "Edit project…" used to hold.
+    var projectSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "Project", note: "OFFLOAD")
+            row("Name") { field($model.settings.project.name, "FEATURE_2027") }
+            row("Shoot day") { field($model.settings.project.shootDay, "DAY01") }
+            row("DIT") { field($model.settings.project.operatorName, "Signs this project's certificates") }
+            row("Camera") { field($model.settings.project.cameraLetter, "A") }
+            row("Next card") {
+                Stepper("\(model.settings.project.cameraLetter)\(String(format: "%03d", model.settings.project.nextCounter))",
+                        value: $model.settings.project.nextCounter, in: 1...999).font(Theme.mono(11.5))
+            }
+            hint("For cards that carry no name of their own.")
+            row("New day at") {
+                Stepper(String(format: "%02d:00", model.settings.preset.dayRolloverHour), value: $model.settings.preset.dayRolloverHour, in: 0...12)
+                    .font(Theme.mono(11.5))
+            }
+            hint("Cards copied before this hour count for the day before (night shoots).")
+        }
+    }
+
+    /// Where the project is saved, and the way to it.
+    var projectFile: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionLabel(title: "Project file")
+            let file = model.settingsFolder.flatMap { AppSettings.projectURL(model.settings.currentProject.id, in: $0) }
+            Text(file?.lastPathComponent ?? "Not saved yet")
+                .font(Theme.mono(11)).foregroundStyle(Theme.t2).padding(.horizontal, 12).lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 8) {
+                Button("Show in Finder") { model.showProjectInFinder() }
+                Button("Export…") { ProjectPanels.export(model) }
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 6)
+        }
+    }
+
+    func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack {
+            Text(label).font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 72, alignment: .leading)
+            content()
+        }
+        .padding(.horizontal, 12).padding(.vertical, 2)
+    }
+
+    func hint(_ text: String) -> some View {
+        Text(text).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.leading, 96).padding(.trailing, 12).padding(.bottom, 2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    func field(_ text: Binding<String>, _ prompt: String) -> some View {
+        TextField("", text: text, prompt: Text(prompt))
+            .textFieldStyle(.plain).font(Theme.ui(11.5))
+            .padding(6).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
     }
 
     func hint(_ a: HashAlgorithm) -> String {

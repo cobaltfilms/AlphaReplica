@@ -197,7 +197,8 @@ struct Preferences: Codable, Equatable {
     }
 }
 
-/// A shoot, for OFFLOAD only: one file per project in `Projects/`. COPY and TAPE need none.
+/// A shoot, for OFFLOAD only: one `<name>.arproj` file per project in `Projects/` (ProjectFiles.swift).
+/// COPY and TAPE need none.
 struct Project: Codable, Equatable, Identifiable {
     var id = UUID()
     var info = ProjectInfo(name: "Project", shootDay: "DAY01", operatorName: "", cameraLetter: "A", nextCounter: 1)
@@ -229,11 +230,13 @@ struct ProjectSummary: Identifiable, Equatable {
     let name: String
     let shootDay: String
     let modified: Date
+    /// Its .arproj file; nil for the open project before it was first saved.
+    var file: URL? = nil
 }
 
 /// Everything the app works with: the preferences, the destinations every workspace shares, and the
 /// project OFFLOAD has open. Saved as three kinds of files in Application Support/AlphaReplica —
-/// `preferences.json`, `destinations.json` and `Projects/<id>.json` — each only when it changed.
+/// `preferences.json`, `destinations.json` and `Projects/<name>.arproj` — each only when it changed.
 /// `project`, `preset`, `rules`… keep the names the app used when all of it was one settings.json.
 struct AppSettings: Equatable {
     var preferences = Preferences()
@@ -299,7 +302,8 @@ struct AppSettings: Equatable {
     static func preferencesURL(in f: URL) -> URL { f.appendingPathComponent("preferences.json") }
     static func destinationsURL(in f: URL) -> URL { f.appendingPathComponent("destinations.json") }
     static func projectsFolder(in f: URL) -> URL { f.appendingPathComponent("Projects", isDirectory: true) }
-    static func projectURL(_ id: UUID, in f: URL) -> URL { projectsFolder(in: f).appendingPathComponent("\(id.uuidString).json") }
+    /// The file of project `id` in the settings folder `f`, if it has one.
+    static func projectURL(_ id: UUID, in f: URL) -> URL? { ProjectStore.file(for: id, in: projectsFolder(in: f)) }
     /// The single file of versions before projects; renamed once its content is in the new files.
     static func legacyURL(in f: URL) -> URL { f.appendingPathComponent("settings.json") }
     static func legacyKeptURL(in f: URL) -> URL { f.appendingPathComponent("settings.before-projects.json") }
@@ -316,9 +320,10 @@ struct AppSettings: Equatable {
         var s = AppSettings()
         if let p: Preferences = read(preferencesURL(in: folder)) { s.preferences = p }
         if let d: [DestinationConfig] = read(destinationsURL(in: folder)) { s.destinations = d }
+        ProjectStore.migrateJSON(in: projectsFolder(in: folder), destinations: s.destinations)
         let projects = projectList(in: folder)
         let id = s.preferences.currentProjectID.flatMap { id in projects.contains { $0.id == id } ? id : nil } ?? projects.first?.id
-        if let id, let p: Project = read(projectURL(id, in: folder)) {
+        if let p = projects.first(where: { $0.id == id })?.file.flatMap(ProjectFile.read)?.project {
             s.currentProject = p
         } else {
             // A first launch, or no project left: one, offloading to every destination there is.
@@ -384,28 +389,22 @@ struct AppSettings: Equatable {
     }
 
     /// Writes what changed since `previous` (everything when nil). False if a file could not be written.
+    /// The open project's file also carries a copy of its destinations, so it is written again when they change.
     @discardableResult
     func save(to folder: URL = folder, previous: AppSettings?) -> Bool {
         var ok = true
         if previous?.preferences != preferences { ok = Self.write(preferences, to: Self.preferencesURL(in: folder)) && ok }
         if previous?.destinations != destinations { ok = Self.write(destinations, to: Self.destinationsURL(in: folder)) && ok }
-        if previous?.currentProject != currentProject { ok = Self.write(currentProject, to: Self.projectURL(currentProject.id, in: folder)) && ok }
+        if previous?.currentProject != currentProject || previous?.destinations(for: .offload) != destinations(for: .offload) {
+            ok = ProjectStore.save(currentProject, destinations: destinations(for: .offload), in: Self.projectsFolder(in: folder)) != nil && ok
+        }
         return ok
     }
 
     /// Every project in `folder`, the most recently changed first. Files that cannot be read are left alone.
-    static func projectList(in folder: URL) -> [ProjectSummary] {
-        let dir = projectsFolder(in: folder)
-        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        return files.filter { $0.pathExtension == "json" }.compactMap { u -> ProjectSummary? in
-            guard let d = try? Data(contentsOf: u), let p = try? JSONDecoder().decode(Project.self, from: d) else { return nil }
-            let m = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return ProjectSummary(id: p.id, name: p.info.name, shootDay: p.info.shootDay, modified: m)
-        }
-        .sorted { $0.modified > $1.modified }
-    }
+    static func projectList(in folder: URL) -> [ProjectSummary] { ProjectStore.list(in: projectsFolder(in: folder)) }
 
-    static func readProject(_ id: UUID, in folder: URL) -> Project? { read(projectURL(id, in: folder)) }
+    static func readProject(_ id: UUID, in folder: URL) -> Project? { projectURL(id, in: folder).flatMap(ProjectFile.read)?.project }
 
     static func write<T: Encodable>(_ value: T, to url: URL) -> Bool {
         let e = JSONEncoder()

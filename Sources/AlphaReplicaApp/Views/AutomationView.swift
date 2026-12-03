@@ -1,16 +1,11 @@
 import SwiftUI
-import ServiceManagement
 import ReplicaKit
 
-/// Watch rules, notifications and running in the background.
+/// Watch rules. Notifications and running in the background are in Settings (⌘,).
 struct AutomationView: View {
     @EnvironmentObject var model: OffloadModel
     @State private var tab = 0
     @State private var editing: WatchRule?
-    @State private var testResult = ""
-    @State private var ntfyToken = Keychain.get("ntfy-token") ?? ""
-    /// The webhook address is a secret (whoever has it can post): kept in the keychain.
-    @State private var webhook = ""
 
     var body: some View {
         HStack(spacing: 1) {
@@ -38,92 +33,30 @@ struct AutomationView: View {
                         }
                         .buttonStyle(ConsoleButtonStyle(small: true))
                         .padding(14)
+                        HStack(spacing: 8) {
+                            Text(notificationSummary).font(Theme.ui(11)).foregroundStyle(Theme.t3)
+                            SettingsButton(title: "Notifications…", tab: .notifications).buttonStyle(ConsoleButtonStyle(small: true))
+                            SettingsButton(title: "In the background…", tab: .general).buttonStyle(ConsoleButtonStyle(small: true))
+                        }
+                        .padding(.horizontal, 14)
                     }
                 }
             }
             .frame(maxWidth: .infinity)
-            .background(Theme.b2)
-
-            VStack(spacing: 0) {
-                PaneHeader(tabs: ["Notifications"], selected: .constant(0))
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        SectionLabel(title: "ntfy", note: "phone push, self-hostable")
-                        field("Server", text: $model.settings.notifications.ntfyServer, prompt: "https://ntfy.sh")
-                        if let why = SecureURL.problem(model.settings.notifications.ntfyServer, defaultScheme: "https") { problem(why) }
-                        field("Topic", text: $model.settings.notifications.ntfyTopic, prompt: "cobalt-dit")
-                        HStack {
-                            Text("Token").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
-                            SecureField("optional, kept in the keychain", text: $ntfyToken)
-                                .textFieldStyle(.roundedBorder)
-                                .onSubmit { Keychain.set(ntfyToken, account: "ntfy-token") }
-                                .onChange(of: ntfyToken) { v in Keychain.set(v, account: "ntfy-token") }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 3)
-                        SectionLabel(title: "Webhook", note: "Slack, Mattermost…")
-                        HStack {
-                            Text("URL").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
-                            // Shows the address in use (keychain, or settings.json from an earlier version). Every edit
-                            // goes to the keychain and empties settings.json; clearing the field removes it everywhere.
-                            SecureField("https://hooks.slack.com/…, kept in the keychain", text: Binding(get: { webhook }, set: { v in
-                                webhook = v
-                                model.settings.notifications.storeWebhook(v, store: { Keychain.set($0, account: Notifier.webhookAccount) },
-                                                                          read: { Keychain.get(Notifier.webhookAccount) })
-                            }))
-                            .textFieldStyle(.roundedBorder)
-                            .onAppear { webhook = Notifier.webhookURL(model.settings.notifications) }
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 3)
-                        if !model.settings.notifications.webhookURL.isEmpty {
-                            Text("Saved by an earlier version in settings.json and still used. Edit it here to move it to the keychain; clear it to switch the webhook off.")
-                                .font(Theme.ui(10.5)).foregroundStyle(Theme.warn).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let why = SecureURL.problem(Notifier.webhookURL(model.settings.notifications)) { problem(why) }
-                        SectionLabel(title: "Send when")
-                        Toggle("A card or drive is sealed", isOn: $model.settings.notifications.onSealed).toggleStyle(.checkbox).padding(.horizontal, 12)
-                        Toggle("Something fails or stops", isOn: $model.settings.notifications.onFailure).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 3)
-                        HStack {
-                            Button("Send a test") {
-                                testResult = "Sending…"
-                                let s = model.settings.notifications
-                                Task { testResult = await Notifier.test(s) }
-                            }
-                            .buttonStyle(ConsoleButtonStyle(small: true))
-                            Text(testResult).font(Theme.ui(11)).foregroundStyle(Theme.t2).lineLimit(2)
-                        }
-                        .padding(12)
-
-                        SectionLabel(title: "In the background")
-                        Toggle("Keep watching from the menu bar when the window is closed", isOn: $model.settings.keepRunningInMenuBar)
-                            .toggleStyle(.checkbox).padding(.horizontal, 12)
-                        Toggle("Open at login", isOn: Binding(get: { SMAppService.mainApp.status == .enabled }, set: { on in
-                            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
-                            catch { model.lastError = "Open at login needs the bundled app (scripts/make-app.sh): \(error.localizedDescription)" }
-                        }))
-                        .toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 3)
-                        Spacer(minLength: 20)
-                    }
-                    .font(Theme.ui(11.5))
-                }
-            }
-            .frame(width: 380)
             .background(Theme.b2)
         }
         .background(Theme.line)
         .sheet(item: $editing) { r in RuleEditor(rule: r).environmentObject(model) }
     }
 
-    func problem(_ text: String) -> some View {
-        Text(text).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+    /// Where a rule's notifications go, in a few words.
+    var notificationSummary: String {
+        let n = model.settings.notifications
+        let phone = n.ntfyTopic.isEmpty ? "" : ", ntfy “\(n.ntfyTopic)”"
+        let bg = model.settings.keepRunningInMenuBar ? "rules keep running from the menu bar" : "rules stop when the window closes"
+        return "Notifications on this Mac\(phone) · \(bg)."
     }
 
-    func field(_ label: String, text: Binding<String>, prompt: String) -> some View {
-        HStack {
-            Text(label).font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
-            TextField("", text: text, prompt: Text(prompt)).textFieldStyle(.roundedBorder)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 3)
-    }
 }
 
 struct RuleRow: View {

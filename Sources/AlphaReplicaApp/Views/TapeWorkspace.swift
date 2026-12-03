@@ -264,20 +264,19 @@ struct PlanView: View {
     }
 }
 
-// MARK: - Drive and settings
+// MARK: - Drive (its settings are in Settings › Tape)
 
 struct DrivePane: View {
     @EnvironmentObject var app: OffloadModel
     @EnvironmentObject var tape: TapeModel
     @State private var tab = 0
     @State private var flashing: TapeHardware?
-    @State private var cockpitToken = Keychain.get("cockpit-token") ?? ""
 
     var body: some View {
         VStack(spacing: 0) {
-            PaneHeader(tabs: ["Drive", "Maintenance", "Settings"], selected: $tab)
+            PaneHeader(tabs: ["Drive", "Maintenance"], selected: $tab)
             ScrollView {
-                if tab == 0 { drive } else if tab == 1 { maintenance } else { settings }
+                if tab == 0 { drive } else { maintenance }
             }
         }
         .background(Theme.b2)
@@ -300,7 +299,12 @@ struct DrivePane: View {
                 }
                 .padding(.horizontal, 12).padding(.top, 8)
             }
-            Button("Check the drive") { tape.refreshDrive() }.buttonStyle(ConsoleButtonStyle(small: true)).padding(12)
+            HStack(spacing: 8) {
+                Button("Check the drive") { tape.refreshDrive() }
+                // Drive, tape names, Cockpit, archive folders: this Mac's, so in Settings › Tape.
+                SettingsButton(title: "Tape settings…", tab: .tape)
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(12)
 
             SectionLabel(title: "Preflight")
             ForEach(tape.preflight, id: \.title) { c in
@@ -422,71 +426,6 @@ struct DrivePane: View {
         .padding(.horizontal, 12).padding(.vertical, 4)
     }
 
-    var settings: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(title: "Drive")
-            Picker("", selection: Binding(get: { app.settings.tape.driver }, set: { app.settings.tape.driver = $0; tape.driverChanged() })) {
-                Text("LTFS (real drive)").tag("ltfs")
-                Text("Simulated library").tag("simulated")
-            }
-            .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12)
-            row("Device") { TextField("0", text: $app.settings.tape.drive).textFieldStyle(.roundedBorder) }
-            SectionLabel(title: "New tapes")
-            row("Name") { TextField("ARCLTO8_", text: $app.settings.tape.newTapePrefix).textFieldStyle(.roundedBorder) }
-            row("Generation") {
-                Picker("", selection: $app.settings.tape.generation) { ForEach([6, 7, 8, 9, 10], id: \.self) { Text("LTO-\($0)").tag($0) } }.labelsHidden()
-            }
-            row("Digits") { Stepper(app.settings.tape.padDigits == 0 ? "as written" : "\(app.settings.tape.padDigits)", value: $app.settings.tape.padDigits, in: 0...5) }
-            Text("Next new tape: \(tape.nextNewTapeName(0)). Usable capacity \(ByteCount.format(LTOGeneration.usable(app.settings.tape.generation))) (5 % kept for the LTFS index).")
-                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
-            SectionLabel(title: "Cockpit bridge", note: "optional")
-            row("URL") { TextField("https://cockpit.local", text: $app.settings.tape.cockpitURL).textFieldStyle(.roundedBorder) }
-            row("Token") {
-                SecureField("kept in the keychain", text: $cockpitToken).textFieldStyle(.roundedBorder)
-                    .onChange(of: cockpitToken) { v in Keychain.set(v, account: "cockpit-token") }
-            }
-            if let p = tape.cockpitProblem {
-                Text(p).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
-            }
-            Text("AlphaReplica asks Cockpit for compositions and reports what it archived. Cockpit never writes on this Mac. See docs/bridge.md.")
-                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
-            SectionLabel(title: "Archive only from", note: app.settings.tape.archiveRoots.isEmpty ? "any folder" : "\(app.settings.tape.archiveRoots.count) folder\(app.settings.tape.archiveRoots.count == 1 ? "" : "s")")
-            ForEach(app.settings.tape.archiveRoots, id: \.self) { r in
-                HStack {
-                    Text(r.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button { app.settings.tape.archiveRoots.removeAll { $0 == r } } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).foregroundStyle(Theme.t3)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 2)
-            }
-            Button("Add folder…") {
-                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.allowsMultipleSelection = true
-                p.message = "Folders this Mac may archive from (e.g. the RAID volumes)."
-                if p.runModal() == .OK {
-                    for u in p.urls where !app.settings.tape.archiveRoots.contains(u.path) { app.settings.tape.archiveRoots.append(u.path) }
-                }
-            }
-            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.vertical, 3)
-            Text(app.settings.tape.archiveRoots.isEmpty
-                 ? "Empty: any folder can be archived, as before, so the Cockpit bridge keeps working unchanged. Add the volumes you archive from and a composition can no longer make this Mac read anything else."
-                 : "A composition item or a dropped folder outside these folders is refused. Remove them all to archive from anywhere again.")
-                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
-            SectionLabel(title: "Catalogue export")
-            Text(app.settings.tape.exportFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
-                .padding(.horizontal, 12).lineLimit(2).truncationMode(.middle)
-            Spacer(minLength: 16)
-        }
-        .font(Theme.ui(11.5))
-    }
-
-    func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
-        HStack {
-            Text(label).foregroundStyle(Theme.t2).frame(width: 80, alignment: .leading)
-            content()
-        }
-        .padding(.horizontal, 12).padding(.vertical, 3)
-    }
 }
 
 

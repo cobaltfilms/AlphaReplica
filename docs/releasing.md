@@ -3,7 +3,7 @@
 ## What the app does
 
 AlphaReplica checks for updates at launch and then every hour (it asks at most every 6 hours),
-also while it keeps watching from the menu bar. *Settings › Updates* turns the automatic check off,
+also while it keeps watching from the menu bar. *Settings (⌘,) › Updates* turns the automatic check off,
 chooses the channel (Stable / Beta) and checks now; the app menu has *Check for Updates…*.
 
 - **Where:** `https://raw.githubusercontent.com/cobaltfilms/AlphaReplica/main/appcast.json`

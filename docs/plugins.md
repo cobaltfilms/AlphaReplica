@@ -20,7 +20,8 @@ Two kinds, tried in this order for a clip's extension:
 
 ## RAW tools (installing them)
 
-The picture-report settings list which tools and plugins were found; **RAW tools…** opens a window
+*Settings (⌘,) › Media Tools* lists which tools and plugins were found (a project's *Media tools…*
+button, beside *Picture report*, leads there); **RAW tools…** opens a window
 with one card per camera maker: what is installed, the vendor's download page, and **Test with a
 clip…**, which shows the still, what AlphaReplica reads and every value the tool reported (to check
 the names an adapter reads; *Copy as text* gives it all).

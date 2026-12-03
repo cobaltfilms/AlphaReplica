@@ -21,12 +21,13 @@ enum Snapshot {
         return CGSize(width: 1440, height: 880)
     }
 
-    static func run(to url: URL, workspace: Workspace, size: CGSize) {
+    static func run(to url: URL, workspace: Workspace, size: CGSize, pane: Int? = nil) {
         Notifier.offline = true
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let model = demoModel()
+        if let pane, let mode = workspace.mode { model.paneTab[mode] = pane }
         let tape = demoTape(model)
         let host = NSHostingView(rootView: RootView(workspace: workspace).environmentObject(model).environmentObject(tape)
             .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
@@ -153,6 +154,28 @@ enum Snapshot {
     }
 
     /// RAW tools as they are on this Mac (what is installed, strays in the Plugins folder).
+    /// `--snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates]`: one tab of
+    /// Settings (⌘,), at the window's size, with the demo data.
+    static func renderSettings(to url: URL, tab: SettingsTab) {
+        Notifier.offline = true
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        let model = demoModel()
+        let host = NSHostingView(rootView: SettingsPage(tab: tab).frame(width: 560, height: 560)
+            .environmentObject(model).environmentObject(demoTape(model))
+            .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
+        host.frame = CGRect(x: 0, y: 0, width: 560, height: 560)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        print(url.path)
+    }
+
     static func renderMediaTools(to url: URL) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
@@ -184,7 +207,10 @@ enum Snapshot {
                               cloud: CloudDestination(remote: "wasabi", path: "cobalt-rushes/PEX", transfers: 8, bandwidthLimit: "40M")),
         ]
         s.currentProject.destinationIDs = s.destinations.map(\.id)
-        let m = OffloadModel(settings: s, persist: false, journal: nil)
+        // Saved in the demo's own folder, so the project pane shows its file.
+        let settingsFolder = tmp.appendingPathComponent("settings", isDirectory: true)
+        s.save(to: settingsFolder, previous: nil)
+        let m = OffloadModel(settings: s, persist: false, settingsFolder: settingsFolder, journal: nil)
         let ids = s.destinations.map(\.id)
         let cloudID = ids[3]
 

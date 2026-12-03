@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import ReplicaEngine
 import ReplicaHash
 import ReplicaKit
@@ -45,6 +46,41 @@ struct RootView: View {
         .alert("AlphaReplica", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("OK") { model.lastError = nil }
         } message: { Text(model.lastError ?? "") }
+        .alert("Replace \(model.projectImport?.existingName ?? "the project")?",
+               isPresented: Binding(get: { model.projectImport != nil }, set: { if !$0 { model.projectImport = nil } }),
+               presenting: model.projectImport) { i in
+            Button("Replace") { model.resolveProjectImport(i, replace: true) }
+            Button("Keep Both") { model.resolveProjectImport(i, replace: false) }
+            Button("Cancel", role: .cancel) {}
+        } message: { i in
+            Text("“\(i.fileName)” is \(i.existingName), a project this Mac already has, saved differently. Replace takes the file's shoot day, card numbering, template, checksums and destinations. Keep Both adds it as a second project with the same name.")
+        }
+        .sheet(isPresented: $model.showingNewProject) { NewProjectSheet().environmentObject(model) }
+    }
+}
+
+/// The open and save panels for project files (File menu, project menu, project pane).
+@MainActor
+enum ProjectPanels {
+    /// Declared by the app bundle; a plain `swift run` falls back to the extension.
+    static var contentType: UTType {
+        UTType(ProjectFile.typeIdentifier) ?? UTType(filenameExtension: ProjectFile.fileExtension) ?? .json
+    }
+
+    static func open(_ model: OffloadModel) {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [contentType]
+        p.canChooseDirectories = false
+        p.message = "Open a project. One from another Mac is added to your projects, with its destinations."
+        if p.runModal() == .OK, let u = p.url { model.openProjectFile(u) }
+    }
+
+    static func export(_ model: OffloadModel) {
+        let p = NSSavePanel()
+        p.allowedContentTypes = [contentType]
+        p.nameFieldStringValue = ProjectStore.baseName(for: model.settings.project.name) + "." + ProjectFile.fileExtension
+        p.message = "A copy of \(model.settings.project.name) and its destinations, to open on another Mac. No password is in it."
+        if p.runModal() == .OK, let u = p.url { model.exportProject(to: u) }
     }
 }
 
@@ -181,11 +217,9 @@ struct StatusBar: View {
     }
 }
 
-/// The project OFFLOAD works for: switch, edit, start a new one.
+/// The project OFFLOAD works for: switch, its settings, a new one, its file.
 struct ProjectMenu: View {
     @EnvironmentObject var model: OffloadModel
-    @State private var editing = false
-    @State private var creating = false
 
     var body: some View {
         Menu {
@@ -197,17 +231,17 @@ struct ProjectMenu: View {
                 .disabled(p.id != current && !model.canSwitchProject)
             }
             Divider()
-            Button("Edit \(model.settings.project.name)…") { editing = true }
-            Button("New project…") { creating = true }.disabled(!model.canSwitchProject)
+            Button("\(model.settings.project.name) Settings") { model.paneTab[.offload] = 1 }
+            Button("New Project…") { model.showingNewProject = true }.disabled(!model.canSwitchProject)
+            Button("Open Project…") { ProjectPanels.open(model) }
             Divider()
-            Button("Show projects in Finder") { model.showProjectsFolder() }
+            Button("Show in Finder") { model.showProjectInFinder() }
+            Button("Export \(model.settings.project.name)…") { ProjectPanels.export(model) }
         } label: {
             Text(model.settings.project.name).font(Theme.ui(13, .semibold))
         }
         .menuStyle(.borderlessButton).fixedSize()
-        .help(model.canSwitchProject ? "Project: switch, edit, new" : "Cards are being copied for this project: another one can be opened once they are done")
-        .popover(isPresented: $editing, arrowEdge: .bottom) { ProjectEditor().environmentObject(model) }
-        .sheet(isPresented: $creating) { NewProjectSheet().environmentObject(model) }
+        .help(model.canSwitchProject ? "Project: switch, settings, new, open" : "Cards are being copied for this project: another one can be opened once they are done")
     }
 }
 
@@ -239,22 +273,5 @@ struct NewProjectSheet: View {
         }
         .padding(20)
         .frame(width: 460)
-    }
-}
-
-struct ProjectEditor: View {
-    @EnvironmentObject var model: OffloadModel
-    var body: some View {
-        Form {
-            TextField("Project", text: $model.settings.project.name)
-            TextField("Shoot day", text: $model.settings.project.shootDay)
-            TextField("Operator (DIT)", text: $model.settings.project.operatorName)
-            TextField("Camera letter for unnamed cards", text: $model.settings.project.cameraLetter)
-            Stepper("Next card number: \(model.settings.project.nextCounter)", value: $model.settings.project.nextCounter, in: 1...999)
-            Stepper("New shoot day starts at \(model.settings.preset.dayRolloverHour):00", value: $model.settings.preset.dayRolloverHour, in: 0...12)
-        }
-        .formStyle(.grouped)
-        .frame(width: 340)
-        .padding(4)
     }
 }

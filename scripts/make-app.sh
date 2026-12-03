@@ -69,6 +69,23 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHumanReadableCopyright</key><string>GPL-3.0 · Cobalt Films</string>
   <key>NSRemovableVolumesUsageDescription</key><string>AlphaReplica reads camera cards and drives to copy and verify them.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>AlphaReplica copies to and verifies network shares.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array><dict>
+    <key>CFBundleTypeName</key><string>AlphaReplica Project</string>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>LSHandlerRank</key><string>Owner</string>
+    <key>CFBundleTypeIconSystemGenerated</key><integer>1</integer>
+    <key>LSItemContentTypes</key><array><string>be.cobaltfilms.alphareplica.project</string></array>
+  </dict></array>
+  <key>UTExportedTypeDeclarations</key>
+  <array><dict>
+    <key>UTTypeIdentifier</key><string>be.cobaltfilms.alphareplica.project</string>
+    <key>UTTypeDescription</key><string>AlphaReplica Project</string>
+    <key>UTTypeConformsTo</key><array><string>public.json</string></array>
+    <key>UTTypeTagSpecification</key><dict>
+      <key>public.filename-extension</key><array><string>arproj</string></array>
+    </dict>
+  </dict></array>
 </dict></plist>
 PLIST
 

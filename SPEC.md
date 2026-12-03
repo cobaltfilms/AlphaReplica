@@ -374,10 +374,25 @@ Not every use needs a project: only OFFLOAD has one.
     COPY and TAPE, the open project;
   - `destinations.json` — **one list shared by every workspace and project** (RAID, NAS, shuttles,
     clouds; tape later);
-  - `Projects/<id>.json` — one per shoot: name, shoot day and night-shoot hour, DIT, camera letter and
+  - `Projects/<name>.arproj` — one per shoot (0.2.x's `<id>.json` files are renamed once): name, shoot day and night-shoot hour, DIT, camera letter and
     card counter, folder template, checksums, verification, certificate, picture report, eject, and
     **the destinations it uses, chosen by the project** from the shared list.
-- **OFFLOAD** has a project menu (switch, edit, new — empty or like the open one, Show in Finder).
+- **Project files** (Paul, 2026-12-03): `<name>.arproj`, JSON, renamed with the project ("HARBOUR 2"
+  beside another HARBOUR); the id inside says which project it is. The file also carries a copy of the
+  destinations the project uses (never a password), read only when it is opened on another Mac: there
+  each one is matched by id, else by folder (or cloud folder), else added. Double-click a .arproj or
+  File › Open Project…: one of this Mac's opens; one from elsewhere is added to the projects; the same
+  project saved differently asks *Replace* or *Keep Both* (a second project, same name, same folders).
+  File › Export Project… writes a copy anywhere. One window (`Window`, not `WindowGroup`, which opened
+  a window per file).
+- **Two kinds of settings** (Paul, 2026-12-03): OFFLOAD's right-hand pane, tab *Project*, holds the
+  open project's (name, day, DIT, card numbering, night-shoot hour, template, checksums, verification,
+  certificate, picture report, eject, its file); COPY's pane its own (template, checksums,
+  verification, certificate). *AlphaReplica › Settings… (⌘,)* holds this Mac's: General (operator
+  who signs COPY and TAPE, projects and reports folders, menu bar, open at login), Notifications,
+  Cloud, Media Tools, Tape, Updates — nothing there changes how a project's cards are copied or named.
+- **OFFLOAD** has a project menu (switch, its settings, new — empty or like the open one, open a file,
+  Show in Finder, export).
   Another project cannot be opened while cards are being copied for this one; cards waiting are
   relinked to the new project's destinations. Each transfer keeps the project and preset it started
   with (certificate, history, eject). Removing a destination in OFFLOAD removes it from the project;
@@ -389,7 +404,7 @@ Not every use needs a project: only OFFLOAD has one.
   as `settings.before-projects.json` — without any SMB password, which goes to the keychain. An
   older AlphaReplica opened afterwards finds no settings.json and starts empty; the new files are
   untouched by it.
-- **Still to do, in this order**: (2) a Settings window (⌘,), export/import of a single
+- **Still to do, in this order**: (2) ~~a Settings window (⌘,)~~ (done 2026-12-03), export/import of a single
   `.alphareplica` file (no passwords; cloud accounts by name or encrypted with a chosen password),
   import with a preview of what changes, dated automatic backups (last 30) with "Revert to…", and
   the origin of each setting shown ("Project X" / "Preferences"); (3) automation split: card rules

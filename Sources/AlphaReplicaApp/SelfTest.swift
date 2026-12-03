@@ -202,6 +202,99 @@ enum SelfTest {
         m.removeFromProject(m.settings.destinations(for: .offload)[0])
         ok = check(m.settings.destinations(for: .offload).isEmpty && m.settings.destinations.count == 2 && m.sources.first?.targets.isEmpty == true,
                    "removing a destination from a project keeps it for COPY") && ok
+        ok = check(projectFiles(m, folder: folder, tmp: tmp, check: check), "project files") && ok
+        return ok
+    }
+
+    /// `.arproj` files: named after the project and renamed with it, a copy of its destinations inside,
+    /// 0.2.x's `<id>.json` migrated, and a file from another Mac imported with its destinations.
+    static func projectFiles(_ m: OffloadModel, folder: URL, tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fm = FileManager.default
+        let dir = AppSettings.projectsFolder(in: folder)
+        func names(_ d: URL) -> Set<String> { Set(ProjectStore.files(in: d).map(\.lastPathComponent)) }
+        let first = m.settings.currentProject.id
+        ok = check(names(dir) == ["FIRST.arproj", "SECOND.arproj"]
+                   && (try? fm.contentsOfDirectory(atPath: dir.path))?.contains { $0.hasSuffix(".json") } == false,
+                   "each project is saved as <name>.arproj (\(names(dir).sorted()))") && ok
+        m.settings.project.name = "FIRST/B: day"
+        ok = check(names(dir) == ["FIRST-B- day.arproj", "SECOND.arproj"], "renaming the project renames its file (\(names(dir).sorted()))") && ok
+        m.settings.project.name = "SECOND"
+        ok = check(names(dir) == ["SECOND 2.arproj", "SECOND.arproj"] && m.projectList().count == 2,
+                   "a second project of the same name gets its own file (\(names(dir).sorted()))") && ok
+        m.settings.project.name = "FIRST"
+        ok = check(names(dir) == ["FIRST.arproj", "SECOND.arproj"], "and gets its name back") && ok
+        ok = check(ProjectStore.baseName(for: " .hidden ") == "hidden" && ProjectStore.baseName(for: "") == "Project"
+                   && ProjectStore.baseName(for: "A\u{0}B") == "AB" && ProjectStore.baseName(for: String(repeating: "x", count: 200)).count == 80,
+                   "file names are never hidden, empty or endless") && ok
+
+        // The file carries the destinations the project uses.
+        let raid = m.settings.destinations.first { $0.path.hasSuffix("P_RAID") }!
+        m.addToProject(raid)
+        let nas2 = tmp.appendingPathComponent("P_NAS2")
+        try? fm.createDirectory(at: nas2, withIntermediateDirectories: true)
+        m.addDestination(nas2, kind: .nas)
+        let saved = AppSettings.projectURL(first, in: folder).flatMap(ProjectFile.read)
+        ok = check(saved?.destinations.map(\.path) == [raid.path, nas2.path] && saved?.project == m.settings.currentProject,
+                   "the project file carries a copy of its destinations") && ok
+
+        // 0.2.x: Projects/<id>.json becomes <name>.arproj; an unreadable one is left alone.
+        let old = tmp.appendingPathComponent("projects-json", isDirectory: true)
+        let oldDir = AppSettings.projectsFolder(in: old)
+        try? fm.createDirectory(at: oldDir, withIntermediateDirectories: true)
+        let dest = DestinationConfig(path: "/Volumes/OLD_RAID", name: "OLD_RAID", kind: .raid)
+        var oldProject = Project(info: ProjectInfo(name: "OLD", shootDay: "DAY09"), destinationIDs: [dest.id])
+        oldProject.preset.algorithms = [.md5]
+        var prefs = Preferences(); prefs.currentProjectID = oldProject.id
+        _ = AppSettings.write(prefs, to: AppSettings.preferencesURL(in: old))
+        _ = AppSettings.write([dest], to: AppSettings.destinationsURL(in: old))
+        _ = AppSettings.write(oldProject, to: oldDir.appendingPathComponent("\(oldProject.id.uuidString).json"))
+        let broken = oldDir.appendingPathComponent("\(UUID().uuidString).json")
+        try? Data("{not json".utf8).write(to: broken)
+        let reloaded = AppSettings.load(from: old)
+        let migratedFile = oldDir.appendingPathComponent("OLD.arproj")
+        ok = check(reloaded.currentProject == oldProject && fm.fileExists(atPath: migratedFile.path)
+                   && !fm.fileExists(atPath: oldDir.appendingPathComponent("\(oldProject.id.uuidString).json").path)
+                   && fm.fileExists(atPath: broken.path) && ProjectFile.read(migratedFile)?.destinations.map(\.path) == ["/Volumes/OLD_RAID"],
+                   "a project saved by 0.2.x as <id>.json becomes OLD.arproj, with nothing lost") && ok
+
+        // Another Mac: the same RAID under another id, no NAS2. The project comes in, RAID matched by its folder,
+        // NAS2 added; the same file again changes nothing; a changed one asks; Keep Both adds a second one.
+        let exported = tmp.appendingPathComponent("export/FIRST.arproj")
+        m.exportProject(to: exported)
+        let other = tmp.appendingPathComponent("projects-other-mac", isDirectory: true)
+        let m2 = OffloadModel(persist: false, settingsFolder: other, journal: nil)
+        let raid2 = m2.addDestination(URL(fileURLWithPath: raid.path), kind: .raid)!
+        m2.openProjectFile(exported)
+        ok = check(m2.settings.project.name == "FIRST" && m2.settings.currentProject.id == first
+                   && Set(m2.settings.destinations(for: .offload).map(\.path)) == [raid.path, nas2.path]
+                   && m2.settings.currentProject.destinationIDs.contains(raid2.id) && m2.settings.destinations.count == 2
+                   && m2.lastError?.contains("P_NAS2") == true && names(AppSettings.projectsFolder(in: other)).contains("FIRST.arproj"),
+                   "a project from another Mac is added, its destinations matched by folder or added") && ok
+        m2.lastError = nil
+        m2.openProjectFile(exported)
+        ok = check(m2.projectImport == nil && m2.lastError == nil, "the same file again just opens the project") && ok
+        m.settings.project.shootDay = "DAY12"
+        m.exportProject(to: exported)
+        m2.openProjectFile(exported)
+        if let i = m2.projectImport { m2.resolveProjectImport(i, replace: true) }
+        ok = check(m2.settings.project.shootDay == "DAY12" && m2.settings.currentProject.id == first
+                   && names(AppSettings.projectsFolder(in: other)).filter { $0.hasPrefix("FIRST") } == ["FIRST.arproj"],
+                   "a changed file asks, and Replace takes it") && ok
+        m.settings.project.shootDay = "DAY13"
+        m.exportProject(to: exported)
+        m2.openProjectFile(exported)
+        if let i = m2.projectImport { m2.resolveProjectImport(i, replace: false) }
+        ok = check(m2.settings.project.shootDay == "DAY13" && m2.settings.currentProject.id != first
+                   && names(AppSettings.projectsFolder(in: other)).isSuperset(of: ["FIRST.arproj", "FIRST 2.arproj"]),
+                   "Keep Both adds a second project of the same name") && ok
+        m2.lastError = nil
+        m2.openProjectFile(AppSettings.preferencesURL(in: other))
+        ok = check(m2.lastError?.contains("not an AlphaReplica project") == true && ProjectFile.read(AppSettings.destinationsURL(in: other)) == nil,
+                   "a file that is not a project is refused") && ok
+        // One of this Mac's own files opens that project.
+        m.openProjectFile(dir.appendingPathComponent("SECOND.arproj"))
+        ok = check(m.settings.project.name == "SECOND", "double-clicking one of this Mac's projects opens it") && ok
         return ok
     }
 
@@ -257,7 +350,7 @@ enum SelfTest {
         let fm = FileManager.default
         ok = check(fm.fileExists(atPath: AppSettings.preferencesURL(in: oldFolder).path)
                    && fm.fileExists(atPath: AppSettings.destinationsURL(in: oldFolder).path)
-                   && fm.fileExists(atPath: AppSettings.projectURL(migrated.currentProject.id, in: oldFolder).path)
+                   && AppSettings.projectURL(migrated.currentProject.id, in: oldFolder)?.lastPathComponent == "PROJET.arproj"
                    && !fm.fileExists(atPath: AppSettings.legacyURL(in: oldFolder).path)
                    && fm.fileExists(atPath: AppSettings.legacyKeptURL(in: oldFolder).path)
                    && migrated.currentProject.destinationIDs == migrated.destinations.map(\.id)
