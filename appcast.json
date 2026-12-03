@@ -1,7 +1,7 @@
 {
-  "version": "0.2.3",
-  "build": "0.2.3",
-  "notes": "**Failing cards are caught.** A failing card can return different data for the same bytes, with no error anywhere: the copies then match what was read, not what was recorded. AlphaReplica now reads pieces of every file a second time and compares them. At the first doubt it reads the whole card again, and sets aside every file that read differently: nothing from it is sealed.\n\n- A failing card is said loudly: a red box on the certificate, a \"Failing card\" label, a notification. Do not format it.\n- Failing cards are remembered (by the card's own serial number in the Mac's SD slot) and named if they are inserted again.\n- A card macOS cannot mount is listed under \"Unreadable\", with the advice not to format it.\n- Reads that fail are tried again; a card pulled out, or a file that changes during the copy, is not blamed on the card.\n\n**Report in the shoot-day folder.** OFFLOAD puts a copy of the report beside the cards in each destination's DAY folder.\n\n**macOS 27.** Disk images are opened with diskutil (hdiutil is deprecated).",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.3/AlphaReplica-0.2.3.zip",
+  "version": "0.2.4",
+  "build": "0.2.4",
+  "notes": "**Project files.** Each project is now an `.arproj` file named after the project, in\n*Projects*. Double-click one to open it; a project file from another Mac brings its destinations\nwith it (never a password). Your existing projects are converted at the first launch.\n\n**Two kinds of settings.** The pane on the right in OFFLOAD now holds only the project's settings,\nunder *Project*. Everything about the app itself (operator, notifications, cloud accounts, media\ntools, tape drive, updates) is in **AlphaReplica › Settings… (⌘,)**.\n\nNew Project is **⌘N**, Open Project **⇧⌘O**.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.4/AlphaReplica-0.2.4.zip",
   "minimumSystemVersion": "14.0"
 }
