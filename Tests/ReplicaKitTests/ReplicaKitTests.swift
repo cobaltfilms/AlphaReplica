@@ -236,3 +236,30 @@ final class SMBAddressTests: XCTestCase {
         XCTAssertFalse(SMBAddress.redacted("smb://dit:s3cret@192.0.2.10/S").contains("s3cret"))
     }
 }
+
+/// The DAY chip in OFFLOAD's top bar: click for the next day, Shift-click for the previous one.
+final class ShootDayTests: XCTestCase {
+    func day(_ s: String, _ d: Int) -> String { ProjectInfo.shootDay(s, adding: d) }
+
+    func testNextAndPrevious() {
+        XCTAssertEqual(day("DAY01", 1), "DAY02")
+        XCTAssertEqual(day("DAY09", 1), "DAY10")
+        XCTAssertEqual(day("DAY99", 1), "DAY100")
+        XCTAssertEqual(day("DAY10", -1), "DAY09")
+        XCTAssertEqual(day("DAY01", -1), "DAY00")
+        XCTAssertEqual(day("DAY00", -1), "DAY00", "never below 0")
+        XCTAssertEqual(day("J3", 1), "J4")
+        XCTAssertEqual(day("Day 7", 1), "Day 8")
+        XCTAssertEqual(day("DAY3B", 1), "DAY4B", "the last number moves, the text after it stays")
+        XCTAssertEqual(day("2027_DAY05", 1), "2027_DAY06")
+        XCTAssertEqual(day(" DAY05 ", 1), "DAY06")
+    }
+
+    func testDaysWithoutANumber() {
+        XCTAssertEqual(day("", 1), "DAY01")
+        XCTAssertEqual(day("", -1), "")
+        XCTAssertEqual(day("PREP", 1), "PREP02")
+        XCTAssertEqual(day("PREP", -1), "PREP")
+        XCTAssertEqual(day("DAY99999999999999999999", 1), "DAY99999999999999999999", "too long to count: left alone")
+    }
+}

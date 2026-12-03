@@ -1,6 +1,8 @@
 import SwiftUI
+import AppKit
 import ReplicaEngine
 import ReplicaHash
+import ReplicaKit
 
 enum Workspace: String, CaseIterable {
     case offload = "Offload", copy = "Copy", tape = "Tape", history = "History", automation = "Automation"
@@ -56,7 +58,7 @@ struct TopBar: View {
             // Only OFFLOAD has a project; COPY shows its own checks; TAPE, HISTORY, AUTOMATION nothing.
             if workspace == .offload {
                 ProjectMenu()
-                Chip(text: model.settings.project.shootDay, accent: true)
+                ShootDayButton()
             }
             if let mode = workspace.mode {
                 let p = model.settings.preset(for: mode)
@@ -101,6 +103,32 @@ struct TopBar: View {
         .frame(height: 44)
         .background(LinearGradient(colors: [Theme.rgb(0x252525), Theme.rgb(0x1D1D1D)], startPoint: .top, endPoint: .bottom))
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+}
+
+/// The shoot day in the top bar. The operator moves it on by hand every shoot day, so one click
+/// does it: click for the next day, Shift-click for the previous one (a click too many).
+/// Cards already copying keep the day they started with.
+struct ShootDayButton: View {
+    @EnvironmentObject var model: OffloadModel
+    @State private var hover = false
+
+    var body: some View {
+        let day = model.settings.project.shootDay
+        let next = ProjectInfo.shootDay(day, adding: 1), previous = ProjectInfo.shootDay(day, adding: -1)
+        Button {
+            let back = NSEvent.modifierFlags.contains(.shift)
+            model.settings.project.shootDay = back ? previous : next
+        } label: {
+            Chip(text: day.isEmpty ? "DAY –" : day, accent: true)
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.accent.opacity(hover ? 0.6 : 0), lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help("Shoot day. Click: \(next). Shift-click: \(previous).")
+        .accessibilityLabel("Shoot day \(day)")
+        .accessibilityHint("Moves to \(next); with Shift, back to \(previous).")
     }
 }
 

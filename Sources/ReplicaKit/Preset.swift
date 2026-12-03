@@ -76,4 +76,25 @@ public struct ProjectInfo: Codable, Equatable, Sendable {
         self.name = name; self.shootDay = shootDay; self.operatorName = operatorName
         self.cameraLetter = cameraLetter; self.nextCounter = nextCounter
     }
+
+    /// The shoot day `delta` days on: the last number in it moves, keeping its zero padding and the
+    /// text around it ("DAY09" → "DAY10", "J3B" → "J4B"). Never below 0. A day without a number
+    /// gets one ("PREP" → "PREP02"); an empty one starts at DAY01.
+    public static func shootDay(_ day: String, adding delta: Int) -> String {
+        let s = day.trimmingCharacters(in: .whitespaces)
+        guard let last = s.lastIndex(where: \.isASCIIDigit) else {
+            if delta <= 0 { return s }
+            return s.isEmpty ? String(format: "DAY%02d", delta) : s + String(format: "%02d", 1 + delta)
+        }
+        var start = last
+        while start > s.startIndex, s[s.index(before: start)].isASCIIDigit { start = s.index(before: start) }
+        let digits = s[start...last]
+        guard let n = Int(digits) else { return s }
+        let moved = String(format: "%0\(digits.count)d", max(0, n + delta))
+        return String(s[..<start]) + moved + String(s[s.index(after: last)...])
+    }
+}
+
+private extension Character {
+    var isASCIIDigit: Bool { ("0"..."9").contains(self) }
 }

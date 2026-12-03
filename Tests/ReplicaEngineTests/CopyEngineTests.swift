@@ -87,6 +87,44 @@ final class CopyEngineTests: XCTestCase {
                        HashAlgorithm.md5.digest(of: try Data(contentsOf: card.appendingPathComponent("XDROOT/Clip/A012C004.MXF"))))
     }
 
+    /// A write-protected card with locked clips (the exFAT read-only attribute shows as `uchg` on
+    /// macOS) and read-only folders. Copying it from its root must give plain copies that the next
+    /// tool (Resolve's Clone Tool in post) can copy, rename and delete: AlphaReplica writes new files
+    /// and folders and carries over only the dates, never the card's modes, locks, ACLs or xattrs.
+    /// A copy that keeps them (ditto, Finder) passes the locks on to every later copy.
+    func testLockedReadOnlyCardGivesPlainWritableCopies() throws {
+        let clips = card.appendingPathComponent("XDROOT/Clip")
+        let locked = try fm.contentsOfDirectory(atPath: clips.path).filter { $0.hasSuffix(".MXF") }.map { clips.appendingPathComponent($0).path }
+        for p in locked { XCTAssertEqual(chmod(p, 0o444), 0); XCTAssertEqual(chflags(p, UInt32(UF_IMMUTABLE)), 0) }
+        let folders = [clips, card.appendingPathComponent("XDROOT"), card].map(\.path)
+        for p in folders { XCTAssertEqual(chmod(p, 0o555), 0) }
+        defer {
+            for p in folders { chmod(p, 0o755) }
+            for p in locked { chflags(p, 0); chmod(p, 0o644) }
+        }
+
+        let r = try CopyEngine(journal: nil).run(CopyJobSpec(source: card, destinations: [dest("RAID")], options: options()))
+        XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
+        let copy = dest("RAID")
+        try assertIdentical(card, copy)
+        let e = fm.enumerator(atPath: copy.path)
+        var checked = 0
+        while let rel = e?.nextObject() as? String {
+            var st = stat()
+            XCTAssertEqual(lstat(copy.appendingPathComponent(rel).path, &st), 0)
+            XCTAssertEqual(st.st_flags, 0, "\(rel) carries flags \(st.st_flags)")
+            let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+            XCTAssertEqual(st.st_mode & (isDir ? 0o700 : 0o600), isDir ? 0o700 : 0o600, "\(rel) is not writable by its owner")
+            XCTAssertEqual(listxattr(copy.appendingPathComponent(rel).path, nil, 0, XATTR_NOFOLLOW), 0, "\(rel) has extended attributes")
+            checked += 1
+        }
+        XCTAssertGreaterThan(checked, 6)
+        // What post does next: rename a clip, then delete the copy.
+        let clip = copy.appendingPathComponent("XDROOT/Clip/A012C001.MXF")
+        try fm.moveItem(at: clip, to: clip.deletingLastPathComponent().appendingPathComponent("renamed.MXF"))
+        try fm.removeItem(at: copy)
+    }
+
     func testCardHistoryIsCarriedOverAndContinued() throws {
         // A card that already has an ASC MHL (e.g. written by the camera or a previous tool).
         _ = try CopyEngine(journal: nil).run(CopyJobSpec(source: card, destinations: [dest("FIRST")], options: options([.xxh128])))

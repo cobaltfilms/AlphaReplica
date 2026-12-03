@@ -158,6 +158,8 @@ Details for operators: `docs/cloud.md`.
 - **Folder/rename templates** use tokens such as `{project}` `{shootday}` `{date:yyMMdd}`
   `{media}` `{card}` `{camera}` `{counter}` `{contentDate}`, with a live preview.
 - The shoot date rolls over at a configurable hour (night shoots).
+- The shoot day (DAY04) is moved on by hand: one click on the DAY chip in OFFLOAD's top bar for the
+  next day, Shift-click for the previous one. Cards already queued or copying keep their day.
 - Custom fields (Project, DOP, DIT, Reel…) are asked once per day, not per card.
 
 ### 3.5 Reports
