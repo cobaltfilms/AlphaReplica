@@ -58,9 +58,12 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
-    /// `--snapshot-cloud-account out.png [--service drive] [--name x]`: the New cloud account sheet at
-    /// its ideal size, the size a sheet is given — how a field cut off by the sheet's height is seen.
-    static func renderCloudAccount(to url: URL, service: String, name: String?, switchTo: String? = nil, question: String? = nil) {
+    /// `--snapshot-cloud-account out.png [--service drive] [--name x] [--values k=v,k=v]
+    /// [--check testing|works|failed|pinned|bucket]`: the New cloud account sheet at its ideal size, the
+    /// size a sheet is given — how a field cut off by the sheet's height is seen — or the test that
+    /// follows Create.
+    static func renderCloudAccount(to url: URL, service: String, name: String?, switchTo: String? = nil, question: String? = nil,
+                                   check: String? = nil, values: String? = nil) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         // Presented as the app does, as a sheet on a window, so the sheet gets the height macOS gives it.
@@ -68,7 +71,8 @@ enum Snapshot {
         let root = Color.clear.frame(width: 1100, height: 760)
             .sheet(isPresented: .constant(true)) {
                 CloudAccountSheet(initialService: service, initialName: name, switchTo: switchTo,
-                                  question: question.flatMap(demoQuestion)) { _ in }.environmentObject(model)
+                                  question: question.flatMap(demoQuestion), values: demoValues(values), testing: check == "testing",
+                                  result: check.flatMap(demoCheck)) { _ in }.environmentObject(model)
             }
         let host = NSHostingView(rootView: root)
         host.frame = CGRect(x: 0, y: 0, width: 1100, height: 760)
@@ -84,6 +88,32 @@ enum Snapshot {
         view.cacheDisplay(in: view.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
         FileHandle.standardError.write(Data("sheet \(Int(sheet.frame.width))×\(Int(sheet.frame.height)) pt\n".utf8))
+    }
+
+    /// "k=v,k=v" → form values.
+    static func demoValues(_ s: String?) -> [String: String] {
+        var out: [String: String] = [:]
+        for kv in (s ?? "").split(separator: ",") {
+            guard let eq = kv.firstIndex(of: "=") else { continue }
+            out[String(kv[..<eq])] = String(kv[kv.index(after: eq)...])
+        }
+        return out
+    }
+
+    /// What the account test can say (`--check works|failed|pinned|bucket`), worded as it is.
+    static func demoCheck(_ kind: String) -> AccountCheck? {
+        switch kind {
+        case "works": return AccountCheck(verdict: .works, message: "Works: 3 buckets found.")
+        case "bucket": return AccountCheck(verdict: .worksInBucketOnly,
+                                           message: "Works with bucket “rushes-2026”. The key cannot list your other buckets: that is fine, the destination's folder starts with “rushes-2026/”.",
+                                           detail: "operation error S3: ListBuckets, https response error StatusCode: 403, api error AccessDenied: Access Denied")
+        case "pinned": return AccountCheck(verdict: .works, message: "Works: 4 items at the top.",
+                                           hostKey: "ssh-ed25519 SHA256:rMu2GXLIUuaVlzF+HUXsBRqLyIU79vGGomkjob9tlqs")
+        case "failed":
+            let raw = "couldn't list files: 401 Unauthorized: 401 Unauthorized"
+            return AccountCheck(verdict: .fails, message: RcloneErrorText.describe(raw, backend: "webdav"), detail: raw)
+        default: return nil
+        }
     }
 
     /// Questions rclone asks while setting an account up, as it words them (`--question shared|yesno|driveok`).
@@ -138,6 +168,7 @@ enum Snapshot {
             DestinationConfig(path: "wasabi:cobalt-rushes/PEX", name: "WASABI", kind: .cloud,
                               cloud: CloudDestination(remote: "wasabi", path: "cobalt-rushes/PEX", transfers: 8, bandwidthLimit: "40M")),
         ]
+        s.currentProject.destinationIDs = s.destinations.map(\.id)
         let m = OffloadModel(settings: s, persist: false, journal: nil)
         let ids = s.destinations.map(\.id)
         let cloudID = ids[3]

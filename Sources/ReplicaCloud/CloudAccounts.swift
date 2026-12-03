@@ -111,10 +111,20 @@ public struct RemoteQuestion: Sendable, Equatable {
         "config_change_team_drive": ("Use a shared drive?",
                                      "No: the account is My Drive, or the folder you gave. Yes: choose one of your shared drives next."),
         "config_team_drive": ("Which shared drive?", "The account will be this shared drive."),
-        "config_type": ("What should this account reach?", ""),
+        // OneDrive / SharePoint
+        "config_type": ("What should this account reach?", "Your own OneDrive (personal, work or school), or a SharePoint site."),
         "config_driveid": ("Which drive?", ""),
         "config_drive_ok": ("Is this the right drive?", ""),
-        "config_2fa": ("Two-factor code", "Type the code your devices show."),
+        "config_site_url": ("Which SharePoint site?", "Its name, or its address as the browser shows it."),
+        "config_search_term": ("Search for a SharePoint site", "Type part of the site's name."),
+        "config_site": ("Which site?", ""),
+        "config_driveid_fixed": ("Drive ID", ""),
+        "config_siteid": ("Site ID", ""),
+        "config_sharepoint_url": ("Site path on the server", "For example /teams/hr."),
+        // iCloud
+        "config_2fa": ("Two-factor code", "A code was sent to your trusted devices: type it. Or type sms to get it by text message."),
+        "config_2fa_phone": ("Which phone gets the text message?", ""),
+        "config_2fa_sms": ("Code from the text message", ""),
     ]
 }
 
@@ -208,7 +218,10 @@ public final class CloudAccounts {
 
     private func step(name: String, _ args: [String], cancel: CancelToken?, timeout: TimeInterval = 120) throws -> RemoteQuestion? {
         let out = try rclone.run(args, json: false, cancel: cancel, timeout: timeout)
-        guard out.exitCode == 0 else { throw CloudError.config(Self.cleanError(out)) }
+        guard out.exitCode == 0 else {
+            let raw = Self.cleanError(out)
+            throw CloudError.config(RcloneErrorText.plain(raw, backend: args.count > 3 && args[1] == "create" ? args[3] : "").map { "\($0)\n\(raw)" } ?? raw)
+        }
         guard let o = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any] else {
             throw CloudError.config("rclone gave an answer AlphaReplica could not read")
         }
@@ -237,35 +250,201 @@ public final class CloudAccounts {
         guard out.exitCode == 0 else { throw CloudError.config(out.failureSummary) }
     }
 
+    // MARK: Checking
+
+    /// Every check, browse and listing call gives up fast instead of retrying for minutes: a wrong
+    /// address or key answers in seconds with rclone's real error (uploads keep rclone's retries).
+    public static let fastFail = ["--retries", "1", "--low-level-retries", "1", "--contimeout", "10s", "--timeout", "30s"]
+    /// Past this, a check is stopped (what rclone said until then is kept).
+    public static let checkTimeout: TimeInterval = 45
+
+    private func list(_ spec: String, _ extra: [String] = [], cancel: CancelToken? = nil, timeout: TimeInterval) throws -> Rclone.Output {
+        try rclone.run(["lsjson", spec, "--max-depth", "1", "--no-mimetype", "--no-modtime"] + extra + Self.fastFail, cancel: cancel, timeout: timeout)
+    }
+
+    /// The backend of remote `name` ("s3", "webdav"…), or "" (a local folder, or not found).
+    func backend(of name: String) -> String {
+        guard !name.isEmpty else { return "local" }
+        return (try? remotes().first { $0.name == name }?.type) ?? ""
+    }
+
     /// Reach `target` and list its top level: proves the account works and the folder can be read.
-    /// Returns how many entries are there (0 for a folder that does not exist yet).
-    public func check(_ target: CloudTarget, timeout: TimeInterval = 60) throws -> Int {
+    /// Returns how many entries are there (0 for a folder that does not exist yet). An account's top
+    /// that is not there is a wrong address, never "empty"; on a bucket service, a folder whose bucket
+    /// does not exist is said so (AlphaReplica never creates buckets).
+    public func check(_ target: CloudTarget, timeout: TimeInterval = CloudAccounts.checkTimeout) throws -> Int {
         if let p = target.problem { throw CloudError.invalidTarget(p) }
-        let out = try rclone.run(["lsjson", target.rcloneSpec, "--max-depth", "1", "--no-mimetype", "--no-modtime"], timeout: timeout)
-        if out.exitCode == 3 { return 0 }                                   // folder not created yet
-        guard out.exitCode == 0 else { throw CloudError.remote(out.failureSummary) }
+        let out = try list(target.rcloneSpec, timeout: timeout)
+        if out.exitCode == 3 && !out.timedOut {
+            try notFound(target, timeout: timeout)
+            return 0                                                       // folder not created yet
+        }
+        guard out.exitCode == 0 else { throw CloudError.unreachable(out.explanation(backend: backend(of: target.remote))) }
         return ((try? JSONSerialization.jsonObject(with: out.stdout)) as? [Any])?.count ?? 0
     }
 
+    /// `target` does not exist (rclone's exit 3): fine for a folder the first copy will make; not for
+    /// the account's top, nor for a bucket.
+    private func notFound(_ target: CloudTarget, timeout: TimeInterval) throws {
+        guard !target.remote.isEmpty else { return }
+        let parts = target.path.split(separator: "/")
+        if parts.isEmpty { throw CloudError.unreachable(RcloneErrorText.badAddress) }
+        let type = backend(of: target.remote)
+        guard ["s3", "b2", "azureblob"].contains(type) else { return }
+        let bucket = String(parts[0])
+        let out = parts.count == 1 ? nil : try list(CloudTarget(remote: target.remote, path: bucket).rcloneSpec, timeout: timeout)
+        if out == nil || out?.exitCode == 3 {
+            throw CloudError.unreachable("There is no \(type == "azureblob" ? "container" : "bucket") “\(bucket)” on this account (or the key cannot see it). AlphaReplica never creates one: create it in the service's console, or check the name.")
+        }
+    }
+
     /// The folders directly inside `target`, sorted: what a browser shows (an S3 account's top lists its
-    /// buckets). An empty list for a folder that does not exist yet.
-    public func folders(in target: CloudTarget, timeout: TimeInterval = 60) throws -> [String] {
+    /// buckets). An empty list for a folder that does not exist yet; an account's top that is not there
+    /// is an error (a wrong address).
+    public func folders(in target: CloudTarget, timeout: TimeInterval = CloudAccounts.checkTimeout) throws -> [String] {
         if let p = target.problem { throw CloudError.invalidTarget(p) }
-        let out = try rclone.run(["lsjson", target.rcloneSpec, "--dirs-only", "--max-depth", "1", "--no-mimetype", "--no-modtime"],
+        let out = try rclone.run(["lsjson", target.rcloneSpec, "--dirs-only", "--max-depth", "1", "--no-mimetype", "--no-modtime"] + Self.fastFail,
                                  timeout: timeout)
-        if out.exitCode == 3 { return [] }                                   // folder not created yet
-        guard out.exitCode == 0 else { throw CloudError.remote(out.failureSummary) }
+        if out.exitCode == 3 && !out.timedOut {
+            try notFound(target, timeout: timeout)
+            return []                                                      // folder not created yet
+        }
+        guard out.exitCode == 0 else { throw CloudError.unreachable(out.explanation(backend: backend(of: target.remote))) }
         let list = (try? JSONSerialization.jsonObject(with: out.stdout)) as? [[String: Any]] ?? []
         return list.compactMap { o in (o["IsDir"] as? Bool) == true ? o["Name"] as? String : nil }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
+    /// Test a new account once, right after it was made: list its top (and the bucket, when one was
+    /// given). Never retried by itself (a server may lock an account after repeated refusals). On an
+    /// SFTP server, `pinHostKey` records the server's key on this first connection (trust on first use)
+    /// and returns its fingerprint for the operator to compare.
+    public func checkAccount(_ name: String, type: String, bucket: String = "", pinHostKey: Bool = false, cancel: CancelToken? = nil,
+                             timeout: TimeInterval = CloudAccounts.checkTimeout) throws -> AccountCheck {
+        guard CloudTarget.isValidRemoteName(name) else { throw CloudError.config("“\(name)” is not a valid name (\(CloudTarget.remoteNameRule))") }
+        let usesBuckets = ["s3", "b2", "azureblob"].contains(type)
+        let word = type == "azureblob" ? "container" : "bucket"
+        let pin = pinHostKey && type == "sftp" ? ["--sftp-pin-host-key"] : []
+        let top = try list(name + ":", pin, cancel: cancel, timeout: timeout)
+        let hostKey = Self.pinnedHostKey(top.log)
+        func fail(_ out: Rclone.Output) -> AccountCheck {
+            AccountCheck(verdict: .fails, message: out.explanation(backend: type), detail: out.firstError ?? "", hostKey: hostKey)
+        }
+        func inBucket() throws -> AccountCheck? {
+            guard usesBuckets, !bucket.isEmpty else { return nil }
+            let out = try list("\(name):\(bucket)", cancel: cancel, timeout: timeout)
+            if out.exitCode == 0 { return nil }
+            if out.exitCode == 3 && !out.timedOut {
+                return AccountCheck(verdict: .fails, message: "No \(word) “\(bucket)” for this account (check the name and the region), or the key cannot see it. AlphaReplica never creates one.",
+                                    detail: out.firstError ?? "")
+            }
+            return fail(out)
+        }
+        switch top.exitCode {
+        case 0:
+            if let bad = try inBucket() { return bad }
+            let entries = (try? JSONSerialization.jsonObject(with: top.stdout)) as? [[String: Any]] ?? []
+            let dirs = entries.filter { ($0["IsDir"] as? Bool) == true }.count
+            let message: String
+            if usesBuckets && !bucket.isEmpty {
+                message = "Works: \(word) “\(bucket)” found."
+            } else if usesBuckets {
+                message = dirs == 0 ? "Works, but there is no \(word) yet. AlphaReplica never creates one: create it in the service's console."
+                                    : "Works: \(dirs) \(word)\(dirs == 1 ? "" : "s") found."
+            } else {
+                message = entries.isEmpty ? "Works: the top folder is empty." : "Works: \(entries.count) item\(entries.count == 1 ? "" : "s") at the top."
+            }
+            return AccountCheck(verdict: .works, message: message, detail: "", hostKey: hostKey)
+        case 3 where !top.timedOut:
+            return AccountCheck(verdict: .fails, message: RcloneErrorText.badAddress, detail: top.firstError ?? "", hostKey: hostKey)
+        default:
+            // A key limited to some buckets cannot list them all: the bucket it may use tells.
+            if usesBuckets, !bucket.isEmpty, !top.timedOut, Self.isRefusal(top.firstError ?? "", type: type) {
+                if let bad = try inBucket() { return bad }
+                return AccountCheck(verdict: .worksInBucketOnly,
+                                    message: "Works with \(word) “\(bucket)”. The key cannot list your other \(word)s: that is fine, the destination's folder starts with “\(bucket)/”.",
+                                    detail: top.firstError ?? "", hostKey: hostKey)
+            }
+            return fail(top)
+        }
+    }
+
+    /// An authorisation refusal (the key is known but may not do this), as opposed to a wrong key or address.
+    static func isRefusal(_ e: String, type: String) -> Bool {
+        if e.contains("InvalidAccessKeyId") || e.contains("SignatureDoesNotMatch") || e.contains("AuthenticationFailed") || e.contains("bad_auth_token") { return false }
+        return e.contains("AccessDenied") || e.contains("StatusCode: 403") || e.contains("AuthorizationFailure")
+            || e.contains("AuthorizationPermissionMismatch") || e.contains("not authorized") || (type == "b2" && e.lowercased().contains("unauthorized"))
+    }
+
+    /// "ecdsa-sha2-nistp256 SHA256:…" from rclone's "Pinned … host key SHA256:… for HOST in config".
+    static func pinnedHostKey(_ log: [RcloneLogLine]) -> String? {
+        for l in log where l.message.hasPrefix("Pinned ") && l.message.contains(" host key ") {
+            let w = l.message.split(separator: " ")
+            guard w.count > 4, w[2] == "host", w[3] == "key" else { continue }
+            return "\(w[1]) \(w[4])"
+        }
+        return nil
+    }
+
+    /// Write a small file in `folder` of account `name` (an S3 account: in a bucket), read it back,
+    /// compare, and remove it: what every copy needs (write, then read for the verification).
+    public func testWrite(_ name: String, type: String, folder: String, cancel: CancelToken? = nil,
+                          timeout: TimeInterval = CloudAccounts.checkTimeout) throws -> AccountCheck {
+        let file = "alphareplica-test-\(UUID().uuidString.prefix(8).lowercased()).txt"
+        let target = CloudTarget(remote: name, path: folder).appending(file)
+        if let p = target.problem { throw CloudError.invalidTarget(p) }
+        let payload = Data("AlphaReplica write test \(UUID().uuidString)\n".utf8)
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-\(UUID().uuidString)-\(file)")
+        try payload.write(to: local)
+        defer { try? FileManager.default.removeItem(at: local) }
+        let put = try rclone.run(["copyto", local.path, target.rcloneSpec] + Self.fastFail, cancel: cancel, timeout: timeout)
+        guard put.exitCode == 0 else {
+            return AccountCheck(verdict: .fails, message: "AlphaReplica could not write a file there. " + put.explanation(backend: type), detail: put.firstError ?? "")
+        }
+        let back = try rclone.run(["cat", target.rcloneSpec] + Self.fastFail, cancel: cancel, timeout: timeout)
+        var check: AccountCheck
+        if back.exitCode != 0 {
+            check = AccountCheck(verdict: .fails, message: "It can write but cannot read back: read-back verification would fail. Give the key read permission, or choose the provider checksum. " + back.explanation(backend: type),
+                                 detail: back.firstError ?? "")
+        } else if back.stdout != payload {
+            check = AccountCheck(verdict: .fails, message: "The file read back differs from the one written.", detail: "")
+        } else {
+            check = AccountCheck(verdict: .works, message: "Writing and reading back work.", detail: "")
+        }
+        let del = try rclone.run(["deletefile", target.rcloneSpec] + Self.fastFail, cancel: cancel, timeout: timeout)
+        if del.exitCode != 0 { check.message += " The test file “\(target.path)” stays there (harmless)." }
+        return check
+    }
+
     /// Space on the account, when the service reports it (`rclone about`).
     public func space(_ remote: String, timeout: TimeInterval = 30) -> (used: UInt64?, total: UInt64?, free: UInt64?)? {
         guard CloudTarget.isValidRemoteName(remote),
-              let out = try? rclone.run(["about", remote + ":", "--json"], timeout: timeout), out.exitCode == 0,
+              let out = try? rclone.run(["about", remote + ":", "--json"] + Self.fastFail, timeout: timeout), out.exitCode == 0,
               let o = try? JSONSerialization.jsonObject(with: out.stdout) as? [String: Any] else { return nil }
         func n(_ k: String) -> UInt64? { (o[k] as? NSNumber).map { UInt64(max($0.int64Value, 0)) } }
         return (n("used"), n("total"), n("free"))
     }
+}
+
+/// What testing a new account found, in plain words.
+public struct AccountCheck: Sendable, Equatable {
+    public enum Verdict: Sendable, Equatable {
+        case works
+        /// The key cannot list the account's buckets but can use the one given (a bucket-limited key).
+        case worksInBucketOnly
+        case fails
+    }
+    public var verdict: Verdict
+    /// What was found, or what is wrong.
+    public var message: String
+    /// rclone's own words for a failure (empty when it works).
+    public var detail: String
+    /// SFTP: the server's key pinned on this first connection ("ssh-ed25519 SHA256:…").
+    public var hostKey: String?
+
+    public init(verdict: Verdict, message: String, detail: String = "", hostKey: String? = nil) {
+        self.verdict = verdict; self.message = message; self.detail = detail; self.hostKey = hostKey
+    }
+
+    public var works: Bool { verdict != .fails }
 }

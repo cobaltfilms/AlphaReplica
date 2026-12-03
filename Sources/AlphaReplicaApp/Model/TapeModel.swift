@@ -236,7 +236,8 @@ final class TapeModel: ObservableObject {
         session = s
         busy = "Writing \(a.tape)"
         let drive = settings.drive, gen = settings.generation
-        var opts = app.settings.preset.copyOptions(authors: app.settings.project.operatorName.isEmpty ? [] : [app.settings.project.operatorName])
+        // TAPE has no project: COPY's checksums and the operator in the preferences.
+        var opts = app.settings.copyPreset.copyOptions(authors: app.author(for: .copy).map { [$0] } ?? [])
         opts.incremental = true
         say("Session: \(chosen.count) item\(chosen.count == 1 ? "" : "s") → \(a.tape)\(a.isNew ? " (new tape)" : "")")
         let composition = fromComposition

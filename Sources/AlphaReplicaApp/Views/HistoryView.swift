@@ -6,6 +6,8 @@ struct HistoryView: View {
     @EnvironmentObject var model: OffloadModel
     @State private var tab = 0
     @State private var query = ""
+    /// nil: everything; "": COPY; else a project's name.
+    @State private var scope: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -13,6 +15,14 @@ struct HistoryView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.t3)
                 TextField("Card, project or day", text: $query).textFieldStyle(.plain)
+                Menu(scope.map { $0.isEmpty ? "Copy" : $0 } ?? "All projects") {
+                    Button("All projects and copies") { scope = nil }
+                    Button("Copy") { scope = "" }
+                    let names = Array(Set(model.history.filter { $0.mode == .offload }.map(\.project))).filter { !$0.isEmpty }.sorted()
+                    if !names.isEmpty { Divider() }
+                    ForEach(names, id: \.self) { n in Button(n) { scope = n } }
+                }
+                .menuStyle(.borderlessButton).fixedSize()
             }
             .font(Theme.ui(12))
             .padding(.horizontal, 10).frame(height: 30)
@@ -34,8 +44,12 @@ struct HistoryView: View {
 
     var filtered: [HistoryEntry] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return model.history }
-        return model.history.filter { "\($0.card) \($0.project) \($0.shootDay)".lowercased().contains(q) }
+        let inScope = model.history.filter { h in
+            guard let s = scope else { return true }
+            return s.isEmpty ? h.mode == .copy : h.mode == .offload && h.project == s
+        }
+        guard !q.isEmpty else { return inScope }
+        return inScope.filter { "\($0.card) \($0.project) \($0.shootDay)".lowercased().contains(q) }
     }
 
     var header: some View {
@@ -55,7 +69,8 @@ struct HistoryView: View {
         HStack(spacing: 0) {
             Text(Self.date.string(from: h.date)).font(Theme.mono(11)).foregroundStyle(Theme.t2).frame(width: 150, alignment: .leading)
             Text(h.card).font(Theme.ui(12, .semibold)).frame(width: 180, alignment: .leading).lineLimit(1)
-            Text("\(h.project) · \(h.shootDay)").foregroundStyle(Theme.t2).frame(width: 220, alignment: .leading).lineLimit(1)
+            Text(h.mode == .copy ? "Copy" : [h.project, h.shootDay].filter { !$0.isEmpty }.joined(separator: " · "))
+                .foregroundStyle(h.mode == .copy ? Theme.t3 : Theme.t2).frame(width: 220, alignment: .leading).lineLimit(1)
             Text("\(h.files)").font(Theme.mono(11)).frame(width: 70, alignment: .trailing)
             Text(ByteCount.format(h.bytes)).font(Theme.mono(11)).frame(width: 100, alignment: .trailing)
             Text(zip(h.destinations, h.states).map { "\(model.destinationName(forPath: $0)) \($1 == "sealed" ? "✓" : $1 == "failed" ? "✗" : "·")" }.joined(separator: "   "))

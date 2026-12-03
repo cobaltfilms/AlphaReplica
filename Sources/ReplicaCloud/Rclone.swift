@@ -64,6 +64,9 @@ public struct Rclone: Sendable {
         public var stdout: Data
         /// Every log line rclone wrote (JSON-decoded when `json`), in order.
         public var log: [RcloneLogLine]
+        /// Stopped because it ran past the `timeout` it was given (the time is kept for messages).
+        public var timedOut = false
+        public var timeout: TimeInterval?
         public var errors: [RcloneLogLine] { log.filter { $0.level == .error || $0.level == .critical } }
         /// The most useful thing to tell the operator when the command failed.
         public var failureSummary: String {
@@ -154,8 +157,9 @@ public struct Rclone: Sendable {
         }
         let token = cancel?.onCancel(stop)
         var timer: DispatchWorkItem?
+        let expired = LockedBox(false)
         if let t = timeout {
-            let w = DispatchWorkItem(block: stop)
+            let w = DispatchWorkItem { expired.with { $0 = true }; stop() }
             DispatchQueue.global().asyncAfter(deadline: .now() + t, execute: w)
             timer = w
         }
@@ -164,7 +168,7 @@ public struct Rclone: Sendable {
         timer?.cancel()
         if let token { cancel?.remove(token) }
         if cancel?.isCancelled == true { throw CancellationError() }
-        return Output(exitCode: p.terminationStatus, stdout: out.get, log: log.get)
+        return Output(exitCode: p.terminationStatus, stdout: out.get, log: log.get, timedOut: expired.get, timeout: timeout)
     }
 
     /// Run rclone on this terminal (`replica cloud config`: rclone's own questions). The terminal is

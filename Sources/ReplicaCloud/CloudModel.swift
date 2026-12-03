@@ -220,6 +220,8 @@ public enum CloudError: Error, CustomStringConvertible {
     case invalidTarget(String)
     case remote(String)
     case config(String)
+    /// An account or folder that could not be reached or listed, in plain words (RcloneErrorText).
+    case unreachable(String)
     case cancelled
 
     public var description: String {
@@ -229,6 +231,7 @@ public enum CloudError: Error, CustomStringConvertible {
         case .invalidTarget(let s): return "The cloud destination cannot be used: \(s)."
         case .remote(let s): return "The cloud could not be reached or refused the request: \(s)"
         case .config(let s): return "Cloud accounts: \(s)"
+        case .unreachable(let s): return s
         case .cancelled: return "Stopped. The upload is kept; resume it to continue where it left off."
         }
     }

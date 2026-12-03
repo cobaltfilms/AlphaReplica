@@ -160,13 +160,15 @@ struct TapeSettings: Codable, Equatable {
     }
 }
 
-/// Everything persisted between launches, as one JSON file in Application Support.
-/// Every field decodes with a default, so a settings file from an older version
-/// is upgraded instead of being replaced by an empty one.
-struct AppSettings: Codable, Equatable {
-    var project = ProjectInfo(name: "Project", shootDay: "DAY01", operatorName: "", cameraLetter: "A", nextCounter: 1)
-    var preset = Preset()
-    var destinations: [DestinationConfig] = []
+/// What belongs to this Mac and its operator, not to a shoot: `preferences.json`.
+/// Every field decodes with a default, so a file from an older version is upgraded, never replaced.
+struct Preferences: Codable, Equatable {
+    /// The project OFFLOAD opens with (the last one used).
+    var currentProjectID: UUID?
+    /// COPY: drives and folders copied as they are (`dataTemplate`), checksums, verification. No project.
+    var copyPreset = Preset()
+    /// Who signs COPY and TAPE MHLs and certificates (a project has its own DIT for OFFLOAD).
+    var operatorName = ""
     var nextReportNumber = 1
     var rules: [WatchRule] = []
     var notifications = NotificationSettings()
@@ -181,10 +183,10 @@ struct AppSettings: Codable, Equatable {
 
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
-        let base = AppSettings()
-        project = (try? c.decodeIfPresent(ProjectInfo.self, forKey: .project)) ?? base.project
-        preset = (try? c.decodeIfPresent(Preset.self, forKey: .preset)) ?? base.preset
-        destinations = (try? c.decodeIfPresent([DestinationConfig].self, forKey: .destinations)) ?? []
+        let base = Preferences()
+        currentProjectID = try? c.decodeIfPresent(UUID.self, forKey: .currentProjectID)
+        copyPreset = (try? c.decodeIfPresent(Preset.self, forKey: .copyPreset)) ?? base.copyPreset
+        operatorName = (try? c.decodeIfPresent(String.self, forKey: .operatorName)) ?? ""
         nextReportNumber = (try? c.decodeIfPresent(Int.self, forKey: .nextReportNumber)) ?? 1
         rules = (try? c.decodeIfPresent([WatchRule].self, forKey: .rules)) ?? []
         notifications = (try? c.decodeIfPresent(NotificationSettings.self, forKey: .notifications)) ?? NotificationSettings()
@@ -193,6 +195,82 @@ struct AppSettings: Codable, Equatable {
         cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
         updates = (try? c.decodeIfPresent(UpdateSettings.self, forKey: .updates)) ?? UpdateSettings()
     }
+}
+
+/// A shoot, for OFFLOAD only: one file per project in `Projects/`. COPY and TAPE need none.
+struct Project: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var info = ProjectInfo(name: "Project", shootDay: "DAY01", operatorName: "", cameraLetter: "A", nextCounter: 1)
+    /// Folder template for shoot cards, checksums, verification, certificate, picture report, eject, night shoots.
+    var preset = Preset()
+    /// The destinations (from the list shared by every project and COPY) this project's cards go to.
+    var destinationIDs: [UUID] = []
+
+    init(id: UUID = UUID(), info: ProjectInfo? = nil, preset: Preset = Preset(), destinationIDs: [UUID] = []) {
+        self.id = id
+        if let info { self.info = info }
+        self.preset = preset
+        self.destinationIDs = destinationIDs
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let base = Project()
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        info = (try? c.decodeIfPresent(ProjectInfo.self, forKey: .info)) ?? base.info
+        preset = (try? c.decodeIfPresent(Preset.self, forKey: .preset)) ?? base.preset
+        destinationIDs = (try? c.decodeIfPresent([UUID].self, forKey: .destinationIDs)) ?? []
+    }
+}
+
+/// A project as the project menu lists it.
+struct ProjectSummary: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    let shootDay: String
+    let modified: Date
+}
+
+/// Everything the app works with: the preferences, the destinations every workspace shares, and the
+/// project OFFLOAD has open. Saved as three kinds of files in Application Support/AlphaReplica —
+/// `preferences.json`, `destinations.json` and `Projects/<id>.json` — each only when it changed.
+/// `project`, `preset`, `rules`… keep the names the app used when all of it was one settings.json.
+struct AppSettings: Equatable {
+    var preferences = Preferences()
+    var destinations: [DestinationConfig] = []
+    var currentProject = Project()
+
+    init() {}
+
+    /// The open project's name, shoot day, DIT, camera letter, card counter.
+    var project: ProjectInfo {
+        get { currentProject.info }
+        set { currentProject.info = newValue }
+    }
+    /// OFFLOAD's preset: the open project's.
+    var preset: Preset {
+        get { currentProject.preset }
+        set { currentProject.preset = newValue }
+    }
+    /// COPY's preset (and TAPE's checksums): the preferences'.
+    var copyPreset: Preset {
+        get { preferences.copyPreset }
+        set { preferences.copyPreset = newValue }
+    }
+    func preset(for mode: SourceMode) -> Preset { mode == .offload ? preset : copyPreset }
+
+    /// The destinations a workspace shows: the open project's for OFFLOAD, every one for COPY.
+    func destinations(for mode: SourceMode) -> [DestinationConfig] {
+        mode == .offload ? destinations.filter { currentProject.destinationIDs.contains($0.id) } : destinations
+    }
+
+    var rules: [WatchRule] { get { preferences.rules } set { preferences.rules = newValue } }
+    var nextReportNumber: Int { get { preferences.nextReportNumber } set { preferences.nextReportNumber = newValue } }
+    var notifications: NotificationSettings { get { preferences.notifications } set { preferences.notifications = newValue } }
+    var keepRunningInMenuBar: Bool { get { preferences.keepRunningInMenuBar } set { preferences.keepRunningInMenuBar = newValue } }
+    var tape: TapeSettings { get { preferences.tape } set { preferences.tape = newValue } }
+    var cloudUploadsAtOnce: Int { get { preferences.cloudUploadsAtOnce } set { preferences.cloudUploadsAtOnce = newValue } }
+    var updates: UpdateSettings { get { preferences.updates } set { preferences.updates = newValue } }
 
     /// Shares saved by an earlier version as smb://user:password@server/share: the password goes to the
     /// keychain (`store(account, password)`), or is dropped when the keychain refuses it; the address
@@ -212,26 +290,176 @@ struct AppSettings: Codable, Equatable {
         return notes
     }
 
+    // MARK: Files
+
     static var folder: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AlphaReplica", isDirectory: true)
     }
-    static var fileURL: URL { folder.appendingPathComponent("settings.json") }
     static var reportsFolder: URL { folder.appendingPathComponent("Reports", isDirectory: true) }
+    static func preferencesURL(in f: URL) -> URL { f.appendingPathComponent("preferences.json") }
+    static func destinationsURL(in f: URL) -> URL { f.appendingPathComponent("destinations.json") }
+    static func projectsFolder(in f: URL) -> URL { f.appendingPathComponent("Projects", isDirectory: true) }
+    static func projectURL(_ id: UUID, in f: URL) -> URL { projectsFolder(in: f).appendingPathComponent("\(id.uuidString).json") }
+    /// The single file of versions before projects; renamed once its content is in the new files.
+    static func legacyURL(in f: URL) -> URL { f.appendingPathComponent("settings.json") }
+    static func legacyKeptURL(in f: URL) -> URL { f.appendingPathComponent("settings.before-projects.json") }
 
-    /// Never silently start from scratch over a file that exists: if it cannot be
-    /// read, it is set aside as settings.unreadable-<date>.json first.
-    static func load(from url: URL = fileURL) -> AppSettings {
-        guard let d = try? Data(contentsOf: url) else { return AppSettings() }
-        if let s = try? JSONDecoder().decode(AppSettings.self, from: d) { return s }
-        let aside = url.deletingLastPathComponent().appendingPathComponent("settings.unreadable-\(Int(Date().timeIntervalSince1970)).json")
-        try? FileManager.default.moveItem(at: url, to: aside)
-        return AppSettings()
+    /// Reads the settings in `folder`. A settings.json from a version before projects is split into the
+    /// new files (its project becomes the first one, with every destination), then kept beside them as
+    /// settings.before-projects.json. A file that cannot be read is never overwritten: it is set aside
+    /// as <name>.unreadable-<date>.json first.
+    static func load(from folder: URL = folder) -> AppSettings {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: preferencesURL(in: folder).path), fm.fileExists(atPath: legacyURL(in: folder).path) {
+            return migrate(in: folder)
+        }
+        var s = AppSettings()
+        if let p: Preferences = read(preferencesURL(in: folder)) { s.preferences = p }
+        if let d: [DestinationConfig] = read(destinationsURL(in: folder)) { s.destinations = d }
+        let projects = projectList(in: folder)
+        let id = s.preferences.currentProjectID.flatMap { id in projects.contains { $0.id == id } ? id : nil } ?? projects.first?.id
+        if let id, let p: Project = read(projectURL(id, in: folder)) {
+            s.currentProject = p
+        } else {
+            // A first launch, or no project left: one, offloading to every destination there is.
+            s.currentProject.destinationIDs = s.destinations.map(\.id)
+        }
+        s.preferences.currentProjectID = s.currentProject.id
+        return s
     }
 
-    func save(to url: URL = fileURL) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    /// A settings.json from before projects: preferences (with COPY's checksums and template, the rules,
+    /// the DIT as the operator who signs copies), the destinations, and one project offloading to all of them.
+    static func migrate(in folder: URL) -> AppSettings {
+        let legacyURL = legacyURL(in: folder)
+        guard let old: LegacySettings = read(legacyURL) else { return load(from: folder) }  // set aside: start fresh
+        var s = AppSettings()
+        s.destinations = old.destinations
+        s.currentProject = Project(info: old.project, preset: old.preset, destinationIDs: old.destinations.map(\.id))
+        var p = Preferences()
+        p.currentProjectID = s.currentProject.id
+        p.copyPreset = old.preset
+        p.operatorName = old.project.operatorName
+        p.nextReportNumber = old.nextReportNumber
+        p.rules = old.rules
+        p.notifications = old.notifications
+        p.keepRunningInMenuBar = old.keepRunningInMenuBar
+        p.tape = old.tape
+        p.cloudUploadsAtOnce = old.cloudUploadsAtOnce
+        p.updates = old.updates
+        s.preferences = p
+        // A password an earlier version kept in an smb:// address is never written to the new files: it stays
+        // in memory until the app moves it to the keychain (OffloadModel.init), which saves again.
+        var written = s
+        for i in written.destinations.indices {
+            guard let r = written.destinations[i].remoteURL else { continue }
+            let parts = SMBAddress.split(r)
+            written.destinations[i].remoteURL = parts.url
+            if written.destinations[i].remoteUser?.isEmpty ?? true { written.destinations[i].remoteUser = parts.user }
+        }
+        if written.save(to: folder, previous: nil) {
+            keepLegacy(legacyURL, as: legacyKeptURL(in: folder))
+        }
+        return s
+    }
+
+    /// The old file is kept beside the new ones as it was, except a password an earlier version left in an
+    /// smb:// address (it goes to the keychain when the app starts; no copy of it stays in a file).
+    static func keepLegacy(_ url: URL, as kept: URL) {
+        guard let data = try? Data(contentsOf: url),
+              var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            try? FileManager.default.moveItem(at: url, to: kept)
+            return
+        }
+        if var list = json["destinations"] as? [[String: Any]] {
+            for i in list.indices {
+                if let r = list[i]["remoteURL"] as? String { list[i]["remoteURL"] = SMBAddress.split(r).url }
+            }
+            json["destinations"] = list
+        }
+        if let out = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]),
+           (try? out.write(to: kept, options: .atomic)) != nil {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Writes what changed since `previous` (everything when nil). False if a file could not be written.
+    @discardableResult
+    func save(to folder: URL = folder, previous: AppSettings?) -> Bool {
+        var ok = true
+        if previous?.preferences != preferences { ok = Self.write(preferences, to: Self.preferencesURL(in: folder)) && ok }
+        if previous?.destinations != destinations { ok = Self.write(destinations, to: Self.destinationsURL(in: folder)) && ok }
+        if previous?.currentProject != currentProject { ok = Self.write(currentProject, to: Self.projectURL(currentProject.id, in: folder)) && ok }
+        return ok
+    }
+
+    /// Every project in `folder`, the most recently changed first. Files that cannot be read are left alone.
+    static func projectList(in folder: URL) -> [ProjectSummary] {
+        let dir = projectsFolder(in: folder)
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return files.filter { $0.pathExtension == "json" }.compactMap { u -> ProjectSummary? in
+            guard let d = try? Data(contentsOf: u), let p = try? JSONDecoder().decode(Project.self, from: d) else { return nil }
+            let m = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return ProjectSummary(id: p.id, name: p.info.name, shootDay: p.info.shootDay, modified: m)
+        }
+        .sorted { $0.modified > $1.modified }
+    }
+
+    static func readProject(_ id: UUID, in folder: URL) -> Project? { read(projectURL(id, in: folder)) }
+
+    static func write<T: Encodable>(_ value: T, to url: URL) -> Bool {
         let e = JSONEncoder()
         e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? e.encode(self).write(to: url, options: .atomic)
+        e.dateEncodingStrategy = .iso8601
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try e.encode(value).write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// The decoded file; nil if there is none. A file that exists but cannot be decoded is moved aside
+    /// (never overwritten later) and nil is returned.
+    static func read<T: Decodable>(_ url: URL) -> T? {
+        guard let d = try? Data(contentsOf: url) else { return nil }
+        if let v = try? JSONDecoder().decode(T.self, from: d) { return v }
+        let aside = url.deletingPathExtension().path + ".unreadable-\(Int(Date().timeIntervalSince1970)).json"
+        try? FileManager.default.moveItem(at: url, to: URL(fileURLWithPath: aside))
+        return nil
+    }
+}
+
+/// settings.json as versions before projects wrote it (one file for everything); read once, to migrate.
+struct LegacySettings: Decodable {
+    var project = ProjectInfo(name: "Project", shootDay: "DAY01", operatorName: "", cameraLetter: "A", nextCounter: 1)
+    var preset = Preset()
+    var destinations: [DestinationConfig] = []
+    var nextReportNumber = 1
+    var rules: [WatchRule] = []
+    var notifications = NotificationSettings()
+    var keepRunningInMenuBar = true
+    var tape = TapeSettings()
+    var cloudUploadsAtOnce = 2
+    var updates = UpdateSettings()
+
+    enum CodingKeys: String, CodingKey {
+        case project, preset, destinations, nextReportNumber, rules, notifications, keepRunningInMenuBar, tape, cloudUploadsAtOnce, updates
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        let base = Preferences()
+        project = (try? c.decodeIfPresent(ProjectInfo.self, forKey: .project)) ?? project
+        preset = (try? c.decodeIfPresent(Preset.self, forKey: .preset)) ?? Preset()
+        destinations = (try? c.decodeIfPresent([DestinationConfig].self, forKey: .destinations)) ?? []
+        nextReportNumber = (try? c.decodeIfPresent(Int.self, forKey: .nextReportNumber)) ?? 1
+        rules = (try? c.decodeIfPresent([WatchRule].self, forKey: .rules)) ?? []
+        notifications = (try? c.decodeIfPresent(NotificationSettings.self, forKey: .notifications)) ?? base.notifications
+        keepRunningInMenuBar = (try? c.decodeIfPresent(Bool.self, forKey: .keepRunningInMenuBar)) ?? true
+        tape = (try? c.decodeIfPresent(TapeSettings.self, forKey: .tape)) ?? base.tape
+        cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
+        updates = (try? c.decodeIfPresent(UpdateSettings.self, forKey: .updates)) ?? base.updates
     }
 }

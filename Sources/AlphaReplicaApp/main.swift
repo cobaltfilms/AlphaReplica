@@ -13,7 +13,8 @@ if let i = args.firstIndex(of: "--snapshot-cloud-account"), i + 1 < args.count {
     func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
     MainActor.assumeIsolated {
         Snapshot.renderCloudAccount(to: URL(fileURLWithPath: args[i + 1]), service: value("--service") ?? "drive", name: value("--name"),
-                                    switchTo: value("--switch-to"), question: value("--question"))
+                                    switchTo: value("--switch-to"), question: value("--question"), check: value("--check"),
+                                    values: value("--values"))
     }
     exit(0)
 }

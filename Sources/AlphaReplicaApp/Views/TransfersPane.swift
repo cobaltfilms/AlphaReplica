@@ -52,7 +52,10 @@ struct EmptyTransfers: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     var hint: String {
-        if model.settings.destinations.isEmpty { return "Add a destination on the right: a RAID, a NAS share or a shuttle drive." }
+        if model.settings.destinations(for: mode).isEmpty {
+            return mode == .offload ? "\(model.settings.project.name) has no destination yet: add one on the right (a RAID, a NAS share, a shuttle drive, a cloud), or use one you already have."
+                                    : "Add a destination on the right: a RAID, a NAS share or a shuttle drive."
+        }
         if model.sources(in: mode).isEmpty { return mode == .offload ? "Insert a card or drop a folder of rushes on the left." : "Choose a drive or drop a folder on the left." }
         let n = model.pendingSources(mode).count
         if n == 0 { return "Link a source to a destination: click a destination name on its card, or drag it onto the destination." }

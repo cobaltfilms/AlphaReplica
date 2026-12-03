@@ -44,6 +44,11 @@ final class TransferJob: ObservableObject, Identifiable {
     let destinationIDs: [UUID]
     let mode: SourceMode
     let ruleID: UUID?
+    /// The project a shoot card was offloaded for (nil for COPY), and the preset in force when it
+    /// started: what its certificate, history entry and eject follow, even if another project is
+    /// opened meanwhile.
+    var project: ProjectInfo?
+    var preset = Preset()
     @Published var state: State = .queued
     @Published var phase: CopyPhase = .scanning
     @Published var progress: CopyProgress?
@@ -178,18 +183,24 @@ final class OffloadModel: ObservableObject {
     private var settleTimer: Timer?
     private var reconnectTimer: Timer?
 
-    init(settings: AppSettings = .load(), persist: Bool = true, journal: Journal? = try? Journal()) {
-        self.settings = settings
+    /// Where preferences, destinations and projects are saved (nil: kept in memory only, as in the
+    /// self-test). The app's own folder when `persist`.
+    let settingsFolder: URL?
+
+    init(settings: AppSettings? = nil, persist: Bool = true, settingsFolder: URL? = nil, journal: Journal? = try? Journal()) {
+        let folder = settingsFolder ?? (persist ? AppSettings.folder : nil)
+        self.settingsFolder = folder
+        self.settings = settings ?? folder.map { AppSettings.load(from: $0) } ?? AppSettings()
         self.persist = persist
         self.journal = journal
         if persist {
             loadHistory()
             // An earlier version could keep smb://user:password@… in settings.json: move it out, keep the rest.
-            var s = settings
+            var s = self.settings
             let notes = s.moveSMBPasswordsToKeychain { account, pw in Keychain.set(pw, account: account) && Keychain.get(account) == pw }
             if !notes.isEmpty {
+                if let folder { s.save(to: folder, previous: self.settings) }
                 self.settings = s
-                s.save()
                 lastError = notes.joined(separator: "\n")
             }
         }
@@ -206,7 +217,7 @@ final class OffloadModel: ObservableObject {
     }
 
     private func settingsChanged(from old: AppSettings) {
-        if persist { settings.save() }
+        if let f = settingsFolder { settings.save(to: f, previous: old) }
         if settings.rules != old.rules { rebuildFolderWatchers() }
     }
 
@@ -273,7 +284,7 @@ final class OffloadModel: ObservableObject {
         }
         // OFFLOAD: the destinations every card goes to. COPY: every destination — unticking is one click,
         // and a source with no destination looked like a COPY tab that does nothing.
-        let t = targets ?? Set(settings.destinations.filter { m == .offload ? $0.receivesEveryCard : true }.map(\.id))
+        let t = targets ?? Set(settings.destinations(for: m).filter { m == .offload ? $0.receivesEveryCard : true }.map(\.id))
         let s = SourceItem(url: url, name: name, label: label, info: info, usedBytes: used, capacity: capacity,
                            isEjectable: ejectable, isFolder: folder, targets: t, mode: m, ruleID: ruleID)
         sources.append(s)
@@ -342,16 +353,23 @@ final class OffloadModel: ObservableObject {
 
     // MARK: Destinations
 
+    /// Adds a folder to the destinations every workspace shares; `toProject` (from OFFLOAD) also gives
+    /// it to the open project. A folder that is already a destination only joins the project.
     @discardableResult
-    func addDestination(_ url: URL, kind: DestinationKind? = nil, remoteURL: String? = nil, remoteUser: String? = nil) -> DestinationConfig? {
-        guard !settings.destinations.contains(where: { $0.path == url.path }) else { return nil }
+    func addDestination(_ url: URL, kind: DestinationKind? = nil, remoteURL: String? = nil, remoteUser: String? = nil,
+                        toProject: Bool = true) -> DestinationConfig? {
+        if let known = settings.destinations.first(where: { $0.path == url.path }) {
+            if toProject { addToProject(known) }
+            return nil
+        }
         let vol = volumes.first { url.path == $0.url.path || url.path.hasPrefix($0.url.path + "/") }
             ?? VolumeMonitor.list().first { url.path == $0.url.path || url.path.hasPrefix($0.url.path + "/") }
         let k = kind ?? Self.guessKind(name: vol?.name ?? url.lastPathComponent, volume: vol)
         let d = DestinationConfig(path: url.path, name: url.lastPathComponent, kind: k, receivesEveryCard: true,
                                   remoteURL: remoteURL, remoteUser: remoteUser)
         settings.destinations.append(d)
-        for i in sources.indices where sources[i].mode == .offload || sources[i].targets.isEmpty { sources[i].targets.insert(d.id) }
+        if toProject { settings.currentProject.destinationIDs.append(d.id) }
+        for i in sources.indices where (toProject && sources[i].mode == .offload) || sources[i].targets.isEmpty { sources[i].targets.insert(d.id) }
         // A volume that now hosts a destination is no longer offered as a source.
         sources.removeAll { s in !s.isFolder && (url.path == s.url.path || url.path.hasPrefix(s.url.path + "/")) }
         return d
@@ -367,10 +385,84 @@ final class OffloadModel: ObservableObject {
         if let i = settings.destinations.firstIndex(where: { $0.id == d.id }) { settings.destinations[i].kind = k }
     }
 
+    /// Forgets a destination everywhere (COPY's Remove). Projects that are not open keep its id, which
+    /// no longer matches anything.
     func removeDestination(_ d: DestinationConfig) {
         settings.destinations.removeAll { $0.id == d.id }
+        settings.currentProject.destinationIDs.removeAll { $0 == d.id }
         for i in sources.indices { sources[i].targets.remove(d.id) }
         for i in settings.rules.indices { settings.rules[i].destinationIDs.removeAll { $0 == d.id } }
+    }
+
+    /// The open project's cards go there too (from now on: cards not started yet are linked to it).
+    func addToProject(_ d: DestinationConfig) {
+        guard !settings.currentProject.destinationIDs.contains(d.id) else { return }
+        settings.currentProject.destinationIDs.append(d.id)
+        if d.receivesEveryCard {
+            for i in sources.indices where sources[i].mode == .offload && !hasStarted(sources[i]) { sources[i].targets.insert(d.id) }
+        }
+    }
+
+    /// The open project's cards no longer go there; the destination stays for COPY and other projects.
+    func removeFromProject(_ d: DestinationConfig) {
+        settings.currentProject.destinationIDs.removeAll { $0 == d.id }
+        for i in sources.indices where sources[i].mode == .offload { sources[i].targets.remove(d.id) }
+    }
+
+    private func hasStarted(_ s: SourceItem) -> Bool { jobs.contains { $0.sourceID == s.id && ($0.isActive || $0.state == .sealed || $0.state == .copied) } }
+
+    // MARK: Projects
+
+    /// Every project saved, the most recently used first.
+    func projectList() -> [ProjectSummary] {
+        guard let f = settingsFolder else { return [ProjectSummary(id: settings.currentProject.id, name: settings.project.name,
+                                                                   shootDay: settings.project.shootDay, modified: Date())] }
+        let list = AppSettings.projectList(in: f)
+        return list.contains { $0.id == settings.currentProject.id } ? list
+            : [ProjectSummary(id: settings.currentProject.id, name: settings.project.name, shootDay: settings.project.shootDay, modified: Date())] + list
+    }
+
+    /// Another project can be opened unless shoot cards are being copied for this one.
+    var canSwitchProject: Bool { !jobs.contains { $0.mode == .offload && $0.isActive } }
+
+    func openProject(_ id: UUID) {
+        guard id != settings.currentProject.id else { return }
+        guard canSwitchProject else { lastError = "Shoot cards are being copied for \(settings.project.name): open another project once they are done."; return }
+        guard let f = settingsFolder, let p = AppSettings.readProject(id, in: f) else { lastError = "That project could not be read."; return }
+        settings.currentProject = p
+        settings.preferences.currentProjectID = p.id
+        relinkWaitingCards()
+    }
+
+    /// A new project, opened at once: DAY01, card 1. `likeCurrent` keeps the open project's template,
+    /// checksums and destinations (a second unit, a new season); otherwise it starts from the defaults
+    /// with no destination.
+    func newProject(name: String, likeCurrent: Bool) {
+        guard canSwitchProject else { lastError = "Shoot cards are being copied for \(settings.project.name): start another project once they are done."; return }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        var p = Project()
+        p.info = ProjectInfo(name: trimmed.isEmpty ? "Project" : trimmed, shootDay: "DAY01", operatorName: settings.project.operatorName,
+                             cameraLetter: settings.project.cameraLetter, nextCounter: 1)
+        if likeCurrent {
+            p.preset = settings.preset
+            p.destinationIDs = settings.currentProject.destinationIDs
+        }
+        settings.currentProject = p
+        settings.preferences.currentProjectID = p.id
+        relinkWaitingCards()
+    }
+
+    /// Cards waiting in OFFLOAD go to the open project's destinations.
+    private func relinkWaitingCards() {
+        let every = Set(settings.destinations(for: .offload).filter(\.receivesEveryCard).map(\.id))
+        for i in sources.indices where sources[i].mode == .offload && !hasStarted(sources[i]) { sources[i].targets = every }
+    }
+
+    func showProjectsFolder() {
+        guard let f = settingsFolder else { return }
+        let dir = AppSettings.projectsFolder(in: f)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
     }
 
     /// The configured destination a copied folder lives in, by name; else its folder name.
@@ -398,7 +490,7 @@ final class OffloadModel: ObservableObject {
     // MARK: SMB
 
     /// Mount a share and add it as a destination (or the folder `subpath` inside it).
-    func connectShare(_ urlString: String, user: String, password: String, subpath: String = "") async {
+    func connectShare(_ urlString: String, user: String, password: String, subpath: String = "", toProject: Bool = true) async {
         // A password typed into the address (smb://user:pw@server/share) is used, then kept only in the keychain:
         // settings.json stores smb://server/share and the user name.
         let parts = SMBAddress.split(urlString)
@@ -407,7 +499,7 @@ final class OffloadModel: ObservableObject {
             let mount = try await Task.detached { try SMB.mount(s, user: u.isEmpty ? nil : u, password: p.isEmpty ? nil : p) }.value
             let folder = subpath.isEmpty ? mount : mount.appendingPathComponent(subpath, isDirectory: true)
             VolumeMonitor().refresh()
-            addDestination(folder, kind: .nas, remoteURL: s, remoteUser: u.isEmpty ? nil : u)
+            addDestination(folder, kind: .nas, remoteURL: s, remoteUser: u.isEmpty ? nil : u, toProject: toProject)
         } catch {
             lastError = "\(error)"
         }
@@ -464,14 +556,21 @@ final class OffloadModel: ObservableObject {
     // MARK: Paths
 
     func context(for s: SourceItem) -> FolderTemplate.Context {
-        FolderTemplate.Context(project: settings.project.name, shootDay: settings.project.shootDay,
-                               shootDate: ShootDate.date(for: Date(), rolloverHour: settings.preset.dayRolloverHour),
-                               media: s.info.media.rawValue, card: s.label, source: s.name, dit: settings.project.operatorName,
-                               counter: settings.project.nextCounter)
+        let offload = s.mode == .offload
+        return FolderTemplate.Context(project: offload ? settings.project.name : "", shootDay: offload ? settings.project.shootDay : "",
+                                      shootDate: ShootDate.date(for: Date(), rolloverHour: settings.preset(for: s.mode).dayRolloverHour),
+                                      media: s.info.media.rawValue, card: s.label, source: s.name, dit: author(for: s.mode) ?? "",
+                                      counter: offload ? settings.project.nextCounter : 0)
     }
 
     func template(for mode: SourceMode) -> FolderTemplate {
-        mode == .offload ? settings.preset.folderTemplate : settings.preset.dataTemplate
+        mode == .offload ? settings.preset.folderTemplate : settings.copyPreset.dataTemplate
+    }
+
+    /// Who signs: the project's DIT for shoot cards, the operator in the preferences for COPY (and TAPE).
+    func author(for mode: SourceMode) -> String? {
+        let n = mode == .offload ? settings.project.operatorName : settings.preferences.operatorName
+        return n.isEmpty ? nil : n
     }
 
     func relativePath(for s: SourceItem) -> String {
@@ -515,11 +614,14 @@ final class OffloadModel: ObservableObject {
         let dests = all.filter { !$0.isCloud }
         let clouds = all.filter(\.isCloud)
         let rel = relativePath(for: s)
-        var opts = settings.preset.copyOptions(authors: settings.project.operatorName.isEmpty ? [] : [settings.project.operatorName])
+        let preset = settings.preset(for: s.mode)
+        var opts = preset.copyOptions(authors: author(for: s.mode).map { [$0] } ?? [])
         let rule = s.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
         opts.incremental = rule?.incremental ?? (s.mode == .copy)
         let spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
         let job = TransferJob(sourceID: s.id, label: s.label, info: s.info, spec: spec, destinationIDs: dests.map(\.id), mode: s.mode, ruleID: s.ruleID)
+        job.project = s.mode == .offload ? settings.project : nil
+        job.preset = preset
         job.cloud = makeCloudJobs(for: s, destinations: clouds, options: opts, relativePath: rel)
         job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(all.map(\.name).joined(separator: ", "))/\(rel)")
         if opts.incremental { job.append("Incremental: files already sealed on the destinations are kept as they are") }
@@ -606,11 +708,10 @@ final class OffloadModel: ObservableObject {
                    job.state == .failed ? .error : .info)
 
         var certPath: String?
-        if settings.preset.writeCertificate {
+        if job.preset.writeCertificate {
             let number = String(format: "%04d", settings.nextReportNumber)
             settings.nextReportNumber += 1
-            var project = settings.project
-            if job.mode == .copy { project.shootDay = "" }
+            let project = certificateProject(for: job)
             let cert = Certificate(result: r, options: job.spec.options, project: project, card: job.label, info: job.info,
                                    reportNumber: number)
             let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
@@ -618,7 +719,7 @@ final class OffloadModel: ObservableObject {
             // Shoot cards get a picture report, read from the sealed copy (never the card).
             let sealedCopy = r.destinations.first { $0.state == .sealed }?.url
             let clipPaths = sealedCopy.map { ClipAnalyzer.clips(in: $0, paths: Array(r.sourceHashes.keys)) } ?? []
-            if job.mode == .offload && settings.preset.pictureReport && !clipPaths.isEmpty, let copy = sealedCopy {
+            if job.mode == .offload && job.preset.pictureReport && !clipPaths.isEmpty, let copy = sealedCopy {
                 job.append("Building the picture report (\(clipPaths.count) clip\(clipPaths.count == 1 ? "" : "s"))")
                 let historyID = job.id
                 Task.detached(priority: .utility) {
@@ -633,8 +734,8 @@ final class OffloadModel: ObservableObject {
                 certPath = job.certificate?.path
             }
         }
-        history.insert(HistoryEntry(id: job.id, date: Date(), project: settings.project.name,
-                                    shootDay: job.mode == .offload ? settings.project.shootDay : "",
+        history.insert(HistoryEntry(id: job.id, date: Date(), project: job.project?.name ?? "",
+                                    shootDay: job.project?.shootDay ?? "",
                                     card: job.label, files: r.fileCount, bytes: r.byteCount, sealed: r.isSealed,
                                     destinations: r.destinations.map(\.url.path), states: r.destinations.map(\.state.rawValue),
                                     certificate: certPath, mode: job.mode), at: 0)
@@ -647,7 +748,7 @@ final class OffloadModel: ObservableObject {
 
         releaseCloudJobs(of: job, result: r)
         let rule = job.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
-        let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && settings.preset.ejectWhenSealed)
+        let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && job.preset.ejectWhenSealed)
         if ok, wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable,
            !jobs.contains(where: { $0.sourceID == s.id && $0.isActive }) {
             eject(s, force: true)
@@ -724,6 +825,8 @@ final class OffloadModel: ObservableObject {
                 let info = CardInfo(kind: .arri, media: .camera, formatDescription: "ARRI · MXF HDE", clipCount: job.info.clipCount, reelName: nil)
                 let copy = TransferJob(sourceID: output.path, label: job.label + "_HDE", info: info, spec: spec,
                                        destinationIDs: others.map(\.0), mode: .offload)
+                copy.project = job.project
+                copy.preset = job.preset
                 copy.append("HDE copy: \(output.path) → \(others.map { self.destinationName(forPath: $0.1.path) }.joined(separator: ", "))")
                 self.jobs.insert(copy, at: 0)
                 self.runNext()
@@ -737,6 +840,11 @@ final class OffloadModel: ObservableObject {
         for j in jobs where j.state == .queued { j.state = .interrupted; j.append("Not started", .warning) }
     }
 
+    /// What a certificate names: the card's project, or for COPY only the operator who signs.
+    func certificateProject(for job: TransferJob) -> ProjectInfo {
+        job.project ?? ProjectInfo(name: "", shootDay: "", operatorName: settings.preferences.operatorName, cameraLetter: "", nextCounter: 0)
+    }
+
     /// Run an interrupted job again: the journal skips what is already safe.
     func resume(_ job: TransferJob) {
         // Sent only to clouds: its uploads resume (what they sent is read back, not sent again).
@@ -747,6 +855,8 @@ final class OffloadModel: ObservableObject {
         let again = TransferJob(sourceID: job.sourceID, label: job.label, info: job.info, spec: job.spec,
                                 destinationIDs: job.destinationIDs, mode: job.mode, ruleID: job.ruleID)
         again.cloud = job.cloud
+        again.project = job.project
+        again.preset = job.preset
         again.append("Resuming job \(job.spec.id.uuidString)")
         jobs.removeAll { $0.id == job.id }
         jobs.insert(again, at: 0)

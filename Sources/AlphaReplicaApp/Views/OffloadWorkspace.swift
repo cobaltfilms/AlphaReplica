@@ -123,7 +123,7 @@ struct SourceCard: View {
             if let cap = source.capacity, cap > 0 {
                 Bar(fraction: Double(source.usedBytes) / Double(cap), color: Theme.rgb(0x5A5A5A))
             }
-            if !model.settings.destinations.isEmpty {
+            if !model.settings.destinations(for: source.mode).isEmpty {
                 FlowLinks(source: source)
             }
             Text("→ \(model.relativePath(for: source))/").font(Theme.mono(9.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.head)
@@ -166,7 +166,7 @@ struct FlowLinks: View {
     let source: SourceItem
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(model.settings.destinations) { d in
+            ForEach(model.settings.destinations(for: source.mode)) { d in
                 let on = source.targets.contains(d.id)
                 Button { model.toggleLink(source: source, destination: d.id) } label: {
                     HStack(spacing: 4) {
@@ -204,7 +204,7 @@ struct OtherDriveRow: View {
                 Button("Copy this drive as it is") { model.addSourceFolder(volume.url, mode: .copy) }
                 Button("Copy a folder from it…") { browsing = true }
                 Button("Offload it as a shoot card") { model.addSourceFolder(volume.url, mode: .offload) }
-                Button("Use as destination") { model.addDestination(volume.url) }
+                Button("Use as destination") { model.addDestination(volume.url, toProject: false) }
             } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.t2) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         }
@@ -245,23 +245,32 @@ struct DestinationsPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PaneHeader(tabs: ["Destinations", "Settings"], selected: $tab, note: "\(model.settings.destinations.count)")
+            PaneHeader(tabs: ["Destinations", "Settings"], selected: $tab, note: "\(model.settings.destinations(for: mode).count)")
             ScrollView {
                 if tab == 0 { destinations } else { SettingsPanel(mode: mode) }
             }
         }
         .background(Theme.b2)
-        .sheet(isPresented: $connecting) { ConnectShareSheet().environmentObject(model) }
-        .sheet(isPresented: $addingCloud) { CloudDestinationSheet().environmentObject(model) }
+        .sheet(isPresented: $connecting) { ConnectShareSheet(toProject: mode == .offload).environmentObject(model) }
+        .sheet(isPresented: $addingCloud) { CloudDestinationSheet(toProject: mode == .offload).environmentObject(model) }
         .sheet(isPresented: $browsing) {
-            FolderBrowser(title: "Choose where copies go", action: "Add", allowsNewFolder: true) { model.addDestination($0) }
+            FolderBrowser(title: "Choose where copies go", action: "Add", allowsNewFolder: true) { model.addDestination($0, toProject: mode == .offload) }
         }
     }
 
     var destinations: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(title: "Copies go to", note: "drag a source here")
-            ForEach(model.settings.destinations) { d in DestinationCard(destination: d) }
+            SectionLabel(title: mode == .offload ? "\(model.settings.project.name)'s cards go to" : "Copies go to", note: "drag a source here")
+            ForEach(model.settings.destinations(for: mode)) { d in DestinationCard(destination: d, mode: mode) }
+            if mode == .offload {
+                let others = model.settings.destinations.filter { d in !model.settings.currentProject.destinationIDs.contains(d.id) }
+                if !others.isEmpty {
+                    Menu("Use a destination of another project or of COPY (\(others.count))") {
+                        ForEach(others) { d in Button("\(d.name) — \(d.kind.title)") { model.addToProject(d) } }
+                    }
+                    .menuStyle(.borderlessButton).fixedSize().font(Theme.ui(11)).padding(.horizontal, 12).padding(.bottom, 4)
+                }
+            }
             HStack(spacing: 8) {
                 Button { browsing = true } label: {
                     Text("Add a drive or folder…").font(Theme.ui(11)).foregroundStyle(dropHover ? Theme.accent : Theme.t3)
@@ -269,7 +278,7 @@ struct DestinationsPane: View {
                         .background(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? Theme.accent : Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
                 .buttonStyle(.plain)
-                .dropDestination(for: URL.self) { urls, _ in urls.forEach { model.addDestination($0) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
+                .dropDestination(for: URL.self) { urls, _ in urls.forEach { model.addDestination($0, toProject: mode == .offload) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
                 Button { connecting = true } label: {
                     Label("Share", systemImage: "network").font(Theme.ui(11)).foregroundStyle(Theme.t3)
                         .frame(width: 86, height: 40)
@@ -296,6 +305,7 @@ struct DestinationsPane: View {
 struct DestinationCard: View {
     @EnvironmentObject var model: OffloadModel
     let destination: DestinationConfig
+    var mode: SourceMode = .offload
     @State private var dropHover = false
     @State private var editingCloud = false
 
@@ -348,10 +358,19 @@ struct DestinationCard: View {
                 if let i = model.settings.destinations.firstIndex(where: { $0.id == d.id }) { model.settings.destinations[i].receivesEveryCard = v }
             }))
             Divider()
-            Button("Remove destination") { model.removeDestination(d) }
+            removeButtons(d)
         }
         .onTapGesture(count: 2) { editingCloud = true }
         .sheet(isPresented: $editingCloud) { CloudDestinationSheet(editing: d).environmentObject(model) }
+    }
+
+    /// OFFLOAD: the project stops using it (COPY and other projects keep it). COPY: forgotten everywhere.
+    @ViewBuilder func removeButtons(_ d: DestinationConfig) -> some View {
+        if mode == .offload {
+            Button("Remove from \(model.settings.project.name)") { model.removeFromProject(d) }
+        } else {
+            Button("Remove destination") { model.removeDestination(d) }
+        }
     }
 
     @ViewBuilder var driveCard: some View {
@@ -423,7 +442,7 @@ struct DestinationCard: View {
             }))
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([d.url]) }
             Divider()
-            Button("Remove destination") { model.removeDestination(d) }
+            removeButtons(d)
         }
     }
 }
@@ -431,6 +450,8 @@ struct DestinationCard: View {
 struct ConnectShareSheet: View {
     @EnvironmentObject var model: OffloadModel
     @Environment(\.dismiss) private var dismiss
+    /// Added from OFFLOAD: the open project uses it too.
+    var toProject = true
     @State private var url = "smb://"
     @State private var user = ""
     @State private var password = ""
@@ -457,7 +478,7 @@ struct ConnectShareSheet: View {
                     busy = true
                     Task {
                         await model.connectShare(url.trimmingCharacters(in: .whitespaces), user: user, password: password,
-                                                 subpath: folder.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")))
+                                                 subpath: folder.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")), toProject: toProject)
                         busy = false
                         if model.lastError == nil { dismiss() }
                     }
@@ -473,15 +494,26 @@ struct ConnectShareSheet: View {
 struct SettingsPanel: View {
     @EnvironmentObject var model: OffloadModel
     let mode: SourceMode
-    var preset: Binding<Preset> { $model.settings.preset }
+    /// OFFLOAD: the open project's. COPY: the preferences' (COPY has no project).
+    var preset: Binding<Preset> { mode == .offload ? $model.settings.preset : $model.settings.copyPreset }
 
     var templateBinding: Binding<String> {
         Binding(get: { model.template(for: mode).pattern },
-                set: { v in if mode == .offload { model.settings.preset.folderTemplate = FolderTemplate(v) } else { model.settings.preset.dataTemplate = FolderTemplate(v) } })
+                set: { v in if mode == .offload { model.settings.preset.folderTemplate = FolderTemplate(v) } else { model.settings.copyPreset.dataTemplate = FolderTemplate(v) } })
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            Text(mode == .offload ? "These settings belong to the project \(model.settings.project.name)."
+                                  : "COPY has no project: these settings are your preferences.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 10).fixedSize(horizontal: false, vertical: true)
+            if mode == .copy {
+                SectionLabel(title: "Operator")
+                TextField("", text: $model.settings.preferences.operatorName, prompt: Text("Signs copies and tapes"))
+                    .textFieldStyle(.plain).font(Theme.ui(11.5))
+                    .padding(8).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
+                    .padding(.horizontal, 12)
+            }
             SectionLabel(title: mode == .offload ? "Folder for shoot cards" : "Folder for copies")
             TextField("", text: templateBinding)
                 .textFieldStyle(.plain).font(Theme.mono(11))
@@ -508,21 +540,21 @@ struct SettingsPanel: View {
                 Text("Read back every copy").tag(VerificationMode.readBack)
             }
             .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12)
-            Text(model.settings.preset.verification == .readBack
+            Text(preset.wrappedValue.verification == .readBack
                  ? "Each copy is read back from the drive and compared. Only then is it sealed with an ASC MHL."
                  : "Fast, but nothing proves the copies are intact. Copies are not sealed.")
-                .font(Theme.ui(10.5)).foregroundStyle(model.settings.preset.verification == .readBack ? Theme.t3 : Theme.warn)
+                .font(Theme.ui(10.5)).foregroundStyle(preset.wrappedValue.verification == .readBack ? Theme.t3 : Theme.warn)
                 .padding(.horizontal, 12).padding(.top, 5).fixedSize(horizontal: false, vertical: true)
             Toggle("Re-read the source after copying", isOn: preset.rereadSource).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 8)
 
             SectionLabel(title: "Checksums", note: "first one is read back")
             ForEach([HashAlgorithm.xxh128, .xxh64, .md5, .sha1], id: \.self) { a in
-                Toggle(isOn: Binding(get: { model.settings.preset.algorithms.contains(a) }, set: { on in
-                    var list = model.settings.preset.algorithms
+                Toggle(isOn: Binding(get: { preset.wrappedValue.algorithms.contains(a) }, set: { on in
+                    var list = preset.wrappedValue.algorithms
                     if on { if !list.contains(a) { list.append(a) } } else { list.removeAll { $0 == a } }
                     if list.isEmpty { list = [.xxh128] }
                     list.sort { ($0 == .xxh128 ? 0 : 1, $0) < ($1 == .xxh128 ? 0 : 1, $1) }
-                    model.settings.preset.algorithms = list
+                    preset.wrappedValue.algorithms = list
                 })) {
                     HStack {
                         Text(a.name).font(Theme.mono(11.5))

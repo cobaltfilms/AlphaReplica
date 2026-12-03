@@ -80,18 +80,20 @@ extension OffloadModel {
 
     @discardableResult
     func addCloudDestination(remote: String, path: String, name: String, verification: CloudVerification = .readBack,
-                             transfers: Int = 4, bandwidthLimit: String = "") -> DestinationConfig? {
+                             transfers: Int = 4, bandwidthLimit: String = "", toProject: Bool = true) -> DestinationConfig? {
         let cloud = CloudDestination(remote: remote, path: path, verification: verification, transfers: transfers, bandwidthLimit: bandwidthLimit)
         if let p = cloud.target.problem { lastError = "This cloud folder cannot be used: \(p)."; return nil }
         let spec = cloud.target.rcloneSpec
-        guard !settings.destinations.contains(where: { $0.cloud?.target == cloud.target }) else {
+        if let known = settings.destinations.first(where: { $0.cloud?.target == cloud.target }) {
+            if toProject && !settings.currentProject.destinationIDs.contains(known.id) { addToProject(known); return known }
             lastError = "\(spec) is already a destination."
             return nil
         }
         let d = DestinationConfig(path: spec, name: name.isEmpty ? (remote.isEmpty ? URL(fileURLWithPath: path).lastPathComponent : remote) : name,
                                   kind: .cloud, receivesEveryCard: true, cloud: cloud)
         settings.destinations.append(d)
-        for i in sources.indices where sources[i].mode == .offload || sources[i].targets.isEmpty { sources[i].targets.insert(d.id) }
+        if toProject { settings.currentProject.destinationIDs.append(d.id) }
+        for i in sources.indices where (toProject && sources[i].mode == .offload) || sources[i].targets.isEmpty { sources[i].targets.insert(d.id) }
         return d
     }
 
@@ -227,11 +229,10 @@ extension OffloadModel {
                       + " · sent \(ByteCount.format(r.uploadedBytes)) in \(String(format: "%.0f", secs)) s"
                       + (r.healed.isEmpty ? "" : " · \(r.healed.count) sent again after a mismatch"), r.state == .failed ? .error : .info)
 
-        if settings.preset.writeCertificate {
+        if parent.preset.writeCertificate {
             let number = String(format: "%04d", settings.nextReportNumber)
             settings.nextReportNumber += 1
-            var project = settings.project
-            if parent.mode == .copy { project.shootDay = "" }
+            let project = certificateProject(for: parent)
             let cert = Certificate(cloud: r, options: c.options, project: project, card: parent.label, info: parent.info, reportNumber: number)
             let df = DateFormatter(); df.dateFormat = "yyyy-MM-dd"
             do {
@@ -248,8 +249,8 @@ extension OffloadModel {
             history[i].states.append(r.state.rawValue)
             if parent.spec.destinations.isEmpty { history[i].sealed = history[i].sealed && r.state == .sealed }
         } else {
-            history.insert(HistoryEntry(id: parent.id, date: Date(), project: settings.project.name,
-                                        shootDay: parent.mode == .offload ? settings.project.shootDay : "", card: parent.label,
+            history.insert(HistoryEntry(id: parent.id, date: Date(), project: parent.project?.name ?? "",
+                                        shootDay: parent.project?.shootDay ?? "", card: parent.label,
                                         files: r.fileCount, bytes: r.byteCount, sealed: r.state == .sealed,
                                         destinations: [r.target.rcloneSpec], states: [r.state.rawValue],
                                         certificate: c.certificate?.path, mode: parent.mode), at: 0)
@@ -270,7 +271,7 @@ extension OffloadModel {
             : job.cloud.allSatisfy(\.isDone) ? .copied
             : job.cloud.contains { $0.state == .interrupted } ? .interrupted : .failed
         let rule = job.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
-        let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && settings.preset.ejectWhenSealed)
+        let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && job.preset.ejectWhenSealed)
         if job.cloud.allSatisfy(\.isDone), wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable,
            !jobs.contains(where: { $0.sourceID == s.id && ($0.isActive || $0.cloud.contains(where: \.isActive)) }) {
             eject(s, force: true)

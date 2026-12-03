@@ -91,9 +91,10 @@ enum SelfTest {
 
         // A cloud destination whose details are unreadable stays a cloud destination, never a local folder.
         let odd = #"{"destinations":[{"id":"0B2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B10","kind":"cloud","name":"W","path":"wasabi:bucket","cloud":{"remote":7}}]}"#
-        let oddURL = root.appendingPathComponent("settings-cloud.json")
-        try? Data(odd.utf8).write(to: oddURL)
-        let oddSettings = AppSettings.load(from: oddURL)
+        let oddFolder = root.appendingPathComponent("settings-cloud", isDirectory: true)
+        try? fm.createDirectory(at: oddFolder, withIntermediateDirectories: true)
+        try? Data(odd.utf8).write(to: AppSettings.legacyURL(in: oddFolder))
+        let oddSettings = AppSettings.load(from: oddFolder)
         ok = check(oddSettings.destinations.first?.isCloud == true && oddSettings.destinations.first?.cloud?.target.problem != nil,
                    "an unreadable cloud destination stays a cloud destination that refuses to run") && ok
 
@@ -139,6 +140,42 @@ enum SelfTest {
         return ok
     }
 
+    /// Projects: OFFLOAD's destinations are the open project's, a new project starts at DAY01 with its own,
+    /// switching relinks waiting cards and keeps each project's settings; COPY sees every destination.
+    static func projects(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let folder = tmp.appendingPathComponent("projects-settings", isDirectory: true)
+        let raid = tmp.appendingPathComponent("P_RAID"), nas = tmp.appendingPathComponent("P_NAS"), card = tmp.appendingPathComponent("P_CARD")
+        for d in [raid, nas, card] { try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        try? Data("x".utf8).write(to: card.appendingPathComponent("clip.mov"))
+        let m = OffloadModel(persist: false, settingsFolder: folder, journal: nil)
+        m.settings.project.name = "FIRST"
+        m.settings.project.shootDay = "DAY07"
+        m.settings.preset.algorithms = [.md5]
+        m.addDestination(raid, kind: .raid)
+        let first = m.settings.currentProject.id
+        m.newProject(name: "SECOND", likeCurrent: false)
+        m.addDestination(nas, kind: .nas)
+        m.addDestination(raid, kind: .raid, toProject: false)                 // COPY's Add: stays out of the project
+        ok = check(m.settings.project.name == "SECOND" && m.settings.project.shootDay == "DAY01" && m.settings.project.nextCounter == 1
+                   && m.settings.destinations(for: .offload).map(\.path) == [nas.path] && m.settings.destinations(for: .copy).count == 2,
+                   "a new project has its own destinations; COPY sees every one") && ok
+        m.addSourceFolder(card, mode: .offload)
+        ok = check(m.sources.first?.targets == Set(m.settings.destinations(for: .offload).map(\.id)), "a card goes to the project's destinations") && ok
+        m.openProject(first)
+        ok = check(m.settings.project.name == "FIRST" && m.settings.project.shootDay == "DAY07" && m.settings.preset.algorithms == [.md5]
+                   && m.sources.first?.targets == Set([m.settings.destinations.first { $0.path == raid.path }!.id]),
+                   "opening a project brings back its settings and relinks the waiting card") && ok
+        let list = m.projectList()
+        ok = check(list.count == 2 && list.first?.name == "FIRST", "both projects are listed, the one just opened first") && ok
+        let reread = AppSettings.load(from: folder)
+        ok = check(reread.currentProject.id == first && reread.destinations.count == 2, "the open project is the one the app reopens") && ok
+        m.removeFromProject(m.settings.destinations(for: .offload)[0])
+        ok = check(m.settings.destinations(for: .offload).isEmpty && m.settings.destinations.count == 2 && m.sources.first?.targets.isEmpty == true,
+                   "removing a destination from a project keeps it for COPY") && ok
+        return ok
+    }
+
     static func wait(_ m: OffloadModel, seconds: TimeInterval, until done: () -> Bool) {
         let deadline = Date().addingTimeInterval(seconds)
         while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -149,23 +186,28 @@ enum SelfTest {
         var ok = true
         // 1. A settings.json written by the previous version keeps everything.
         let old = #"{"destinations":[{"id":"8D2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B10","kind":"shuttle","name":"NAVETTE_01","path":"/Volumes/NAVETTE_01","receivesEveryCard":true}],"nextReportNumber":3,"preset":{"algorithms":["xxh128"],"dayRolloverHour":4,"ejectWhenSealed":false,"folderTemplate":{"pattern":"{project}/{card}"},"name":"Default","rereadSource":false,"verification":"readback","writeCertificate":true},"project":{"cameraLetter":"A","name":"PROJET","nextCounter":1,"operatorName":"","shootDay":"DAY01"}}"#
-        let oldURL = tmp.appendingPathComponent("settings-old.json")
-        try? Data(old.utf8).write(to: oldURL)
-        let migrated = AppSettings.load(from: oldURL)
+        func legacyFolder(_ json: String, _ name: String) -> URL {
+            let f = tmp.appendingPathComponent(name, isDirectory: true)
+            try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+            try? Data(json.utf8).write(to: AppSettings.legacyURL(in: f))
+            return f
+        }
+        let oldFolder = legacyFolder(old, "settings-old")
+        let migrated = AppSettings.load(from: oldFolder)
         // 1b. An smb://user:password@ share from an earlier version: the password leaves settings.json
         //     (to a stand-in keychain here), everything else stays; a refused keychain drops it with a message.
         let withShare = #"{"destinations":[{"id":"8D2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B11","kind":"nas","name":"PROJECTS","path":"/Volumes/PROJECTS","remoteURL":"smb://dit:s3cret@192.0.2.10/PROJECTS"},{"id":"8D2C1B53-2C6E-4A51-9C3B-1F0E5C6A7B12","kind":"raid","name":"RAID","path":"/Volumes/RAID"}],"nextReportNumber":7,"project":{"cameraLetter":"B","name":"PROJET","nextCounter":4,"operatorName":"A. Dupont","shootDay":"DAY02"},"notifications":{"webhookURL":"https://hooks.example.org/legacy"}}"#
-        try? Data(withShare.utf8).write(to: tmp.appendingPathComponent("settings-share.json"))
-        var shared = AppSettings.load(from: tmp.appendingPathComponent("settings-share.json"))
+        let shareFolder = legacyFolder(withShare, "settings-share")
+        var shared = AppSettings.load(from: shareFolder)
         var kept: [String: String] = [:]
         let notes = shared.moveSMBPasswordsToKeychain { kept[$0] = $1; return true }
         ok = check(shared.destinations[0].remoteURL == "smb://192.0.2.10/PROJECTS" && shared.destinations[0].remoteUser == "dit"
                    && kept == ["smb:smb://192.0.2.10/projects": "s3cret"] && notes.count == 1 && !notes[0].contains("s3cret")
                    && shared.destinations[1].path == "/Volumes/RAID" && shared.nextReportNumber == 7 && shared.project.name == "PROJET"
                    && shared.project.operatorName == "A. Dupont", "an SMB password saved in settings.json moves to the keychain, nothing else changes") && ok
-        var refused = AppSettings.load(from: tmp.appendingPathComponent("settings-share.json"))
+        var refused = AppSettings.load(from: legacyFolder(withShare, "settings-share-refused"))
         let dropped = refused.moveSMBPasswordsToKeychain { _, _ in false }
-        let encoded = String(decoding: (try? JSONEncoder().encode(refused)) ?? Data(), as: UTF8.self)
+        let encoded = String(decoding: (try? JSONEncoder().encode(refused.destinations)) ?? Data(), as: UTF8.self)
         ok = check(!encoded.contains("s3cret") && dropped.first?.contains("Connect to the share again") == true,
                    "a password the keychain refuses is dropped from settings.json, with a message") && ok
         // 1c. The legacy webhook: an edit moves it to the keychain, clearing it switches it off everywhere.
@@ -179,8 +221,26 @@ enum SelfTest {
 
         ok = check(migrated.destinations.first?.name == "NAVETTE_01" && migrated.destinations.first?.kind == .shuttle
                    && migrated.project.name == "PROJET" && migrated.preset.folderTemplate.pattern == "{project}/{card}"
-                   && migrated.nextReportNumber == 3 && migrated.preset.dataTemplate.pattern == "{card}" && migrated.rules.isEmpty,
+                   && migrated.nextReportNumber == 3 && migrated.copyPreset.dataTemplate.pattern == "{card}" && migrated.rules.isEmpty,
                    "previous settings.json migrates without losing anything") && ok
+        // 1d. Projects: the old file becomes preferences + destinations + one project offloading to all of them,
+        //     kept beside them as settings.before-projects.json (without the SMB password).
+        let fm = FileManager.default
+        ok = check(fm.fileExists(atPath: AppSettings.preferencesURL(in: oldFolder).path)
+                   && fm.fileExists(atPath: AppSettings.destinationsURL(in: oldFolder).path)
+                   && fm.fileExists(atPath: AppSettings.projectURL(migrated.currentProject.id, in: oldFolder).path)
+                   && !fm.fileExists(atPath: AppSettings.legacyURL(in: oldFolder).path)
+                   && fm.fileExists(atPath: AppSettings.legacyKeptURL(in: oldFolder).path)
+                   && migrated.currentProject.destinationIDs == migrated.destinations.map(\.id)
+                   && migrated.copyPreset.algorithms == [.xxh128] && migrated.preset.algorithms == [.xxh128],
+                   "settings.json becomes preferences, destinations and a project, and is kept aside") && ok
+        ok = check(AppSettings.load(from: oldFolder) == migrated, "the new files read back as they were written") && ok
+        let keptShare = (try? String(contentsOf: AppSettings.legacyKeptURL(in: shareFolder), encoding: .utf8)) ?? "missing"
+        let newShare = (try? String(contentsOf: AppSettings.destinationsURL(in: shareFolder), encoding: .utf8)) ?? "missing"
+        ok = check(!keptShare.contains("s3cret") && keptShare.contains("A. Dupont") && !newShare.contains("s3cret")
+                   && shared.preferences.operatorName == "A. Dupont",
+                   "no SMB password in the kept settings.json or the new files; the DIT signs COPY") && ok
+        ok = check(projects(tmp: tmp, check: check), "projects") && ok
 
         // 2. COPY mode + a drive rule on a "shuttle".
         let shuttle = tmp.appendingPathComponent("NAVETTE_TEST")

@@ -326,6 +326,43 @@ OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
 - Destinations are shared; each workspace has its own sources, transfers and Start button.
 - A working drive full of WAVs next to video is a drive (COPY), not a sound card.
 
+## 4c. Projects, preferences, tape in OFFLOAD (Paul, 2026-12-03)
+
+Not every use needs a project: only OFFLOAD has one.
+
+- **Three layers, three kinds of files** in `~/Library/Application Support/AlphaReplica/`:
+  - `preferences.json` — this Mac and its operator: notifications, menu bar, updates, cloud uploads,
+    LTO drive/LTFS/Cockpit, report numbering, COPY's template and checksums, the operator who signs
+    COPY and TAPE, the open project;
+  - `destinations.json` — **one list shared by every workspace and project** (RAID, NAS, shuttles,
+    clouds; tape later);
+  - `Projects/<id>.json` — one per shoot: name, shoot day and night-shoot hour, DIT, camera letter and
+    card counter, folder template, checksums, verification, certificate, picture report, eject, and
+    **the destinations it uses, chosen by the project** from the shared list.
+- **OFFLOAD** has a project menu (switch, edit, new — empty or like the open one, Show in Finder).
+  Another project cannot be opened while cards are being copied for this one; cards waiting are
+  relinked to the new project's destinations. Each transfer keeps the project and preset it started
+  with (certificate, history, eject). Removing a destination in OFFLOAD removes it from the project;
+  in COPY it forgets it everywhere.
+- **COPY and TAPE** show no project. COPY's settings are preferences. History records the project
+  of shoot cards only and filters by project or COPY.
+- **Migration**: a `settings.json` from before is split once into the three files (its project
+  becomes the first one, offloading to every destination; rules stay in the preferences), then kept
+  as `settings.before-projects.json` — without any SMB password, which goes to the keychain. An
+  older AlphaReplica opened afterwards finds no settings.json and starts empty; the new files are
+  untouched by it.
+- **Still to do, in this order**: (2) a Settings window (⌘,), export/import of a single
+  `.alphareplica` file (no passwords; cloud accounts by name or encrypted with a chosen password),
+  import with a preview of what changes, dated automatic backups (last 30) with "Revert to…", and
+  the origin of each setting shown ("Project X" / "Preferences"); (3) automation split: card rules
+  into OFFLOAD › Automation (per project), drive and folder watch rules into COPY › Watch;
+  (4) **tape as an OFFLOAD destination, fed from the sealed drive copy in an automatic queue**
+  (never in parallel from the card: tape speed, shoe-shining, rewinds for read-back would hold the
+  card), after each card or in a session (an hour, or an amount waiting); a card is never split
+  across tapes, a full tape asks for the next one; the catalogue is fed as for any archive; a card
+  sent only to tape is hashed first, then written from itself. No copy of the project file is
+  written with the rushes (Paul, 2026-12-03).
+
 ## 5. Decisions (Paul, 2026-12-01)
 1. **Licence: GPL-3.0.** Vendored xxHash (BSD-2) and reference LTFS (BSD-3) are compatible.
 2. ~~No AlphaShared dependency~~ — superseded 2026-12-01: AlphaShared and every Alpha suite app

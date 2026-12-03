@@ -49,20 +49,20 @@ struct RootView: View {
 struct TopBar: View {
     @EnvironmentObject var model: OffloadModel
     @Binding var workspace: Workspace
-    @State private var editingProject = false
 
     var body: some View {
         HStack(spacing: 12) {
             Color.clear.frame(width: 64)   // traffic lights
-            Button { editingProject = true } label: {
-                Text(model.settings.project.name).font(Theme.ui(13, .semibold))
+            // Only OFFLOAD has a project; COPY shows its own checks; TAPE, HISTORY, AUTOMATION nothing.
+            if workspace == .offload {
+                ProjectMenu()
+                Chip(text: model.settings.project.shootDay, accent: true)
             }
-            .buttonStyle(.plain)
-            .popover(isPresented: $editingProject, arrowEdge: .bottom) { ProjectEditor().environmentObject(model) }
-            .help("Project, shoot day and operator")
-            if workspace == .offload { Chip(text: model.settings.project.shootDay, accent: true) }
-            Chip(text: model.settings.preset.algorithms.map(\.name).joined(separator: " · "))
-            if model.settings.preset.verification == .readBack { Chip(text: "ASC MHL v2") } else { Chip(text: "SIZE ONLY") }
+            if let mode = workspace.mode {
+                let p = model.settings.preset(for: mode)
+                Chip(text: p.algorithms.map(\.name).joined(separator: " · "))
+                if p.verification == .readBack { Chip(text: "ASC MHL v2") } else { Chip(text: "SIZE ONLY") }
+            }
             Spacer(minLength: 8)
             HStack(spacing: 2) {
                 ForEach(Workspace.allCases, id: \.self) { w in
@@ -78,7 +78,7 @@ struct TopBar: View {
                 }
             }
             Spacer(minLength: 8)
-            StatusStrip()
+            StatusStrip(destinations: workspace == .offload ? model.settings.destinations(for: .offload) : model.settings.destinations)
             if model.isRunning {
                 Button("Stop") { model.stop() }.buttonStyle(ConsoleButtonStyle())
             }
@@ -107,12 +107,14 @@ struct TopBar: View {
 /// LEDs: one per destination (online / missing), then today's sealed count.
 struct StatusStrip: View {
     @EnvironmentObject var model: OffloadModel
+    /// OFFLOAD: the open project's; elsewhere every destination.
+    let destinations: [DestinationConfig]
     var body: some View {
         HStack(spacing: 10) {
-            if model.settings.destinations.isEmpty {
+            if destinations.isEmpty {
                 LED(label: "No destination", color: Theme.warn)
             }
-            ForEach(model.settings.destinations.prefix(5)) { d in
+            ForEach(destinations.prefix(5)) { d in
                 LED(label: d.kind.short, color: model.isOnline(d) ? Theme.ok : Theme.warn)
                     .help(model.isOnline(d) ? "\(d.name) is online" : "\(d.name) is not mounted")
             }
@@ -148,6 +150,67 @@ struct StatusBar: View {
         .frame(height: 24)
         .background(Theme.rgb(0x171717))
         .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+}
+
+/// The project OFFLOAD works for: switch, edit, start a new one.
+struct ProjectMenu: View {
+    @EnvironmentObject var model: OffloadModel
+    @State private var editing = false
+    @State private var creating = false
+
+    var body: some View {
+        Menu {
+            let current = model.settings.currentProject.id
+            ForEach(model.projectList()) { p in
+                Button { model.openProject(p.id) } label: {
+                    Text((p.id == current ? "✓ " : "") + p.name + (p.shootDay.isEmpty ? "" : "  ·  \(p.shootDay)"))
+                }
+                .disabled(p.id != current && !model.canSwitchProject)
+            }
+            Divider()
+            Button("Edit \(model.settings.project.name)…") { editing = true }
+            Button("New project…") { creating = true }.disabled(!model.canSwitchProject)
+            Divider()
+            Button("Show projects in Finder") { model.showProjectsFolder() }
+        } label: {
+            Text(model.settings.project.name).font(Theme.ui(13, .semibold))
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .help(model.canSwitchProject ? "Project: switch, edit, new" : "Cards are being copied for this project: another one can be opened once they are done")
+        .popover(isPresented: $editing, arrowEdge: .bottom) { ProjectEditor().environmentObject(model) }
+        .sheet(isPresented: $creating) { NewProjectSheet().environmentObject(model) }
+    }
+}
+
+struct NewProjectSheet: View {
+    @EnvironmentObject var model: OffloadModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var likeCurrent = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("New project").font(Theme.ui(15, .semibold))
+            Text("A project holds what OFFLOAD needs for a shoot: shoot day, DIT, card numbering, folder template, checksums and the destinations its cards go to. COPY and TAPE do not use one.")
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true)
+            Form {
+                TextField("Name", text: $name, prompt: Text("FEATURE_2027"))
+                Toggle("Same folder template, checksums and destinations as \(model.settings.project.name)", isOn: $likeCurrent)
+            }
+            .formStyle(.grouped)
+            Text(likeCurrent ? "It starts at DAY01, card 1. Change anything in it afterwards: \(model.settings.project.name) stays as it is."
+                             : "It starts at DAY01, card 1, with the default template and checksums and no destination.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Create") { model.newProject(name: name, likeCurrent: likeCurrent); dismiss() }
+                    .keyboardShortcut(.defaultAction).disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
     }
 }
 

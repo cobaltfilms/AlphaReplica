@@ -343,13 +343,33 @@ func runCloud(_ a: Args) throws -> Int32 {
             guard let eq = kv.firstIndex(of: "=") else { throw UsageError("settings are key=value, not \(kv)") }
             values[String(kv[..<eq])] = String(kv[kv.index(after: eq)...])
         }
-        for f in service.fields where values[f.key] == nil && !f.optional {
-            if f.kind == .toggle { continue }
-            guard let v = ask("\(f.label)\(f.placeholder.isEmpty ? "" : " (\(f.placeholder))"): ", secret: f.kind == .secret), !v.isEmpty else {
-                throw UsageError("\(f.key) is needed")
+        // `endpoint=…` given where the form picks a region: that is the picker's "Other…".
+        for f in service.fields where values[f.key] == nil && !f.choices.isEmpty {
+            if service.fields.contains(where: { $0.shownWhen?.key == f.key && $0.shownWhen?.values.contains(CloudService.otherChoice) == true && values[$0.key] != nil }) {
+                values[f.key] = CloudService.otherChoice
             }
-            values[f.key] = v
         }
+        for _ in 0..<2 {                                                   // a choice may show more fields
+            for f in service.visibleFields(values) where values[f.key] == nil && !f.optional {
+                switch f.kind {
+                case .toggle: continue
+                case .choice(let choices):
+                    guard service.value(f.key, in: values).isEmpty else { continue }     // its default stands
+                    stderr("\(f.label):")
+                    for c in choices where !c.value.isEmpty { stderr("  \(c.value == CloudService.otherChoice ? "(give \(service.fields.filter { $0.shownWhen?.key == f.key }.map(\.key).joined(separator: ", ")) instead)" : c.value) — \(c.label)") }
+                    guard let v = ask("\(f.key): ", secret: false), !v.isEmpty else { throw UsageError("\(f.key) is needed") }
+                    values[f.key] = v
+                case .text, .secret:
+                    guard let v = ask("\(f.label)\(f.placeholder.isEmpty ? "" : " (\(f.placeholder))"): ", secret: f.kind == .secret), !v.isEmpty else {
+                        throw UsageError("\(f.key) is needed")
+                    }
+                    values[f.key] = v
+                }
+            }
+        }
+        if let missing = service.missing(values).first { throw UsageError("\(missing.key) is needed") }
+        if let p = service.problem(values, flags: values.filter { $0.value == "true" }.mapValues { _ in true }) { throw UsageError(p) }
+        if let advice = service.advice(values) { stderr("Note: \(advice)") }
         let accounts = try CloudAccounts(rclone: rclone(a))
         var q = try accounts.create(name: name, type: service.type, parameters: service.parameters(values))
         do {
@@ -370,6 +390,16 @@ func runCloud(_ a: Args) throws -> Int32 {
             try? accounts.delete(name)
             throw error
         }
+        // Tested once, as the app does (SFTP: the server's key is pinned on this first connection).
+        let test = try accounts.checkAccount(name, type: service.type, bucket: service.bucket(values), pinHostKey: true)
+        if let key = test.hostKey { print("Server identity: \(t(key)). Compare it with the fingerprint the server's administrator gives you.") }
+        guard test.works else {
+            stderr("! \(t(test.message))")
+            if !test.detail.isEmpty { stderr("  rclone: \(t(test.detail))") }
+            stderr("The account was kept; fix it with `replica cloud remove \(t(name))` and add it again.")
+            return 1
+        }
+        print(t(test.message))
         print("\(t(name)): ready. Use it as \(t(name)):<folder>, e.g. `replica cloud check \(t(name)):\(service.pathHint)`.")
         if !service.note.isEmpty { print(t(service.note)) }
         return 0
