@@ -48,6 +48,9 @@ cp build/rclone/rclone "$APP/Contents/MacOS/rclone"
 mkdir -p "$APP/Contents/Resources/ThirdParty"
 cp Resources/ThirdParty/rclone-COPYING.txt "$APP/Contents/Resources/ThirdParty/rclone-COPYING.txt"
 cp Resources/AlphaReplica.icns "$APP/Contents/Resources/AlphaReplica.icns"
+# The Blackmagic RAW plugin's source (MIT): RAW tools builds it on the user's Mac against Blackmagic's SDK.
+mkdir -p "$APP/Contents/Resources/Plugins/braw"
+cp Plugins/braw/main.mm Plugins/braw/plugin.json Plugins/braw/LICENSE "$APP/Contents/Resources/Plugins/braw/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -180,6 +180,9 @@ Details for operators: `docs/cloud.md`.
   - RAW formats (R3D, ARRIRAW/MXF-ARRICORE, BRAW, X-OCN, Canon RAW) need vendor SDKs.
     These are free to use but not redistributable in a public repository, so they are
     **optional plugins** that the user installs or a build script fetches.
+  - Sony clips: the camera's `…M01.XML` beside each clip gives timecode and camera settings
+    for every Sony format; X-OCN pictures come from Sony RAW Viewer's `rawexporter`, run in
+    place and never copied (docs/plugins.md › Sony).
 
 ### 3.5b ARRIRAW → HDE (optional step, ALEXA 35 / 35 Xtreme / 265)
 Source: ARRI's *ARRIRAW HDE Transcoder Quick Guide 1.6.4*.

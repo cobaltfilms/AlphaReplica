@@ -77,6 +77,8 @@ public enum ClipAnalyzer {
             applyAVFoundation(url, to: &info)
             info.source = "AVFoundation"
         }
+        // A Sony camera's XML beside the clip: camera settings, and what ffprobe cannot name (X-OCN).
+        if let sony = SonyClipXML.info(for: url) { apply(sony: sony, to: &info) }
         // Vendor tools and plugins: their metadata wins where they have it.
         let providers = MediaProviders.providers(for: ext)
         var stillProvider: MediaProvider?
@@ -96,7 +98,8 @@ public enum ClipAnalyzer {
         }
         let decodable = stillProvider != nil || (!rawExtensions.contains(ext) && info.codec != nil && !Self.isRawCodec(info.codec))
         if !decodable {
-            info.note = MediaProviders.hint(for: ext) ?? (Self.isRawCodec(info.codec) ? "RAW pictures need a vendor tool or plugin" : "no picture could be decoded")
+            info.note = MediaProviders.hint(for: ext) ?? MediaProviders.hint(forCodec: info.codec)
+                ?? (Self.isRawCodec(info.codec) ? "RAW pictures need a vendor tool or plugin" : "no picture could be decoded")
             return info
         }
         guard stills > 0, let d = info.duration, d > 0 else { return info }
@@ -113,7 +116,21 @@ public enum ClipAnalyzer {
     /// ffprobe names an MXF/ARRIRAW essence it cannot decode; don't try ffmpeg on it.
     static func isRawCodec(_ codec: String?) -> Bool {
         guard let c = codec?.lowercased() else { return false }
-        return c.contains("arri") || c.contains("redcode") || c.contains("raw") || c == "none" || c.contains("unknown")
+        return c.contains("arri") || c.contains("redcode") || c.contains("raw") || c.contains("x-ocn") || c == "none" || c.contains("unknown")
+    }
+
+    /// The Sony XML is the camera's own record: its camera settings are kept, and it fills what ffprobe
+    /// could not read (an X-OCN essence has no codec, size or rate for ffprobe).
+    static func apply(sony x: ClipInfo, to info: inout ClipInfo) {
+        let unread = info.codec == nil || isRawCodec(info.codec) || (info.width ?? 0) == 0
+        if unread { info.codec = x.codec ?? info.codec }
+        if (info.width ?? 0) == 0 { info.width = x.width; info.height = x.height }
+        if info.fps == nil { info.fps = x.fps }
+        if info.duration == nil { info.duration = x.duration }
+        if info.timecode == nil { info.timecode = x.timecode }
+        if info.audioChannels == nil { info.audioChannels = x.audioChannels }
+        info.camera.merge(x.camera) { old, _ in old }
+        info.source = [info.source, x.source].compactMap { $0 }.joined(separator: " + ")
     }
 
     // MARK: ffprobe

@@ -18,6 +18,10 @@ if let i = args.firstIndex(of: "--snapshot-cloud-account"), i + 1 < args.count {
     }
     exit(0)
 }
+if let i = args.firstIndex(of: "--snapshot-media-tools"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderMediaTools(to: URL(fileURLWithPath: args[i + 1])) }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--snapshot-cloud-browser"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderCloudBrowser(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)

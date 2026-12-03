@@ -152,6 +152,21 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
+    /// RAW tools as they are on this Mac (what is installed, strays in the Plugins folder).
+    static func renderMediaTools(to url: URL) {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        let host = NSHostingView(rootView: MediaToolsSheet())
+        host.frame = CGRect(x: 0, y: 0, width: 640, height: 640)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
+        RunLoop.main.run(until: Date().addingTimeInterval(2.5))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    }
+
     static func demoModel() -> OffloadModel {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo", isDirectory: true)
         try? FileManager.default.removeItem(at: tmp)

@@ -5,7 +5,8 @@
 //   braw-replica probe <file.braw>                              → JSON on stdout
 //   braw-replica still <file.braw> --seconds S --max N --out F  → JPEG at F
 //
-// Written after the SDK's ProcessClip sample (SDK 4.x/5.x). Build with ./build.sh.
+// Written after the SDK's ProcessClip sample; builds with SDK 4.x to 6.x. AlphaReplica builds it
+// from RAW tools (Build the plugin); ./build.sh does the same from a terminal.
 
 #include "BlackmagicRawAPI.h"
 #import <Foundation/Foundation.h>
@@ -26,15 +27,60 @@ static NSString *LibrariesPath() {
 
 static NSString *ToNS(CFStringRef s) { return s ? (__bridge NSString *)s : @""; }
 
+/// A short numeric array as "24/1" (sensor_rate is a rational); anything else is left out.
+static NSString *ArrayToString(SafeArray *a) {
+    BlackmagicRawVariantType t; long lo = 0, hi = -1; void *data = nullptr;
+    if (!a || SafeArrayGetVartype(a, &t) != S_OK || SafeArrayGetLBound(a, 1, &lo) != S_OK || SafeArrayGetUBound(a, 1, &hi) != S_OK) return nil;
+    long n = hi - lo + 1;
+    if (n < 1 || n > 4 || SafeArrayAccessData(a, &data) != S_OK || !data) return nil;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (long i = 0; i < n; i++) {
+        switch (t) {
+            case blackmagicRawVariantTypeU32: [parts addObject:@(((uint32_t *)data)[i])]; break;
+            case blackmagicRawVariantTypeS32: [parts addObject:@(((int32_t *)data)[i])]; break;
+            case blackmagicRawVariantTypeU16: [parts addObject:@(((uint16_t *)data)[i])]; break;
+            case blackmagicRawVariantTypeS16: [parts addObject:@(((int16_t *)data)[i])]; break;
+            case blackmagicRawVariantTypeFloat32: [parts addObject:@(((float *)data)[i])]; break;
+            default: return nil;
+        }
+    }
+    return [parts componentsJoinedByString:@"/"];
+}
+
 static id VariantToObject(const Variant &v) {
     switch (v.vt) {
+        case blackmagicRawVariantTypeU8: return @(v.uiVal & 0xFF);
         case blackmagicRawVariantTypeS16: return @(v.iVal);
         case blackmagicRawVariantTypeU16: return @(v.uiVal);
         case blackmagicRawVariantTypeS32: return @(v.intVal);
         case blackmagicRawVariantTypeU32: return @(v.uintVal);
         case blackmagicRawVariantTypeFloat32: return @(v.fltVal);
         case blackmagicRawVariantTypeString: return ToNS(v.bstrVal);
+        case blackmagicRawVariantTypeSafeArray: return ArrayToString(v.parray);
         default: return nil;
+    }
+}
+
+/// Metadata names (clip-level and per-frame; they moved between SDK versions) → the keys AlphaReplica reads.
+static NSDictionary *Wanted() {
+    return @{@"camera_type": @"camera", @"lens_type": @"lens",
+             @"iso": @"iso", @"white_balance_kelvin": @"wb", @"white_balance_tint": @"tint",
+             @"focal_length": @"focal", @"shutter_value": @"shutter", @"sensor_rate": @"sensorFps",
+             @"braw_compression_ratio": @"compression", @"compression_ratio": @"compression"};
+}
+
+static void Collect(IBlackmagicRawMetadataIterator *it, NSMutableDictionary *into) {
+    NSDictionary *wanted = Wanted();
+    CFStringRef key = nullptr; Variant v;
+    while (it->GetKey(&key) == S_OK) {
+        VariantInit(&v);
+        if (it->GetData(&v) == S_OK) {
+            NSString *k = wanted[ToNS(key)];
+            id val = VariantToObject(v);
+            if (k && val && !into[k]) into[k] = [NSString stringWithFormat:@"%@", val];
+        }
+        VariantClear(&v);
+        if (it->Next() != S_OK) break;
     }
 }
 
@@ -46,8 +92,16 @@ public:
     virtual ~Callback() {}
     CGImageRef image = nullptr;
     std::atomic<bool> failed{false};
+    /// Probe: only the frame's metadata (ISO, white balance, shutter… are per frame), no decoding.
+    NSMutableDictionary *frameMetadata = nil;
 
     void ReadComplete(IBlackmagicRawJob *readJob, HRESULT result, IBlackmagicRawFrame *frame) override {
+        if (frameMetadata) {
+            IBlackmagicRawMetadataIterator *it = nullptr;
+            if (result == S_OK && frame->GetMetadataIterator(&it) == S_OK && it) { Collect(it, frameMetadata); it->Release(); }
+            readJob->Release();
+            return;
+        }
         IBlackmagicRawJob *decodeJob = nullptr;
         if (result == S_OK) result = frame->SetResourceFormat(blackmagicRawResourceFormatRGBAU8);
         // Quarter resolution is plenty for a still and much faster.
@@ -75,6 +129,12 @@ public:
     }
 
     void DecodeComplete(IBlackmagicRawJob *, HRESULT) override {}
+    // SDK 6.0 added this to the callback; no `override`, so the plugin still builds with SDK 4.x/5.x.
+    // Audio is never read here.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winconsistent-missing-override"
+    void ReadAudioComplete(IBlackmagicRawJob *, HRESULT, IBlackmagicRawAudioBuffer *) {}
+#pragma clang diagnostic pop
     void TrimProgress(IBlackmagicRawJob *, float) override {}
     void TrimComplete(IBlackmagicRawJob *, HRESULT) override {}
     void SidecarMetadataParseWarning(IBlackmagicRawClip *, CFStringRef, uint32_t, CFStringRef) override {}
@@ -143,23 +203,19 @@ int main(int argc, const char *argv[]) {
             CFStringRef camType = nullptr;
             if (clip->GetCameraType(&camType) == S_OK && camType) cam[@"camera"] = ToNS(camType);
             IBlackmagicRawMetadataIterator *it = nullptr;
-            if (clip->GetMetadataIterator(&it) == S_OK && it) {
-                NSDictionary *wanted = @{@"iso": @"iso", @"white_balance_kelvin": @"wb", @"white_balance_tint": @"tint",
-                                         @"lens_type": @"lens", @"focal_length": @"focal", @"shutter_value": @"shutter",
-                                         @"sensor_rate": @"sensorFps", @"compression_ratio": @"compression"};
-                CFStringRef key = nullptr; Variant v;
-                while (true) {
-                    if (it->GetKey(&key) != S_OK) break;
-                    VariantInit(&v);
-                    if (it->GetData(&v) == S_OK) {
-                        NSString *k = wanted[ToNS(key)];
-                        id val = VariantToObject(v);
-                        if (k && val) cam[k] = [NSString stringWithFormat:@"%@", val];
-                    }
-                    VariantClear(&v);
-                    if (it->Next() != S_OK) break;
-                }
-                it->Release();
+            if (clip->GetMetadataIterator(&it) == S_OK && it) { Collect(it, cam); it->Release(); }
+            // The first frame's own metadata.
+            Callback cb(0);
+            cb.frameMetadata = cam;
+            codec->SetCallback(&cb);
+            IBlackmagicRawJob *readJob = nullptr;
+            if (frames > 0 && clip->CreateJobReadFrame(0, &readJob) == S_OK) {
+                if (readJob->Submit() == S_OK) codec->FlushJobs(); else readJob->Release();
+            }
+            NSArray *ratio = [cam[@"sensorFps"] componentsSeparatedByString:@"/"];
+            if (ratio.count == 2 && [ratio[1] doubleValue] > 0) {
+                double r = [ratio[0] doubleValue] / [ratio[1] doubleValue];
+                cam[@"sensorFps"] = fmod(r, 1) == 0 ? [NSString stringWithFormat:@"%.0f", r] : [NSString stringWithFormat:@"%.3f", r];
             }
             if (cam[@"compression"]) j[@"codec"] = [NSString stringWithFormat:@"Blackmagic RAW %@", cam[@"compression"]];
             [cam removeObjectForKey:@"compression"];

@@ -138,7 +138,7 @@ final class ProviderTests: XCTestCase {
         MediaProviders.all = []
         let clip = root.appendingPathComponent("X.R3D")
         try? Data(repeating: 0, count: 10).write(to: clip)
-        XCTAssertEqual(ClipAnalyzer.analyze(clip, relativePath: "X.R3D").note, "R3D: install REDCINE-X PRO (it provides REDline)")
+        XCTAssertEqual(ClipAnalyzer.analyze(clip, relativePath: "X.R3D").note, "R3D: install REDCINE-X PRO (it provides REDline); see RAW tools in AlphaReplica")
     }
 
     func testParsingHelpers() {
@@ -235,6 +235,18 @@ final class ToolPlacementTests: XCTestCase {
         defer { setenv("PATH", saved, 1) }
         XCTAssertNil(Tool.locate([name]))
         XCTAssertNil(ClipAnalyzer.locate(name))
+    }
+
+    /// A tool that writes a log where it runs (art-cmd's art.log) writes it in a temporary folder.
+    func testToolsRunInATemporaryFolder() throws {
+        let pwd = root.appendingPathComponent("where")
+        try "#!/bin/bash\npwd -P\n".write(to: pwd, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pwd.path)
+        let (rc, out) = Tool.run(pwd, [])
+        XCTAssertEqual(rc, 0)
+        let ran = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(ran.hasSuffix(Tool.workingFolder.path), "\(ran)")  // pwd -P adds /private before /var
+        XCTAssertNotEqual(ran, FileManager.default.currentDirectoryPath)
     }
 }
 

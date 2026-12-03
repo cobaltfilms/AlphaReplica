@@ -605,31 +605,37 @@ struct SettingsPanel: View {
 /// Which programs can read which clips on this Mac — ffmpeg, vendor tools, installed plugins.
 struct ReadersList: View {
     @State private var tick = 0
+    @State private var showTools = false
     var body: some View {
         let _ = tick
         let plugins = ExternalPlugin.scan(MediaProviders.pluginFolder)
+        let strays = MediaTools.strays()
         VStack(alignment: .leading, spacing: 3) {
             // Each tool with the file actually run, so a surprise location is visible.
             row("ffmpeg / ffprobe", ClipAnalyzer.ffprobe != nil, "ProRes, H.264, HEVC, DNx, XAVC, MXF", "brew install ffmpeg", path: ClipAnalyzer.ffprobe)
-            row("REDline", REDlineProvider().isAvailable, "R3D", "install REDCINE-X PRO", path: REDlineProvider().tool)
-            row("ARRI Reference Tool", ARRIReferenceToolProvider().isAvailable, "ARRIRAW, HDE, ARRICORE", "install art-cmd from arri.com",
+            row("REDline", REDlineProvider().isAvailable, "R3D", "RAW tools…", path: REDlineProvider().tool)
+            row("ARRI Reference Tool", ARRIReferenceToolProvider().isAvailable, "ARRIRAW, HDE, ARRICORE", "RAW tools…",
                 path: ARRIReferenceToolProvider().tool)
+            let sony = SonyRAWViewerProvider()
+            row("Sony RAW Viewer", sony.isAvailable, "X-OCN", "RAW tools…", path: sony.tool)
             ForEach(plugins.plugins, id: \.id) { p in
                 row(p.name, p.isAvailable, p.extensions.sorted().joined(separator: ", ").uppercased(), "plugin not executable", path: p.executable)
             }
             ForEach(plugins.refused, id: \.folder) { r in
                 row("Plugin “\(r.folder)”", false, "not loaded", r.why)
             }
+            ForEach(strays, id: \.folder) { s in
+                Text("\(s.tool.name) is in the Plugins folder, where it is not used: install it from RAW tools.")
+                    .font(Theme.ui(10)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 8) {
-                Button("Plugins folder") {
-                    try? FileManager.default.createDirectory(at: MediaProviders.pluginFolder, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(MediaProviders.pluginFolder)
-                }
+                Button("RAW tools…") { showTools = true }
                 Button("Reload") { MediaProviders.reload(); tick += 1 }
             }
             .buttonStyle(ConsoleButtonStyle(small: true)).padding(.top, 4)
         }
         .padding(.vertical, 4)
+        .sheet(isPresented: $showTools, onDismiss: { MediaProviders.reload(); tick += 1 }) { MediaToolsSheet() }
     }
 
     func row(_ name: String, _ ok: Bool, _ formats: String, _ fix: String, path: URL? = nil) -> some View {

@@ -30,7 +30,7 @@ public enum MediaProviders {
     nonisolated(unsafe) public static var all: [MediaProvider] = loadDefault()
 
     public static func loadDefault() -> [MediaProvider] {
-        ExternalPlugin.discover(in: pluginFolder) + [REDlineProvider(), ARRIReferenceToolProvider()]
+        ExternalPlugin.discover(in: pluginFolder) + [REDlineProvider(), ARRIReferenceToolProvider(), SonyRAWViewerProvider()]
     }
 
     public static func reload() { all = loadDefault() }
@@ -42,13 +42,20 @@ public enum MediaProviders {
     /// What to install to get pictures for an extension nobody handles.
     public static func hint(for ext: String) -> String? {
         switch ext.lowercased() {
-        case "r3d": return "R3D: install REDCINE-X PRO (it provides REDline)"
-        case "braw": return "BRAW: build and install the Blackmagic RAW plugin (Plugins/braw)"
-        case "ari", "arx": return "ARRIRAW: install ARRI Reference Tool CMD (art-cmd)"
+        case "r3d": return "R3D: install REDCINE-X PRO (it provides REDline); see RAW tools in AlphaReplica"
+        case "braw": return "BRAW: install the Blackmagic RAW plugin (Plugins/braw); see RAW tools in AlphaReplica"
+        case "ari", "arx": return "ARRIRAW: install ARRI Reference Tool CMD; see RAW tools in AlphaReplica"
         case "crm": return "Cinema RAW Light: needs a Canon SDK plugin"
         case "dng": return "CinemaDNG: needs a DNG plugin"
         default: return nil
         }
+    }
+
+    /// The same, for a format known by its codec inside a common container (X-OCN in MXF).
+    public static func hint(forCodec codec: String?) -> String? {
+        guard let c = codec?.lowercased() else { return nil }
+        if c.hasPrefix("x-ocn") { return "X-OCN: install Sony RAW Viewer (free from Sony); see RAW tools in AlphaReplica" }
+        return nil
     }
 }
 
@@ -67,11 +74,20 @@ enum Tool {
         return nil
     }
 
+    /// Where tools run: some write a log into their current folder (art-cmd writes art.log), which
+    /// must never be the app's folder, the user's repository or a card.
+    static var workingFolder: URL {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("AlphaReplica-tools", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+
     /// Run and return (status, stdout+stderr). Never throws; a tool that hangs is killed.
     static func run(_ tool: URL, _ args: [String], timeout: TimeInterval = 60) -> (Int32, Data) {
         let p = Process()
         p.executableURL = tool
         p.arguments = args
+        p.currentDirectoryURL = workingFolder
         let out = Pipe()
         p.standardOutput = out
         p.standardError = out
@@ -306,8 +322,10 @@ public struct ARRIReferenceToolProvider: MediaProvider {
     public let id = "art-cmd"
     public let name = "ARRI Reference Tool"
     public let extensions: Set<String> = ["mxf", "ari", "arx"]
-    public var tool: URL? = Tool.locate(["art-cmd"], extraDirs: ["/Applications/art-cmd", "/Applications/ARRI Reference Tool CMD",
-                                                                 "/Applications/art-cmd/bin", "/usr/local/art-cmd/bin"])
+    /// The copy installed through Settings › RAW tools first (its ARRI signature was checked), then the usual places.
+    public var tool: URL? = MediaTools.installedExecutable(MediaTools.arri)
+        ?? Tool.locate(["art-cmd"], extraDirs: ["/Applications/art-cmd/bin", "/Applications/art-cmd", "/Applications/ARRI Reference Tool CMD/bin",
+                                                "/Applications/ARRI Reference Tool CMD", "/usr/local/art-cmd/bin"])
     public var isAvailable: Bool { tool != nil }
     public init() {}
     public init(tool: URL?) { self.tool = tool }
@@ -320,13 +338,19 @@ public struct ARRIReferenceToolProvider: MediaProvider {
             || n.range(of: #"^[a-z]\d{3}c\d{3}_\d{6}_[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil
     }
 
-    public func probe(_ url: URL) -> ClipInfo? {
-        guard let tool, Self.isARRIClip(url) else { return nil }
+    /// Every metadata column art-cmd exports for the clip's first frame, and the end of its log when it fails.
+    public func exportedColumns(_ url: URL) -> (columns: [String: String], log: String) {
+        guard let tool else { return ([:], "art-cmd is not installed") }
         let dir = Tool.tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
         let csv = dir.appendingPathComponent("meta.csv")
-        let (rc, _) = Tool.run(tool, ["export", "--input", url.path, "--duration", "1", "--output", csv.path], timeout: 120)
-        guard rc == 0, let text = try? String(contentsOf: csv, encoding: .utf8) else { return nil }
-        let d = Tool.csvFirstRow(text)
+        let (rc, out) = Tool.run(tool, ["export", "--input", url.path, "--duration", "1", "--output", csv.path], timeout: 120)
+        guard rc == 0, let text = try? String(contentsOf: csv, encoding: .utf8) else { return ([:], MediaTools.lastLine(out)) }
+        return (Tool.csvFirstRow(text), "")
+    }
+
+    public func probe(_ url: URL) -> ClipInfo? {
+        guard tool != nil, Self.isARRIClip(url) else { return nil }
+        let d = exportedColumns(url).columns
         guard !d.isEmpty else { return nil }
         var i = ClipInfo(path: url.lastPathComponent, size: 0)
         let n = url.lastPathComponent.lowercased()
@@ -344,9 +368,11 @@ public struct ARRIReferenceToolProvider: MediaProvider {
         guard let tool, Self.isARRIClip(url) else { return nil }
         let dir = Tool.tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
         let frame = Int((seconds * (info.fps ?? 24)).rounded(.down))
-        let (_, _) = Tool.run(tool, ["process", "--input", url.path, "--start", "\(frame)", "--duration", "1",
-                                     "--target-colorspace", "Rec.709/D65/BT.1886", "--output-width", "\(maxEdge)",
-                                     "--output", dir.appendingPathComponent("%07d.tif").path], timeout: 180)
+        let args = ["process", "--input", url.path, "--start", "\(frame)", "--duration", "1", "--target-colorspace", "Rec.709/D65/BT.1886",
+                    "--output", dir.appendingPathComponent("%07d.tif").path]
+        // A small width first; art-cmd refuses one below what the clip renders to, then the full frame is scaled here.
+        _ = Tool.run(tool, args + ["--output-width", "\(maxEdge)"], timeout: 180)
+        if Tool.firstImage(in: dir) == nil { _ = Tool.run(tool, args, timeout: 300) }
         return Tool.firstImage(in: dir).flatMap { Tool.jpeg(fromImageAt: $0, maxEdge: maxEdge) }
     }
 }

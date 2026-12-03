@@ -51,7 +51,7 @@ final class ClipAnalyzerTests: XCTestCase {
     func testRawWithoutPluginIsListedWithANote() {
         let i = ClipAnalyzer.analyze(root.appendingPathComponent("A001/Clip/A001C003.braw"), relativePath: "Clip/A001C003.braw")
         XCTAssertTrue(i.thumbnails.isEmpty)
-        XCTAssertEqual(i.note, "BRAW: build and install the Blackmagic RAW plugin (Plugins/braw)")
+        XCTAssertEqual(i.note, "BRAW: install the Blackmagic RAW plugin (Plugins/braw); see RAW tools in AlphaReplica")
     }
 
     func testPictureReportInCertificate() throws {
