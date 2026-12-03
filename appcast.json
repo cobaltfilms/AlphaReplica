@@ -1,0 +1,7 @@
+{
+  "version": "0.2.0",
+  "build": "0.2.0",
+  "notes": "**Projects live in OFFLOAD.** Each project chooses its destinations from one shared list. COPY and TAPE work without a project. Settings are now kept as preferences, destinations and one file per project. The first launch converts the old settings file and keeps it beside the new ones as settings.before-projects.json.\n\n**Cloud accounts are checked when you add them.** A new account is tested before its window closes. If it does not work, AlphaReplica says why in plain words (wrong password, app password needed, server not found…) and lets you change the settings.\n\n**Choose cloud folders by browsing.** Browse… lists the account's folders. Google Drive takes a folder or shared drive link. Nextcloud needs only the server address.\n\n- Regions for Wasabi, Scaleway and OVH; R2 jurisdictions; S3 keys limited to one bucket; AWS temporary keys.\n- SFTP key passphrase, and the server's key is remembered at first connection. FTP over TLS. Proton two-factor key. Azure SAS URLs.\n- Adding a folder in COPY that is already a source in OFFLOAD moves it to COPY.\n- Account names may contain . - _ + @.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.0/AlphaReplica-0.2.0.zip",
+  "minimumSystemVersion": "14.0"
+}
