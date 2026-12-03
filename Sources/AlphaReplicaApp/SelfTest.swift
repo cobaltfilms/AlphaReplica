@@ -64,6 +64,35 @@ enum SelfTest {
         ok = check(m.isSealed(m.sources[0]) && m.status(of: m.sources[0]).0 == "Sealed", "card shows Sealed") && ok
         ok = check(m.pendingSources().isEmpty, "nothing left to start") && ok
         ok = check(job?.certificate?.path.hasPrefix(tmp.path) == true, "certificate stayed in the test folder") && ok
+        // A copy of the report goes into each destination's shoot-day folder, beside the card folders.
+        if let pdf = job?.certificate {
+            let day = (rel as NSString).deletingLastPathComponent.components(separatedBy: "/").dropLast().joined(separator: "/")
+            let copies = [raid, nas].map { $0.appendingPathComponent(day).appendingPathComponent(pdf.lastPathComponent) }
+            wait(m, seconds: 30) { copies.allSatisfy { FileManager.default.fileExists(atPath: $0.path) } }
+            ok = check(copies.allSatisfy { (try? Data(contentsOf: $0)) == (try? Data(contentsOf: pdf)) },
+                       "report copied into \(day)/ on both destinations") && ok
+            for d in [raid, nas] {
+                let v = try? MHLVerifier.verify(root: d.appendingPathComponent(rel))
+                ok = check(v?.isClean == true && v?.verified.count == 5, "\(d.lastPathComponent): the card's MHL is still clean beside the report") && ok
+            }
+        }
+        // A healthy card reads the same twice; a failing one is recorded and named when it comes back.
+        if let job, let h = job.result?.sourceHealth {
+            ok = check(h.verdict == .good && h.spotChecks > 0 && !h.fullyReread, "the card read the same twice (\(h.spotChecks) windows)") && ok
+            let id = CardIdentity(volumeUUID: "SELFTEST-\(UUID().uuidString)", capacity: 1)
+            m.sources[0].identity = id
+            job.cardIdentity = id
+            var bad = SourceHealth()
+            bad.filesReadDifferently = ["A001C007_PROXY.MP4"]
+            m.noteSourceHealth(job, bad)
+            ok = check(m.failingCards.match(id)?.verdict == .unreliable && m.status(of: m.sources[0]).0 == "Sealed · failing card",
+                       "a failing card is recorded and labelled") && ok
+            ok = check(!FileManager.default.fileExists(atPath: AppSettings.folder.appendingPathComponent(FailingCards.fileName).path)
+                       || (try? String(contentsOf: AppSettings.folder.appendingPathComponent(FailingCards.fileName), encoding: .utf8))?.contains("SELFTEST-") != true,
+                       "the record stayed in memory (nothing written to the real settings)") && ok
+            m.failingCards = FailingCards()
+            m.sources[0].identity = nil
+        }
         ok = automation(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok

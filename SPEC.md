@@ -110,6 +110,36 @@ Algorithms: **xxh128 default**. Add MD5/SHA1 when a lab asks, and xxh64 for lega
 **Idle re-verification:** when a destination goes idle, re-verify its MHL. If it fails,
 heal it from another destination (from OffShoot).
 
+### 3.2b Failing cards (Paul, 2026-12-03)
+A failing SD card (sound recorder, December 2026) gave copies that were wrong with no error anywhere:
+it returned **different data for the same bytes** from one read to the next (28 % of its 1 MiB areas,
+wrong 61 % of the time there), with a few 30 s timeouts. Reading the destinations back cannot see
+that: they hold exactly what the card returned. Only reading the source again can.
+- **Every read of the source** is tried again on error (5 attempts, growing pauses); in OFFLOAD a
+  read slower than 5 s per buffer counts against the card. A read that never works stops the job.
+- **Spot check** (on by default, `spotCheckSource`): after the copy, windows of every file are read
+  again (the first 1 MiB plus random ones, 2 to 64 per file) and compared (xxh128).
+- **Escalation:** at the slightest anomaly (retry, slow read, a window that differs) the whole card
+  is hashed again. A file whose two reads differ fails on every destination (`sourceChanged`), its
+  copies are set aside, and nothing from it is sealed: "no copy of this file can be trusted".
+- **Verdict** (`SourceHealth`): good / suspect (worn: retries or slow reads, every file read the same
+  twice; copies sealed, retire the card) / unreliable (failing: do not format or reuse it).
+  On the certificate (red "FAILING CARD" or amber "WORN CARD" box under the verdict), in the job
+  log, a notification, the CLI (`sourceHealth` in JSON; exit 3 when only the source is at fault).
+- **Failing cards are remembered** (`failing-cards.json` in the settings folder) by the card's own
+  CID when it sits in the Mac's SD slot (survives formatting), else by volume UUID and capacity.
+  Inserted again, it is labelled "Failing card" / "Worn card" and a notification says not to record
+  on it.
+- **A card macOS cannot mount** (blank, foreign, or failing: this one timed out at insertion) is
+  listed under "Unreadable" in OFFLOAD, with the warning not to format it if it holds rushes.
+- Later (stage 3): a rescue copy. What the December card taught: it got **worse with every read**
+  (later reads returned the next 16 KiB flash page's data, consistently, where the first reads were
+  right), so the first copy is the most valuable, every read must be kept, and a majority vote can
+  elect the wrong version. Assemble per 16 KiB page from all reads, and let the content arbitrate:
+  PCM audio must be aligned on its frames and continuous across page joins (a Viterbi path over
+  the candidates), video by its container's structure. Then repair what stays open (isolated bad
+  samples).
+
 ### 3.3 Sources & destinations
 - **Volumes:** cards are identified by structure (SxS/XDCAM, ARRI, RED, BRAW, Sony
   X-OCN, Canon, Codex VFS, Zoom/Sound Devices WAV) to suggest the label, media type and
@@ -168,6 +198,9 @@ Details for operators: `docs/cloud.md`.
     mode, timings and throughput, skipped or ignored files with reasons;
   - the MHL generation and the **sha256 of the manifest**, plus a QR code to the MHL path.
   - Formats: PDF + CSV + JSON.
+  - OFFLOAD also puts a copy of the PDF in each drive destination's shoot-day folder
+    (`PEX/DAY04_261203/`, the template level with `{shootday}`, else `{date}`), beside the card
+    folders and outside their MHL. Never replaces a file; an offline drive is skipped. Not yet in clouds.
 - **Picture report:** the same PDF, appended.
   - N stills per clip (default 3; filmstrip up to 10; optional slate frame), decoded from
     the **destination** copy.

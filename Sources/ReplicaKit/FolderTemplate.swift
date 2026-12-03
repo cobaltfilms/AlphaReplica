@@ -75,6 +75,30 @@ public struct FolderTemplate: Equatable, Codable, Sendable {
             .filter { !$0.isEmpty && $0 != "." && $0 != ".." }.joined(separator: "/")
     }
 
+    /// The shoot-day folder (`PEX/DAY04_261203`): the template cut after its first folder level that
+    /// holds `{shootday}`, else `{date…}`. nil when it has neither, or when that level is the card's
+    /// own folder: a file put there would sit inside the sealed copy.
+    public func dayFolder(_ c: Context) -> String? {
+        let levels = Self.levels(of: pattern)
+        guard let i = levels.firstIndex(where: { $0.contains("{shootday}") })
+                ?? levels.firstIndex(where: { $0.contains("{date}") || $0.contains("{date:") }),
+              i < levels.count - 1 else { return nil }
+        let day = FolderTemplate(levels[...i].joined(separator: "/")).resolve(c)
+        guard !day.isEmpty, resolve(c).hasPrefix(day + "/") else { return nil }
+        return day
+    }
+
+    /// The template's folder levels; a slash inside a token (`{date:yy/MM}`) does not start one.
+    static func levels(of pattern: String) -> [String] {
+        var out: [String] = [], cur = "", depth = 0
+        for ch in pattern {
+            if ch == "{" { depth += 1 } else if ch == "}" { depth = max(0, depth - 1) }
+            if ch == "/" && depth == 0 { out.append(cur); cur = "" } else { cur.append(ch) }
+        }
+        out.append(cur)
+        return out
+    }
+
     func value(_ name: String, _ c: Context) -> String? {
         switch name {
         case "project": return c.project

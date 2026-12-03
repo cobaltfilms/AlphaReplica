@@ -161,7 +161,12 @@ func report(_ r: CopyResult, json: Bool) -> Int32 {
         }
         let obj: [String: Any] = ["job": r.jobID.uuidString, "source": r.source.path, "files": r.fileCount, "bytes": r.byteCount,
                                   "sealed": r.isSealed, "seconds": r.finished.timeIntervalSince(r.started),
-                                  "warnings": r.warnings, "destinations": dests]
+                                  "warnings": r.warnings, "destinations": dests,
+                                  "sourceHealth": ["verdict": r.sourceHealth.verdict.rawValue, "findings": r.sourceHealth.findings,
+                                                   "retriedReads": r.sourceHealth.retriedReads.count, "failedReads": r.sourceHealth.failedReads.count,
+                                                   "slowReads": r.sourceHealth.slowReads, "spotChecks": r.sourceHealth.spotChecks,
+                                                   "spotMismatches": r.sourceHealth.spotMismatches.count, "fullyReread": r.sourceHealth.fullyReread,
+                                                   "filesReadDifferently": r.sourceHealth.filesReadDifferently]]
         let data = try! JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         print(String(decoding: data, as: UTF8.self))
     } else {
@@ -175,9 +180,15 @@ func report(_ r: CopyResult, json: Bool) -> Int32 {
             for f in d.failures.prefix(20) { print("          ✗ \(t(f.description))") }
             if d.failures.count > 20 { print("          … \(d.failures.count - 20) more") }
         }
+        let h = r.sourceHealth
+        if h.verdict != .good {
+            print(h.verdict == .unreliable ? "  SOURCE FAILING: do not format or reuse it." : "  SOURCE WORN: retire it.")
+            for f in h.findings { print("          ! \(t(f))") }
+        }
         print("  job \(r.jobID.uuidString)")
     }
-    return r.destinations.allSatisfy { $0.state != .failed } ? 0 : 1
+    // 3: the copies are fine but the source is not to be trusted any more.
+    return !r.destinations.allSatisfy { $0.state != .failed } ? 1 : r.sourceHealth.verdict == .unreliable ? 3 : 0
 }
 
 func runCopy(_ spec: CopyJobSpec, journal j: Journal, json: Bool, certificate: URL? = nil, project: String = "", label: String = "", pictures: Bool = false) throws -> Int32 {

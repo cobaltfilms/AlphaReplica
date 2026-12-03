@@ -263,3 +263,82 @@ final class ShootDayTests: XCTestCase {
         XCTAssertEqual(day("DAY99999999999999999999", 1), "DAY99999999999999999999", "too long to count: left alone")
     }
 }
+
+/// Where the copy of each card's report goes on the destinations.
+final class DayFolderTests: XCTestCase {
+    let ctx = FolderTemplate.Context(project: "PEX", shootDay: "DAY04", shootDate: Date(timeIntervalSince1970: 1_796_342_400),   // 2026-12-04
+                                     media: "CAMERA", card: "A012_SXS")
+
+    func testDefaultTemplate() {
+        let t = FolderTemplate("{project}/{shootday}_{date:yyMMdd}/{media}/{card}")
+        XCTAssertEqual(t.dayFolder(ctx), "PEX/DAY04_" + FolderTemplate.format(ctx.shootDate, "yyMMdd"))
+        XCTAssertTrue(t.resolve(ctx).hasPrefix(t.dayFolder(ctx)! + "/"))
+    }
+
+    func testOtherTemplates() {
+        XCTAssertEqual(FolderTemplate("{shootday}/{card}").dayFolder(ctx), "DAY04")
+        XCTAssertEqual(FolderTemplate("{project}/{date:yyyy-MM-dd}/{card}").dayFolder(ctx), "PEX/" + FolderTemplate.format(ctx.shootDate, "yyyy-MM-dd"),
+                       "without {shootday}, the date level")
+        XCTAssertEqual(FolderTemplate("{project}/{date:yy/MM}/{shootday}/{card}").dayFolder(ctx), "PEX/" + FolderTemplate.format(ctx.shootDate, "yy-MM") + "/DAY04",
+                       "a slash inside a token is not a level")
+        XCTAssertEqual(FolderTemplate("RUSHES/{shootday}/{media}/{card}").dayFolder(ctx), "RUSHES/DAY04")
+    }
+
+    func testNoDayFolder() {
+        XCTAssertNil(FolderTemplate("{project}/{card}").dayFolder(ctx), "no day level")
+        XCTAssertNil(FolderTemplate("{project}/{shootday}_{card}").dayFolder(ctx), "the day level is the card's own folder")
+        var noDay = ctx; noDay.shootDay = ""
+        XCTAssertNil(FolderTemplate("{shootday}/{card}").dayFolder(noDay), "an empty day resolves to nothing")
+    }
+}
+
+/// Failing cards are remembered, so one put back in service by mistake is recognised.
+final class FailingCardsTests: XCTestCase {
+    let card = CardIdentity.SD(manufacturer: 0x6F, oem: 0x0303, product: "SDABC", serial: 0xAB12CD34, made: "2010-02")
+
+    func testTheSlotReportsTheSerialSignExtended() {
+        let c: [String: Any] = ["Manufacturer ID": NSNumber(value: 111), "Application ID": NSNumber(value: 771), "Product Name": "SDABC",
+                                "Serial Number": NSNumber(value: UInt64(18446744072284720436)), "Manufacturing Date": "2010-02"]
+        XCTAssertEqual(CardIdentity.sd(from: c), card)
+        XCTAssertEqual(CardIdentity(sd: card).description, "SD card SDABC, serial AB12CD34 (maker 0x6F, 2010-02)")
+    }
+
+    func testMatching() {
+        let slot = CardIdentity(sd: card, volumeUUID: "AAAA", capacity: 31_268_536_320)
+        XCTAssertTrue(slot.sameCard(as: CardIdentity(sd: card, volumeUUID: "BBBB")), "formatted again: the CID still matches")
+        var other = card; other.serial = 1
+        XCTAssertFalse(slot.sameCard(as: CardIdentity(sd: other, volumeUUID: "AAAA")), "the CID decides when both have one")
+        XCTAssertTrue(CardIdentity(volumeUUID: "AAAA", capacity: 5).sameCard(as: CardIdentity(sd: card, volumeUUID: "AAAA", capacity: 5)),
+                      "a USB reader gives only the volume")
+        XCTAssertFalse(CardIdentity(volumeUUID: "AAAA", capacity: 5).sameCard(as: CardIdentity(volumeUUID: "AAAA", capacity: 6)))
+        XCTAssertFalse(CardIdentity().sameCard(as: CardIdentity()))
+    }
+
+    func testRecordKeepsTheWorstVerdictAndSaves() throws {
+        var list = FailingCards()
+        list.record(.init(label: "664 SD", identity: CardIdentity(sd: card), verdict: .unreliable, findings: ["different data"]))
+        list.record(.init(label: "664 SD", identity: CardIdentity(sd: card, volumeUUID: "NEW"), verdict: .suspect, findings: ["slow"]))
+        list.record(.init(label: "nothing", identity: CardIdentity(), verdict: .unreliable, findings: []))
+        XCTAssertEqual(list.entries.count, 1, "the same card, and a card with no identity is not recorded")
+        XCTAssertEqual(list.entries[0].verdict, .unreliable)
+        XCTAssertEqual(list.entries[0].findings, ["different data", "slow"])
+        XCTAssertNotNil(list.match(CardIdentity(sd: card)))
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("failing-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        list.save(to: folder)
+        XCTAssertEqual(FailingCards.load(from: folder), list)
+        try Data("not json".utf8).write(to: folder.appendingPathComponent(FailingCards.fileName))
+        XCTAssertEqual(FailingCards.load(from: folder), FailingCards())
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: folder.path).contains { $0.hasPrefix("failing-cards.unreadable-") },
+                      "an unreadable file is set aside, not overwritten")
+    }
+
+    /// With a card in the Mac's SD slot: ALPHAREPLICA_SD_DISK=disk11.
+    func testRealCardInTheSlot() throws {
+        guard let disk = ProcessInfo.processInfo.environment["ALPHAREPLICA_SD_DISK"] else { throw XCTSkip("set ALPHAREPLICA_SD_DISK to the slot's disk") }
+        let sd = try XCTUnwrap(CardIdentity.sdCard(bsdName: disk))
+        print("card in the slot:", CardIdentity(sd: sd))
+        XCTAssertNil(CardIdentity.sdCard(bsdName: "disk0"), "the internal SSD is not an SD card")
+    }
+}

@@ -63,7 +63,10 @@ final class CopyEngineTests: XCTestCase {
 
         XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
         XCTAssertEqual(r.fileCount, 5)
-        XCTAssertEqual(phases, [.scanning, .copying, .verifying, .sealing, .done])
+        XCTAssertEqual(phases, [.scanning, .copying, .rereadingSource, .verifying, .sealing, .done], "the spot check re-reads pieces of the card")
+        XCTAssertEqual(r.sourceHealth.verdict, .good)
+        XCTAssertGreaterThan(r.sourceHealth.spotChecks, 4)
+        XCTAssertFalse(r.sourceHealth.fullyReread, "a healthy card is not read twice in full")
         for d in r.destinations {
             XCTAssertEqual(d.filesVerified, 5)
             try assertIdentical(card, d.url)

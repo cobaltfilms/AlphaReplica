@@ -31,6 +31,11 @@ copy certificate and a picture report. GPL-3.0.
   (see [docs/cloud.md](docs/cloud.md)), sent from the sealed drive copy in a queue beside the
   offloads, several at once; read back and sealed with an MHL in the cloud, or verified with
   the provider's checksum; accounts in an encrypted rclone config (password in the keychain).
+- **Failing cards** — a card that returns different data for the same bytes is caught (pieces of
+  every file read again; at the first doubt, the whole card): nothing from it is sealed, the
+  certificate and a notification say not to reuse it, and the card is remembered (by its SD CID
+  when it sits in the Mac's slot) and named if it comes back. A card macOS cannot mount is listed
+  as unreadable. See SPEC.md §3.2b.
 - **Automatic updates** — from this repository's releases, read anonymously; installed only if signed
   by the same Developer ID team, notarized and newer, never while copies run
   ([docs/releasing.md](docs/releasing.md)).

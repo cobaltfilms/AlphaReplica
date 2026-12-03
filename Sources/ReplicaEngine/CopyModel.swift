@@ -15,6 +15,15 @@ public struct CopyOptions: Codable, Sendable, Equatable {
     public var verification: VerificationMode = .readBack
     /// Hash the source a second time after the copy (catches flaky card readers).
     public var rereadSource = false
+    /// Read pieces of every file a second time after the copy and compare (see `SourceHealth`).
+    /// A card that returns wrong data without an error is caught only this way: read-back checks
+    /// the copies against what was read, not against what is on the card.
+    public var spotCheckSource = true
+    /// A source read that fails is tried this many times in all before the job stops.
+    public var readAttempts = 5
+    /// A source read slower than this (seconds) counts against the card. nil: not judged
+    /// (network shares and busy drives are slow for other reasons).
+    public var slowReadSeconds: Double?
     public var bufferSize = 16 << 20
     public var extraIgnorePatterns: [String] = []
     /// Watch-folder / shuttle mode: a file already sealed on a destination (same size and
@@ -38,6 +47,9 @@ public struct CopyOptions: Codable, Sendable, Equatable {
         algorithms = try c.decodeIfPresent([HashAlgorithm].self, forKey: .algorithms) ?? b.algorithms
         verification = try c.decodeIfPresent(VerificationMode.self, forKey: .verification) ?? b.verification
         rereadSource = try c.decodeIfPresent(Bool.self, forKey: .rereadSource) ?? b.rereadSource
+        spotCheckSource = try c.decodeIfPresent(Bool.self, forKey: .spotCheckSource) ?? b.spotCheckSource
+        readAttempts = try c.decodeIfPresent(Int.self, forKey: .readAttempts) ?? b.readAttempts
+        slowReadSeconds = try c.decodeIfPresent(Double.self, forKey: .slowReadSeconds)
         bufferSize = try c.decodeIfPresent(Int.self, forKey: .bufferSize) ?? b.bufferSize
         extraIgnorePatterns = try c.decodeIfPresent([String].self, forKey: .extraIgnorePatterns) ?? b.extraIgnorePatterns
         incremental = try c.decodeIfPresent(Bool.self, forKey: .incremental) ?? b.incremental
@@ -133,8 +145,72 @@ public struct CopyResult: Sendable {
     public var warnings: [String]
     public var started: Date
     public var finished: Date
+    /// How the source behaved while it was read.
+    public var sourceHealth = SourceHealth()
 
     public var isSealed: Bool { !destinations.isEmpty && destinations.allSatisfy { $0.state == .sealed } }
+}
+
+/// How the source behaved while it was read: what tells a failing card from a good one.
+///
+/// A failing card does not always report errors. The SD card behind this (a sound recorder's
+/// card, December 2026) returned different data for 28 % of its first 2 GB when read twice, almost
+/// always quickly and without an error. Every copy then matches what was read and passes read-back.
+/// Only reading the card again shows it: pieces of every file are read twice (spot check) and, at the
+/// first doubt, every file is read again in full.
+public struct SourceHealth: Codable, Sendable, Equatable {
+    public struct Issue: Codable, Sendable, Equatable, CustomStringConvertible {
+        public var path: String
+        public var offset: UInt64
+        public var detail: String
+        public init(path: String, offset: UInt64, detail: String) { self.path = path; self.offset = offset; self.detail = detail }
+        public var description: String { "\(path) at byte \(offset): \(detail)" }
+    }
+    public enum Verdict: String, Codable, Sendable {
+        /// Nothing unusual.
+        case good
+        /// Reads needed retries or were very slow, but every file read the same twice.
+        case suspect
+        /// The card returned different data for the same bytes, or a read never worked.
+        case unreliable
+    }
+
+    /// Reads that failed, then worked when tried again.
+    public var retriedReads: [Issue] = []
+    /// Reads that never worked.
+    public var failedReads: [Issue] = []
+    public var slowReads = 0
+    public var slowestRead: Double = 0
+    /// Pieces read twice and compared, and those that differed.
+    public var spotChecks = 0
+    public var spotMismatches: [Issue] = []
+    /// Every file was read a second time in full.
+    public var fullyReread = false
+    /// Files whose second full read differed from the first.
+    public var filesReadDifferently: [String] = []
+
+    public init() {}
+
+    public var verdict: Verdict {
+        if !spotMismatches.isEmpty || !filesReadDifferently.isEmpty || !failedReads.isEmpty { return .unreliable }
+        if !retriedReads.isEmpty || slowReads > 0 { return .suspect }
+        return .good
+    }
+
+    /// One line per finding, for the job log and the certificate.
+    public var findings: [String] {
+        var out: [String] = []
+        if !spotMismatches.isEmpty {
+            out.append("The source returned different data when read again (\(spotMismatches.count) of \(spotChecks) pieces checked).")
+        }
+        if !filesReadDifferently.isEmpty {
+            out.append("\(filesReadDifferently.count) file\(filesReadDifferently.count == 1 ? "" : "s") read differently the second time: \(filesReadDifferently.prefix(5).joined(separator: ", "))\(filesReadDifferently.count > 5 ? ", …" : "").")
+        }
+        if !failedReads.isEmpty { out.append("\(failedReads.count) read\(failedReads.count == 1 ? "" : "s") failed every attempt: \(failedReads[0]).") }
+        if !retriedReads.isEmpty { out.append("\(retriedReads.count) read\(retriedReads.count == 1 ? "" : "s") worked only when tried again: \(retriedReads[0]).") }
+        if slowReads > 0 { out.append("\(slowReads) very slow read\(slowReads == 1 ? "" : "s") (slowest \(String(format: "%.1f", slowestRead)) s).") }
+        return out
+    }
 }
 
 public enum CopyError: Error, CustomStringConvertible {
@@ -165,5 +241,12 @@ public struct CopyTestHooks {
     public var afterFileWritten: ((_ path: String, _ destination: Int, _ url: URL) -> Void)?
     /// Called once the source is scanned, e.g. to add names this test volume cannot hold (A.MOV beside a.mov).
     var afterScan: ((inout CopyEngine.Scan) -> Void)?
+    /// Called for every attempt at a source read (copy, spot check, second read); throwing makes that
+    /// attempt fail, so a test can play a failing card.
+    public var sourceReadAttempt: ((_ path: String, _ offset: UInt64, _ attempt: Int) throws -> Void)?
+    /// Called with the bytes of every source read, which it may change: a card returning wrong data.
+    public var sourceReadData: ((_ path: String, _ offset: UInt64, _ bytes: UnsafeMutableRawBufferPointer) -> Void)?
+    /// Pause between attempts at a failed source read, in seconds (0 in tests).
+    public var retryPause: Double = 0.5
     public init() {}
 }

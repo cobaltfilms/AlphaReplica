@@ -196,8 +196,8 @@ public enum MediaTools {
         let work = fm.temporaryDirectory.appendingPathComponent("replica-install-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
-        var mounted: URL?
-        defer { if let m = mounted { _ = Tool.run(URL(fileURLWithPath: "/usr/bin/hdiutil"), ["detach", m.path, "-force"], timeout: 60) } }
+        var mounted: DiskImage.Attached?
+        defer { if let m = mounted { DiskImage.detach(m) } }
 
         let name = source.lastPathComponent.lowercased()
         let ext = source.pathExtension.lowercased()
@@ -211,10 +211,8 @@ public enum MediaTools {
         } else if ext == "dmg" {
             let mnt = work.appendingPathComponent("volume", isDirectory: true)
             try fm.createDirectory(at: mnt, withIntermediateDirectories: true)
-            let (rc, out) = Tool.run(URL(fileURLWithPath: "/usr/bin/hdiutil"),
-                                     ["attach", source.path, "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mnt.path], timeout: 300)
-            guard rc == 0 else { throw InstallError("The disk image \(label) could not be opened: \(lastLine(out))") }
-            mounted = mnt
+            do { mounted = try DiskImage.attachReadOnly(source, at: mnt) }
+            catch { throw InstallError("The disk image \(label) could not be opened: \(error)") }
             root = mnt
         } else if ext == "zip" {
             let x = work.appendingPathComponent("unpacked", isDirectory: true)
@@ -383,5 +381,46 @@ public enum MediaTools {
         if t.still == nil, t.problem == nil { t.problem = "\(provider.name) read the clip but gave no picture." }
         t.seconds = Date().timeIntervalSince(start)
         return t
+    }
+}
+
+/// Disk images through `diskutil image`: hdiutil is deprecated (macOS 27 warns on every call), and
+/// `diskutil image attach` exists since macOS 13, `create` since macOS 14, AlphaReplica's minimum.
+enum DiskImage {
+    static let diskutil = URL(fileURLWithPath: "/usr/sbin/diskutil")
+
+    struct Attached {
+        let mountPoint: URL
+        /// The image's whole device (disk11), to eject it when its volume will not unmount.
+        let device: String?
+    }
+
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    /// Mounts a disk image read-only at `mountPoint`, hidden from the Finder.
+    static func attachReadOnly(_ image: URL, at mountPoint: URL) throws -> Attached {
+        let (rc, out) = Tool.run(diskutil, ["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", mountPoint.path, "--plist", image.path],
+                                 timeout: 300)
+        guard rc == 0 else { throw Failure(description: MediaTools.lastLine(out)) }
+        return Attached(mountPoint: mountPoint, device: wholeDevice(in: out))
+    }
+
+    /// Ejects the image; a volume something still holds open is forced off first.
+    static func detach(_ a: Attached) {
+        if Tool.run(diskutil, ["eject", a.mountPoint.path]).0 == 0 { return }
+        _ = Tool.run(diskutil, ["unmount", "force", a.mountPoint.path])
+        if let d = a.device { _ = Tool.run(diskutil, ["eject", d]) }
+    }
+
+    /// The first `diskN` in the plist `attach --plist` prints (stderr shares the pipe, so the plist is cut out).
+    static func wholeDevice(in out: Data) -> String? {
+        let text = String(decoding: out, as: UTF8.self)
+        guard let start = text.range(of: "<?xml"), let end = text.range(of: "</plist>", range: start.upperBound..<text.endIndex),
+              let plist = try? PropertyListSerialization.propertyList(from: Data(text[start.lowerBound..<end.upperBound].utf8), format: nil) as? [String: Any],
+              let entities = plist["system-entities"] as? [[String: Any]]
+        else { return nil }
+        return entities.compactMap { $0["dev-entry"] as? String }.first { $0.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil }
     }
 }

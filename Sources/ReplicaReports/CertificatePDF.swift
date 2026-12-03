@@ -211,6 +211,24 @@ public enum CertificatePDF {
                  color: good ? okInk : badInk, width: 90, kern: 0.6)
             text(body, at: CGPoint(x: margin + 100, y: y + 8), font: ui(8.5), width: width - 110)
             y += h + 16
+            cardHealth()
+        }
+
+        /// A failing card: said before anything else, so nobody formats it.
+        func cardHealth() {
+            guard let health = c.sourceHealth, health.verdict != .good else { return }
+            let failing = health.verdict == .unreliable
+            let body = (failing
+                ? "Do not format or reuse this card. It returned different data for the same bytes, or could not be read: files that read differently twice were set aside, because no copy of them can be trusted. Keep the card until they are recovered."
+                : "Reads needed retries or were very slow. Every file read the same when the card was read again in full, so the copies are good, but the card is wearing out: retire it.")
+                + " " + health.findings.joined(separator: " ")
+            let h = measure(body, font: ui(8.5), width: width - 130) + 16
+            need(h + 10)
+            fill(CGRect(x: margin, y: y, width: width, height: h), failing ? badFill : NSColor(calibratedRed: 1, green: 0.95, blue: 0.85, alpha: 1), radius: 2)
+            text(failing ? "FAILING CARD" : "WORN CARD", at: CGPoint(x: margin + 10, y: y + 8), font: ui(10, .bold),
+                 color: failing ? badInk : NSColor(calibratedRed: 0.6, green: 0.35, blue: 0, alpha: 1), width: 110, kern: 0.6)
+            text(body, at: CGPoint(x: margin + 120, y: y + 8), font: ui(8.5), width: width - 130)
+            y += h + 16
         }
 
         func destinations() {

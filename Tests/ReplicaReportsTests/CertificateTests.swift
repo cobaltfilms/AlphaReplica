@@ -65,6 +65,36 @@ final class CertificateTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: w.csv, encoding: .utf8).contains(",verified,failed"))
     }
 
+    /// A failing card is said first, in red, under the verdict; a worn one in amber; a healthy one not at all.
+    func testCardHealthIsOnTheCertificate() throws {
+        let (r0, o) = try runJob()
+        XCTAssertEqual(r0.sourceHealth.verdict, .good)
+        func page(_ r: CopyResult, _ name: String) throws -> String {
+            let w = try Certificate(result: r, options: o, project: ProjectInfo(), card: name, info: nil, reportNumber: "0001")
+                .write(to: root.appendingPathComponent("Reports-\(name)"))
+            if let keep = ProcessInfo.processInfo.environment["ALPHAREPLICA_KEEP_PDF"] {
+                try? FileManager.default.copyItem(at: w.pdf!, to: URL(fileURLWithPath: keep).appendingPathComponent("\(name).pdf"))
+            }
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: w.json)) as! [String: Any]
+            XCTAssertNotNil(json["sourceHealth"], "the JSON carries the card's health")
+            return PDFDocument(url: w.pdf!)!.page(at: 0)!.string!
+        }
+        let healthy = try page(r0, "good")
+        XCTAssertFalse(healthy.contains("FAILING CARD") || healthy.contains("WORN CARD"))
+
+        var worn = r0
+        worn.sourceHealth.slowReads = 3
+        worn.sourceHealth.slowestRead = 31
+        XCTAssertTrue(try page(worn, "worn").contains("WORN CARD"))
+
+        var failing = r0
+        failing.sourceHealth.filesReadDifferently = ["XDROOT/Clip/A012C001_261201_R3KQ.MXF"]
+        failing.sourceHealth.fullyReread = true
+        let text = try page(failing, "failing")
+        XCTAssertTrue(text.contains("FAILING CARD"))
+        XCTAssertTrue(text.contains("Do not format or reuse this card"))
+    }
+
     /// Security review L3: a file name from a card must not become a spreadsheet formula.
     func testCSVNeverStartsACellWithAFormula() throws {
         let card = root.appendingPathComponent("A012_SXS")
@@ -90,5 +120,39 @@ final class CertificateTests: XCTestCase {
         XCTAssertFalse(s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x202E || $0.value == 0x9B })
         XCTAssertTrue(s.hasPrefix("clip\\u{1B}]0;owned\\u{7}"))
         XCTAssertEqual(TextSafety.terminal("A012/Café.mov"), "A012/Café.mov")
+    }
+}
+
+/// The copy of a card's report in a destination's shoot-day folder.
+final class ReportCopyTests: XCTestCase {
+    var root: URL!
+    let fm = FileManager.default
+    override func setUpWithError() throws {
+        root = fm.temporaryDirectory.appendingPathComponent("replica-reportcopy-\(UUID().uuidString)")
+        try fm.createDirectory(at: root.appendingPathComponent("Reports"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent("RAID/PEX/DAY04_261204"), withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try? fm.removeItem(at: root) }
+
+    func report(_ text: String) throws -> URL {
+        let u = root.appendingPathComponent("Reports/A012_SXS_0007.pdf")
+        try Data(text.utf8).write(to: u)
+        return u
+    }
+
+    func testCopiedThenRecognisedThenNeverReplaced() throws {
+        let day = root.appendingPathComponent("RAID/PEX/DAY04_261204")
+        let first = try ReportCopy.place(try report("one"), in: day)
+        XCTAssertEqual(first, .written(day.appendingPathComponent("A012_SXS_0007.pdf")))
+        XCTAssertEqual(try ReportCopy.place(try report("one"), in: day), .alreadyThere(day.appendingPathComponent("A012_SXS_0007.pdf")))
+        XCTAssertEqual(try ReportCopy.place(try report("two"), in: day), .written(day.appendingPathComponent("A012_SXS_0007 2.pdf")),
+                       "a different report with the same name is put beside it")
+        XCTAssertEqual(try String(contentsOf: day.appendingPathComponent("A012_SXS_0007.pdf"), encoding: .utf8), "one")
+    }
+
+    func testAMissingDayFolderIsNotCreated() throws {
+        let gone = root.appendingPathComponent("OFFLINE/PEX/DAY04_261204")
+        XCTAssertThrowsError(try ReportCopy.place(try report("one"), in: gone))
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("OFFLINE").path), "an unmounted drive is not re-created")
     }
 }

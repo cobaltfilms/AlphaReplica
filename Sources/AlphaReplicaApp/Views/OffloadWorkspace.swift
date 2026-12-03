@@ -40,7 +40,11 @@ struct SourcesPane: View {
                         let sound = mine.filter { $0.info.media == .sound }
                         if !cameras.isEmpty { SectionLabel(title: "Camera", note: "\(cameras.count)"); ForEach(cameras) { SourceCard(source: $0) } }
                         if !sound.isEmpty { SectionLabel(title: "Sound", note: "\(sound.count)"); ForEach(sound) { SourceCard(source: $0) } }
-                        if mine.isEmpty {
+                        if !model.unreadableCards.isEmpty {
+                            SectionLabel(title: "Unreadable", note: "\(model.unreadableCards.count)")
+                            ForEach(model.unreadableCards) { UnreadableCardRow(card: $0) }
+                        }
+                        if mine.isEmpty && model.unreadableCards.isEmpty {
                             hint("Insert a camera or sound card. It appears here, labelled and linked to your destinations.")
                         }
                     } else {
@@ -88,6 +92,35 @@ struct SourcesPane: View {
     }
 }
 
+/// A card macOS could not mount. Nothing can be copied from it here; the point is that nobody formats it.
+struct UnreadableCardRow: View {
+    @EnvironmentObject var model: OffloadModel
+    let card: UnreadableCard
+    var body: some View {
+        let known = card.sd.flatMap { model.failingCards.match(CardIdentity(sd: $0)) }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "sdcard.fill").font(.system(size: 15)).foregroundStyle(Theme.error).frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("\(card.sd != nil ? "SD card" : "Card") · \(ByteCount.format(card.size))").font(Theme.ui(12.5, .semibold)).lineLimit(1)
+                    Text("\(card.mediaName) · \(card.bsdName)" + (card.sd.map { String(format: " · serial %08X", $0.serial) } ?? ""))
+                        .help("\(card.mediaName) · \(card.bsdName)" + (card.sd.map { " · " + CardIdentity(sd: $0).description } ?? ""))
+                        .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Pill(text: known != nil ? "Failing card" : "Not readable", style: .error)
+            }
+            Text(known != nil
+                 ? "Recorded as failing (\(known!.label)). Do not format it or record on it: keep it aside."
+                 : "macOS found no file system it could read. The card is blank, formatted for another device, or failing. If it holds rushes, do not format it: keep it aside and recover it from an image.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.error.opacity(0.07)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.error.opacity(0.35))))
+        .padding(.horizontal, 10).padding(.vertical, 4)
+    }
+}
+
 struct SourceCard: View {
     @EnvironmentObject var model: OffloadModel
     let source: SourceItem
@@ -113,6 +146,7 @@ struct SourceCard: View {
                 }
                 Spacer(minLength: 4)
                 Pill(text: status.0, style: status.1)
+                    .help(model.failingRecord(for: source).map { "Recorded \($0.verdict == .unreliable ? "failing" : "worn") on \($0.date.formatted(date: .abbreviated, time: .omitted)): " + $0.findings.joined(separator: " ") } ?? "")
             }
             HStack {
                 Text(source.info.clipCount > 0 ? "\(source.info.clipCount) \(source.info.media == .sound ? "files" : "clips")" : " ").lineLimit(1)
@@ -143,6 +177,10 @@ struct SourceCard: View {
             }
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([source.url]) }
             if source.isEjectable { Button("Eject") { model.requestEject(source) } }
+            if let known = model.failingRecord(for: source) {
+                Divider()
+                Button("Forget that this card was found \(known.verdict == .unreliable ? "failing" : "worn")") { model.failingCards.forget(known.id) }
+            }
             Divider()
             Button("Remove from sources") { model.removeSource(source) }
         }

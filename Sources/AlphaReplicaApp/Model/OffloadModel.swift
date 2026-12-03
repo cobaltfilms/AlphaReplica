@@ -30,6 +30,8 @@ struct SourceItem: Identifiable, Equatable {
     var mode: SourceMode
     /// Set when a watch rule brought it in.
     var ruleID: UUID?
+    /// Who the card is (mounted cards only), to recognise one found failing before.
+    var identity: CardIdentity?
 }
 
 /// One source → its destinations, queued, running or finished.
@@ -48,6 +50,11 @@ final class TransferJob: ObservableObject, Identifiable {
     /// started: what its certificate, history entry and eject follow, even if another project is
     /// opened meanwhile.
     var project: ProjectInfo?
+    /// OFFLOAD: each drive destination's shoot-day folder (PEX/DAY04_261203), in the order of
+    /// `spec.destinations`, where a copy of the report goes once it is written.
+    var dayFolders: [URL] = []
+    /// The card's identity, to record it if it turns out to be failing.
+    var cardIdentity: CardIdentity?
     var preset = Preset()
     @Published var state: State = .queued
     @Published var phase: CopyPhase = .scanning
@@ -172,11 +179,16 @@ final class OffloadModel: ObservableObject {
     /// Volumes the operator moved out of the sources (kept as "other drives").
     private var dismissedSources: Set<String> = []
     private let monitor = VolumeMonitor()
+    private let unreadableMonitor = UnreadableCardMonitor()
+    /// Cards in a reader that macOS could not mount (blank, foreign, or failing).
+    @Published var unreadableCards: [UnreadableCard] = []
     private var engine: CopyEngine?
     private var running = false
     private let persist: Bool
     /// Where certificates go. Tests and the self-test point it at a temporary folder.
     var reportsFolder = AppSettings.reportsFolder
+    /// Cards found failing or worn, recognised when they are inserted again.
+    @Published var failingCards = FailingCards() { didSet { if failingCards != oldValue, let f = settingsFolder, persist { failingCards.save(to: f) } } }
     let journal: Journal?
     private var watchers: [UUID: FolderWatcher] = [:]
     private var settle: [UUID: SettleTracker] = [:]
@@ -195,6 +207,7 @@ final class OffloadModel: ObservableObject {
         self.journal = journal
         if persist {
             loadHistory()
+            if let folder { failingCards = FailingCards.load(from: folder) }
             // An earlier version could keep smb://user:password@… in settings.json: move it out, keep the rest.
             var s = self.settings
             let notes = s.moveSMBPasswordsToKeychain { account, pw in Keychain.set(pw, account: account) && Keychain.get(account) == pw }
@@ -207,8 +220,10 @@ final class OffloadModel: ObservableObject {
     }
 
     func startMonitoring() {
-        monitor.onChange = { [weak self] vols in self?.volumesChanged(vols) }
+        monitor.onChange = { [weak self] vols in self?.volumesChanged(vols); self?.unreadableMonitor.recheck() }
         monitor.start()
+        unreadableMonitor.onChange = { [weak self] cards in self?.unreadableCardsChanged(cards) }
+        unreadableMonitor.start()
         rebuildFolderWatchers()
         reconnectTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.reconnectShares() }
@@ -285,9 +300,16 @@ final class OffloadModel: ObservableObject {
         // OFFLOAD: the destinations every card goes to. COPY: every destination — unticking is one click,
         // and a source with no destination looked like a COPY tab that does nothing.
         let t = targets ?? Set(settings.destinations(for: m).filter { m == .offload ? $0.receivesEveryCard : true }.map(\.id))
-        let s = SourceItem(url: url, name: name, label: label, info: info, usedBytes: used, capacity: capacity,
+        var s = SourceItem(url: url, name: name, label: label, info: info, usedBytes: used, capacity: capacity,
                            isEjectable: ejectable, isFolder: folder, targets: t, mode: m, ruleID: ruleID)
+        if !folder { s.identity = CardIdentity.of(volume: url) }
         sources.append(s)
+        if let known = failingRecord(for: s) {
+            let df = DateFormatter(); df.dateStyle = .medium
+            Notifier.post(title: "\(label): \(known.verdict == .unreliable ? "failing" : "worn") card",
+                          body: "Found \(known.verdict == .unreliable ? "failing" : "worn") on \(df.string(from: known.date)) (\(known.label)). Copy what is on it, then put it aside: do not record on it again.",
+                          failure: true, settings: settings.notifications)
+        }
         if selectedSourceID == nil { selectedSourceID = url.path }
         return s
     }
@@ -618,10 +640,17 @@ final class OffloadModel: ObservableObject {
         var opts = preset.copyOptions(authors: author(for: s.mode).map { [$0] } ?? [])
         let rule = s.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
         opts.incremental = rule?.incremental ?? (s.mode == .copy)
+        // Cards: a read slower than 5 s per 16 MiB buffer counts against the card. Drives and shares
+        // in COPY are slow for other reasons and are not judged.
+        if s.mode == .offload && !s.isFolder { opts.slowReadSeconds = 5 }
         let spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
         let job = TransferJob(sourceID: s.id, label: s.label, info: s.info, spec: spec, destinationIDs: dests.map(\.id), mode: s.mode, ruleID: s.ruleID)
         job.project = s.mode == .offload ? settings.project : nil
         job.preset = preset
+        job.cardIdentity = s.identity
+        if s.mode == .offload, let day = template(for: s.mode).dayFolder(context(for: s)), rel.hasPrefix(day + "/") {
+            job.dayFolders = dests.map { $0.url.appendingPathComponent(day, isDirectory: true) }
+        }
         job.cloud = makeCloudJobs(for: s, destinations: clouds, options: opts, relativePath: rel)
         job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(all.map(\.name).joined(separator: ", "))/\(rel)")
         if opts.incremental { job.append("Incremental: files already sealed on the destinations are kept as they are") }
@@ -676,6 +705,11 @@ final class OffloadModel: ObservableObject {
                 await MainActor.run {
                     job.state = .interrupted
                     job.append("\(error)", .error)
+                    if case CopyError.sourceRead(let path, let detail) = error, detail.contains("attempts") {
+                        var h = SourceHealth()
+                        h.failedReads = [.init(path: path, offset: 0, detail: detail)]
+                        self.noteSourceHealth(job, h)
+                    }
                     Notifier.post(title: "\(job.label) stopped", body: "\(error)", failure: true, settings: self.settings.notifications)
                     self.running = false
                     self.engine = nil
@@ -699,6 +733,7 @@ final class OffloadModel: ObservableObject {
 
     private func finish(_ job: TransferJob, result r: CopyResult) {
         job.result = r
+        noteSourceHealth(job, r.sourceHealth)
         job.progress?.phase = .done
         job.state = r.isSealed ? .sealed : r.destinations.allSatisfy({ $0.state != .failed }) ? .copied : .failed
         let secs = r.finished.timeIntervalSince(r.started)
@@ -763,12 +798,34 @@ final class OffloadModel: ObservableObject {
         case .success(let out):
             job.certificate = out.pdf
             job.append("Certificate: \(out.pdf?.lastPathComponent ?? "")")
+            if let pdf = out.pdf { copyReportToDayFolders(job, pdf) }
             if let id = historyID, let i = history.firstIndex(where: { $0.id == id }) {
                 history[i].certificate = out.pdf?.path
                 saveHistory()
             }
         case .failure(let e):
             job.append("Could not write the certificate: \(e)", .error)
+        }
+    }
+
+    /// A copy of the report in each destination's shoot-day folder, so it travels with the rushes.
+    /// Only where the card's copy is good; a destination gone offline is skipped, never re-created.
+    private func copyReportToDayFolders(_ job: TransferJob, _ pdf: URL) {
+        guard let r = job.result, !job.dayFolders.isEmpty else { return }
+        let folders = zip(job.dayFolders, r.destinations).filter { $0.1.state != .failed }.map(\.0)
+        guard !folders.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            let done = folders.map { f in (f, Result { try ReportCopy.place(pdf, in: f) }) }
+            await MainActor.run {
+                for (folder, outcome) in done {
+                    let shown = self.destinationName(forPath: folder.path) + " › " + folder.lastPathComponent
+                    switch outcome {
+                    case .success(.written(let u)): job.append("Report copied to \(shown)/\(u.lastPathComponent)")
+                    case .success(.alreadyThere(let u)): job.append("Report already in \(shown)/\(u.lastPathComponent)")
+                    case .failure(let e): job.append("Could not copy the report to \(shown): \(e)", .warning)
+                    }
+                }
+            }
         }
     }
 
@@ -879,6 +936,42 @@ final class OffloadModel: ObservableObject {
         return drives.isSubset(of: Set(sealed))
     }
 
+    // MARK: Failing cards
+
+    private func unreadableCardsChanged(_ cards: [UnreadableCard]) {
+        let new = cards.filter { c in !unreadableCards.contains { $0.bsdName == c.bsdName } }
+        unreadableCards = cards
+        for c in new {
+            let known = c.sd.flatMap { failingCards.match(CardIdentity(sd: $0)) }
+            Notifier.post(title: "A card cannot be read",
+                          body: known != nil ? "\(c.mediaName): it was recorded as failing. Do not format it."
+                                             : "\(c.mediaName) (\(ByteCount.format(c.size))): macOS has not been able to mount it. If it holds rushes, do not format it.",
+                          failure: true, settings: settings.notifications)
+        }
+    }
+
+    /// What is known against this card: recorded failing or worn, by this copy or an earlier one.
+    func failingRecord(for s: SourceItem) -> FailingCards.Entry? {
+        s.identity.flatMap { failingCards.match($0) }
+    }
+
+    /// A card that read badly is said loudly and remembered, so nobody formats it and records on it again.
+    func noteSourceHealth(_ job: TransferJob, _ h: SourceHealth) {
+        guard h.verdict != .good else { return }
+        let failing = h.verdict == .unreliable
+        let what = job.mode == .offload ? "card" : "source drive"
+        job.append(failing ? "THE \(what.uppercased()) IS FAILING: do not format or reuse it. Files that read differently twice were set aside: keep it until they are recovered."
+                           : "The \(what) is wearing out (retries or very slow reads), though every file read the same twice: retire it.",
+                   failing ? .error : .warning)
+        if let id = job.cardIdentity, id.isKnown {
+            failingCards.record(.init(label: job.label, identity: id, verdict: h.verdict, findings: h.findings))
+            job.append("Recorded as \(failing ? "failing" : "worn"): \(id). AlphaReplica will warn if this card is inserted again.")
+        }
+        Notifier.post(title: "\(job.label): \(what) \(failing ? "failing" : "wearing out")",
+                      body: (h.findings.first ?? "") + (failing ? " Do not format or reuse it." : " Retire it."),
+                      failure: true, settings: settings.notifications)
+    }
+
     func status(of s: SourceItem) -> (String, Pill.Style) {
         let mine = jobs.filter { $0.sourceID == s.id }
         if mine.contains(where: { $0.state == .running }) {
@@ -886,6 +979,11 @@ final class OffloadModel: ObservableObject {
             return (ph == .verifying || ph == .healing ? "Verifying" : ph == .sealing ? "Sealing" : "Copying", .warn)
         }
         if mine.contains(where: { $0.state == .queued }) { return ("Queued", .neutral) }
+        if let known = failingRecord(for: s) {
+            let sealed = isSealed(s)
+            return known.verdict == .unreliable ? (sealed ? "Sealed · failing card" : "Failing card", .error)
+                                                : (sealed ? "Sealed · worn card" : "Worn card", .warn)
+        }
         if isSealed(s) {
             if let up = mine.flatMap(\.cloud).first(where: { $0.state == .running }), let p = up.progress, p.totalBytes > 0 {
                 return ("Sealed · ☁ \(Int(Double(p.bytes) / Double(p.totalBytes) * 100)) %", .ok)

@@ -121,11 +121,59 @@ final class MediaToolsTests: XCTestCase {
         let src = tmp.appendingPathComponent("src", isDirectory: true)
         try fakeARTPackage(in: src)
         let dmg = tmp.appendingPathComponent("art-cmd.dmg")
-        guard MediaTools.run("/usr/bin/hdiutil", ["create", "-quiet", "-fs", "HFS+", "-srcfolder", src.path, "-volname", "ART", dmg.path]) == 0 else {
-            throw XCTSkip("hdiutil cannot create a disk image here")
-        }
+        try makeImage(of: src, at: dmg)
         XCTAssertEqual(try install(dmg, signature: { _ in self.arriSigned }).version, "1.1.1")
         XCTAssertNotNil(MediaTools.installedExecutable(MediaTools.arri, in: tools))
+        XCTAssertFalse(mounted().contains("replica-install-"), "the download's disk image is ejected")
+    }
+
+    /// The download is mounted with `diskutil image` (hdiutil is deprecated) and always ejected, even
+    /// when something still holds a file open on it.
+    func testABusyDiskImageIsStillEjected() throws {
+        let src = tmp.appendingPathComponent("busy-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: src.appendingPathComponent("held.txt"))
+        let dmg = tmp.appendingPathComponent("busy.dmg"), mnt = tmp.appendingPathComponent("busy-mnt", isDirectory: true)
+        try makeImage(of: src, at: dmg)
+        try FileManager.default.createDirectory(at: mnt, withIntermediateDirectories: true)
+        let attached = try DiskImage.attachReadOnly(dmg, at: mnt)
+        XCTAssertNotNil(attached.device)
+        XCTAssertTrue(mounted().contains(mnt.lastPathComponent))
+        let held = try FileHandle(forReadingFrom: mnt.appendingPathComponent("held.txt"))
+        DiskImage.detach(attached)
+        try? held.close()
+        XCTAssertFalse(mounted().contains(mnt.lastPathComponent), "a busy image is forced off")
+        if let d = attached.device {
+            XCTAssertNotEqual(MediaTools.run("/usr/sbin/diskutil", ["info", d]), 0, "\(d) is detached, not only unmounted")
+        }
+    }
+
+    func testWholeDeviceIsReadFromAttachOutput() {
+        let out = """
+        some warning on stderr
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0"><dict><key>system-entities</key><array>
+        <dict><key>dev-entry</key><string>disk11s1</string></dict>
+        <dict><key>dev-entry</key><string>disk11</string></dict>
+        <dict><key>dev-entry</key><string>disk12s1</string><key>mount-point</key><string>/tmp/x</string></dict>
+        </array></dict></plist>
+        """
+        XCTAssertEqual(DiskImage.wholeDevice(in: Data(out.utf8)), "disk11")
+        XCTAssertNil(DiskImage.wholeDevice(in: Data("diskutil: no plist".utf8)))
+    }
+
+    func makeImage(of folder: URL, at dmg: URL) throws {
+        guard MediaTools.run("/usr/sbin/diskutil", ["image", "create", "from", "--format", "UDZO", "--volumeName", "ART", folder.path, dmg.path]) == 0 else {
+            throw XCTSkip("diskutil cannot create a disk image here")
+        }
+    }
+
+    func mounted() -> String {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/sbin/mount"); p.standardOutput = out
+        guard (try? p.run()) != nil else { return "" }
+        let data = out.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self)
     }
 
     func testACopyInThePluginsFolderIsFoundThenMovedOut() throws {

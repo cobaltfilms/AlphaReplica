@@ -47,6 +47,8 @@ public struct Certificate: Codable, Sendable {
     public var sealed: Bool
     public var destinations: [Destination]
     public var warnings: [String]
+    /// How the card behaved while it was read (nil in certificates written before 0.2.3, and for clouds).
+    public var sourceHealth: SourceHealth?
     public var files: [File]
     /// Picture report: one entry per clip, stills kept out of the JSON.
     public var clips: [ClipInfo] = []
@@ -89,6 +91,7 @@ public struct Certificate: Codable, Sendable {
         byteCount = result.byteCount
         sealed = result.isSealed
         warnings = result.warnings
+        sourceHealth = result.sourceHealth
         destinations = result.destinations.map { d in
             var sha: String?
             if let m = d.mhlURL, let data = try? Data(contentsOf: m) {

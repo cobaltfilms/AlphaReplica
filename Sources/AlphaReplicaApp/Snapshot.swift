@@ -204,6 +204,8 @@ enum Snapshot {
                        isEjectable: false, isFolder: true, targets: Set(ids.prefix(2)).union([cloudID]), mode: .offload),
         ]
         m.selectedSourceID = m.sources[0].id
+        m.unreadableCards = [UnreadableCard(bsdName: "disk11", size: 31_268_536_320, mediaName: "Built In SDXC Reader",
+                                            sd: .init(manufacturer: 0x6F, oem: 0x0303, product: "SDABC", serial: 0xAB12CD34, made: "2010-02"), since: Date())]
         let driveInfo = CardInfo(kind: .generic, media: .data, formatDescription: "Drive · 212 clips, 958 WAV", clipCount: 212, reelName: nil)
         let ruleID = UUID()
         m.sources.append(SourceItem(url: URL(fileURLWithPath: "/Volumes/NAVETTE_03"), name: "NAVETTE_03", label: "NAVETTE_03", info: driveInfo,
