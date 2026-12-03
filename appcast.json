@@ -1,7 +1,7 @@
 {
-  "version": "0.2.2",
-  "build": "0.2.2",
-  "notes": "**Shoot day in one click.** In OFFLOAD, click the DAY chip in the top bar to move to the next shoot day (DAY04 → DAY05). Shift-click goes back one day. Cards already copying keep the day they started with.\n\n**Copies of locked cards.** Copies stay plain files and folders even when the card is write-protected or its clips are locked by the camera: the next copy in post (for example with Resolve's Clone Tool) can copy, rename and delete them. A new test checks this on every build.",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.2/AlphaReplica-0.2.2.zip",
+  "version": "0.2.3",
+  "build": "0.2.3",
+  "notes": "**Failing cards are caught.** A failing card can return different data for the same bytes, with no error anywhere: the copies then match what was read, not what was recorded. AlphaReplica now reads pieces of every file a second time and compares them. At the first doubt it reads the whole card again, and sets aside every file that read differently: nothing from it is sealed.\n\n- A failing card is said loudly: a red box on the certificate, a \"Failing card\" label, a notification. Do not format it.\n- Failing cards are remembered (by the card's own serial number in the Mac's SD slot) and named if they are inserted again.\n- A card macOS cannot mount is listed under \"Unreadable\", with the advice not to format it.\n- Reads that fail are tried again; a card pulled out, or a file that changes during the copy, is not blamed on the card.\n\n**Report in the shoot-day folder.** OFFLOAD puts a copy of the report beside the cards in each destination's DAY folder.\n\n**macOS 27.** Disk images are opened with diskutil (hdiutil is deprecated).",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.3/AlphaReplica-0.2.3.zip",
   "minimumSystemVersion": "14.0"
 }
