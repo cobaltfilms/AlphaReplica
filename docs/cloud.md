@@ -65,7 +65,13 @@ are passed to `rclone config create` once (briefly visible in the process list w
 
 - In the app: *Destinations › Cloud › New account…*: a form for the usual services; *Other service…*
   builds one from any rclone backend's settings. What rclone still asks (sign in with the browser,
-  a two-factor code, which drive) is asked in the same sheet.
+  a two-factor code, which drive) is asked in the same sheet, in plain words for the questions
+  AlphaReplica knows (rclone's own text stays underneath); what the form already settled (Google
+  Drive: My Drive or a shared drive) is answered without asking. An account name may hold letters,
+  digits and `_ . - + @` (an e-mail address works), starting with a letter, a digit or `_`.
+- The destination's folder is typed, or picked with *Browse…*, which lists the account's folders
+  from its top (My Drive, an S3 account's buckets, the SFTP login folder). A folder that does not
+  exist yet is created by the first copy.
 - On the command line: `replica cloud add <name> <service> key=value…`, or `replica cloud config` for
   rclone's own interactive setup on the same accounts file.
 
@@ -74,7 +80,11 @@ are passed to `rclone config create` once (briefly visible in the process list w
 - **Google Drive**: rclone's shared OAuth client is being retired in 2026: create your own (Google
   Cloud console › APIs & Services › Credentials › OAuth client ID, type *Desktop app*, with the Drive
   API enabled) and give its ID and secret. Google limits uploads to **750 GB per account per day**;
-  past that, uploads fail until the next day and resume.
+  past that, uploads fail until the next day and resume. *Folder or shared drive* is optional: empty,
+  the account is the whole of My Drive; a folder's address (`drive.google.com/drive/folders/…`) or ID
+  keeps it to that folder (`root_folder_id`; a folder shared with you works too); a shared drive's
+  address or ID (19 characters, starting `0A`) makes it that shared drive (`team_drive`). Or tick
+  *Choose a shared drive after signing in* and pick it from the list rclone shows.
 - **OneDrive / SharePoint**: files up to 250 GB. Provider checksum: QuickXorHash.
 - **iCloud Drive**: needs *Advanced Data Protection* off and *Access iCloud Data on the Web* on. A
   two-factor code is asked when the account is added; Apple asks again about every 30 days.

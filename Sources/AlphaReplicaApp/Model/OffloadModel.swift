@@ -284,6 +284,13 @@ final class OffloadModel: ObservableObject {
     func addSourceFolder(_ url: URL, mode: SourceMode? = nil) {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return }
+        // Already a source (say a card in OFFLOAD, now added in COPY): it moves to the tab it was added
+        // in and is selected. It used to be ignored without a word.
+        if let existing = sources.first(where: { $0.url.path == url.path }) {
+            if let m = mode, existing.mode != m { move(existing, to: m) }
+            selectedSourceID = existing.id
+            return
+        }
         if let v = volumes.first(where: { $0.url.path == url.path }) {
             let info = CardDetector.detect(root: url, volumeName: v.name)
             addSource(url: url, name: v.name, info: info, used: v.used, capacity: v.total, ejectable: !v.isInternal, folder: false, mode: mode)

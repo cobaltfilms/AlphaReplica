@@ -87,6 +87,21 @@ final class CloudAccountsTests: XCTestCase {
         XCTAssertThrowsError(try a.check(CloudTarget(remote: "nope", path: "x")), "an account that does not exist")
     }
 
+    func testFoldersForTheBrowser() throws {
+        let a = try accounts(password: nil)
+        let top = root.appendingPathComponent("drive")
+        for d in ["Rushes/PEX/DAY01", "Rushes/Short film", "Admin"] {
+            try fm.createDirectory(at: top.appendingPathComponent(d), withIntermediateDirectories: true)
+        }
+        try Data("x".utf8).write(to: top.appendingPathComponent("Rushes/notes.txt"))
+        XCTAssertEqual(try a.folders(in: CloudTarget(remote: "", path: top.path)), ["Admin", "Rushes"])
+        XCTAssertEqual(try a.folders(in: CloudTarget(remote: "", path: top.appendingPathComponent("Rushes").path)), ["PEX", "Short film"],
+                       "folders only, not files")
+        XCTAssertEqual(try a.folders(in: CloudTarget(remote: "", path: top.appendingPathComponent("not yet").path)), [], "not created yet")
+        XCTAssertThrowsError(try a.folders(in: CloudTarget(remote: "nope", path: "")), "an account that does not exist")
+        XCTAssertThrowsError(try a.folders(in: CloudTarget(remote: "s3", path: "bucket/../other")))
+    }
+
     func testS3OptionsFilterByProvider() throws {
         let s3 = try XCTUnwrap(try accounts(password: nil).backends().first { $0.name == "s3" })
         let region = s3.options.filter { $0.name == "region" }

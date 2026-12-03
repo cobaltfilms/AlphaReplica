@@ -27,7 +27,7 @@ public struct RcloneOption: Sendable, Equatable, Identifiable {
     public var provider: String
     public var id: String { name }
 
-    init(json o: [String: Any]) {
+    public init(json o: [String: Any]) {
         name = o["Name"] as? String ?? ""
         help = (o["Help"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         defaultValue = (o["DefaultStr"] as? String) ?? (o["Default"].map { "\($0)" } ?? "")
@@ -68,6 +68,54 @@ public struct RemoteQuestion: Sendable, Equatable {
     public var error: String
     /// rclone opens the browser to sign in when this is answered "true" and waits for it.
     public var isBrowserSignIn: Bool { option.name == "config_is_local" }
+
+    public init(remote: String, state: String, option: RcloneOption, error: String = "") {
+        self.remote = remote; self.state = state; self.option = option; self.error = error
+    }
+
+    /// One answer offered.
+    public struct Choice: Sendable, Equatable, Hashable {
+        public var value: String
+        /// What the operator reads ("Yes", a shared drive's name…).
+        public var label: String
+        /// The value itself when the label is not it (a drive's ID), else empty.
+        public var detail: String
+    }
+
+    /// The question in plain words for the ones AlphaReplica knows; rclone's own text otherwise.
+    public var title: String { Self.known[option.name]?.title ?? option.help }
+
+    /// Under a known question: what the answers mean, then rclone's own words (they carry its
+    /// specifics: the drive's ID, its type). Empty otherwise (the title is already rclone's text).
+    public var detail: String {
+        guard let k = Self.known[option.name] else { return "" }
+        return [k.note, option.help].filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// A yes-or-no question (rclone's "true"/"false").
+    public var isYesNo: Bool { option.type == "bool" || Set(option.examples.map(\.value)) == ["true", "false"] }
+
+    /// The answers to pick from (empty: the answer is typed).
+    public var choices: [Choice] {
+        if isYesNo { return [Choice(value: "true", label: "Yes", detail: ""), Choice(value: "false", label: "No", detail: "")] }
+        guard option.exclusive else { return [] }
+        return option.examples.map { e in
+            e.help.isEmpty || e.help == e.value ? Choice(value: e.value, label: e.value, detail: "")
+                                                : Choice(value: e.value, label: e.help, detail: e.value)
+        }
+    }
+
+    /// rclone's setup questions AlphaReplica can put plainly (Google Drive, OneDrive, iCloud).
+    static let known: [String: (title: String, note: String)] = [
+        "config_is_local": ("Sign in with your browser?", ""),
+        "config_change_team_drive": ("Use a shared drive?",
+                                     "No: the account is My Drive, or the folder you gave. Yes: choose one of your shared drives next."),
+        "config_team_drive": ("Which shared drive?", "The account will be this shared drive."),
+        "config_type": ("What should this account reach?", ""),
+        "config_driveid": ("Which drive?", ""),
+        "config_drive_ok": ("Is this the right drive?", ""),
+        "config_2fa": ("Two-factor code", "Type the code your devices show."),
+    ]
 }
 
 /// AlphaReplica's cloud accounts: the remotes of its own rclone config, encrypted with a password
@@ -138,7 +186,7 @@ public final class CloudAccounts {
     /// still has (sign in with the browser, a two-factor code…), or nil when the remote is ready.
     /// Passwords given here are stored obscured in the (encrypted) config.
     public func create(name: String, type: String, parameters: [String: String], cancel: CancelToken? = nil) throws -> RemoteQuestion? {
-        guard CloudTarget.isValidRemoteName(name) else { throw CloudError.config("“\(name)” is not a valid name (letters, digits, _ . - only)") }
+        guard CloudTarget.isValidRemoteName(name) else { throw CloudError.config("“\(name)” is not a valid name (\(CloudTarget.remoteNameRule))") }
         if try remotes().contains(where: { $0.name == name }) { throw CloudError.config("an account named “\(name)” already exists") }
         let pairs = parameters.filter { !$0.value.isEmpty }.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         do {
@@ -197,6 +245,19 @@ public final class CloudAccounts {
         if out.exitCode == 3 { return 0 }                                   // folder not created yet
         guard out.exitCode == 0 else { throw CloudError.remote(out.failureSummary) }
         return ((try? JSONSerialization.jsonObject(with: out.stdout)) as? [Any])?.count ?? 0
+    }
+
+    /// The folders directly inside `target`, sorted: what a browser shows (an S3 account's top lists its
+    /// buckets). An empty list for a folder that does not exist yet.
+    public func folders(in target: CloudTarget, timeout: TimeInterval = 60) throws -> [String] {
+        if let p = target.problem { throw CloudError.invalidTarget(p) }
+        let out = try rclone.run(["lsjson", target.rcloneSpec, "--dirs-only", "--max-depth", "1", "--no-mimetype", "--no-modtime"],
+                                 timeout: timeout)
+        if out.exitCode == 3 { return [] }                                   // folder not created yet
+        guard out.exitCode == 0 else { throw CloudError.remote(out.failureSummary) }
+        let list = (try? JSONSerialization.jsonObject(with: out.stdout)) as? [[String: Any]] ?? []
+        return list.compactMap { o in (o["IsDir"] as? Bool) == true ? o["Name"] as? String : nil }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
     /// Space on the account, when the service reports it (`rclone about`).

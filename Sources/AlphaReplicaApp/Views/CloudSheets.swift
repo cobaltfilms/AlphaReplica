@@ -14,6 +14,7 @@ struct CloudDestinationSheet: View {
     @State private var transfers = 4
     @State private var bandwidth = ""
     @State private var addingAccount = false
+    @State private var browsing = false
     @State private var checking = false
     @State private var checkText: String?
     @State private var checkOK = false
@@ -39,8 +40,14 @@ struct CloudDestinationSheet: View {
                     .disabled(editing != nil)
                     if editing == nil { Button("New account…") { addingAccount = true } }
                 }
-                TextField("Folder", text: $path, prompt: Text(service?.pathHint ?? "bucket/folder"))
-                    .disabled(editing != nil)
+                HStack {
+                    TextField("Folder", text: $path, prompt: Text(service?.pathHint ?? "bucket/folder"))
+                    if editing == nil {
+                        Button("Browse…") { browsing = true }.disabled(remote.isEmpty)
+                            .help("Look through the account's folders and pick one")
+                    }
+                }
+                .disabled(editing != nil)
                 TextField("Name", text: $name, prompt: Text(remote.isEmpty ? "WASABI" : remote))
                 Picker("Check", selection: $verification) {
                     Text("Download every file again (sealed)").tag(CloudVerification.readBack)
@@ -51,6 +58,14 @@ struct CloudDestinationSheet: View {
                 TextField("Bandwidth limit", text: $bandwidth, prompt: Text("none — 20M, or 08:00,5M 19:00,off"))
             }
             .formStyle(.grouped)
+            .sheet(isPresented: $browsing) {
+                let provider = model.rclone, account = remote
+                CloudFolderBrowser(remote: account, start: path, load: { folder in
+                    try await Task.detached {
+                        try CloudAccounts(rclone: try provider.get()).folders(in: CloudTarget(remote: account, path: folder))
+                    }.value
+                }) { chosen in path = chosen }
+            }
             Text(verificationNote).font(Theme.ui(10.5)).foregroundStyle(verification == .readBack ? Theme.t3 : Theme.warn)
                 .fixedSize(horizontal: false, vertical: true)
             if let n = service?.note, !n.isEmpty {
@@ -146,6 +161,22 @@ struct CloudAccountSheet: View {
     @State private var error: String?
     @State private var created = false
     @State private var cancel: CancelToken?
+    /// rclone states AlphaReplica answered itself: asked again (with an error), they go to the operator.
+    @State private var autoAnswered: Set<String> = []
+
+    /// Snapshots only: the service chosen just after the sheet appears, as an operator would.
+    var switchTo: String?
+
+    init(initialService: String = "wasabi", initialName: String? = nil, switchTo: String? = nil,
+         question: RemoteQuestion? = nil, onCreated: @escaping (String) -> Void) {
+        self.onCreated = onCreated
+        self.switchTo = switchTo
+        _question = State(initialValue: question)
+        _answer = State(initialValue: question?.option.defaultValue ?? "")
+        _serviceID = State(initialValue: initialService)
+        _name = State(initialValue: initialName ?? initialService)
+        _nameEdited = State(initialValue: initialName != nil)
+    }
 
     var service: CloudService? { CloudService.named(serviceID) }
     var backend: RcloneBackend? { backends.first { $0.name == backendName } }
@@ -153,9 +184,15 @@ struct CloudAccountSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New cloud account").font(Theme.ui(15, .semibold))
-            if let q = question, busy == nil { questionView(q) } else { form }
+            Group {
+                if let q = question, busy == nil { questionView(q) } else { form }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
             if let e = error {
                 Text(e).font(Theme.ui(11)).foregroundStyle(Theme.error).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            if question == nil, busy == nil, let hint = missingHint {
+                Text(hint).font(Theme.ui(11)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 if let b = busy { ProgressView().controlSize(.small); Text(b).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true) }
@@ -170,8 +207,15 @@ struct CloudAccountSheet: View {
             .font(Theme.ui(11.5))
         }
         .padding(20)
-        .frame(width: 540)
-        .frame(minHeight: 300)
+        // One height for every service: macOS sizes a sheet once, when it opens, so a sheet that
+        // opened on Wasabi and was switched to Google Drive used to squeeze the Drive fields out of
+        // sight. The fields keep their height; the notes below them scroll if they must.
+        .frame(width: 540, height: 580)
+        .task {
+            guard let s = switchTo else { return }
+            try? await Task.sleep(for: .milliseconds(700))
+            serviceID = s
+        }
     }
 
     // MARK: Form
@@ -205,14 +249,31 @@ struct CloudAccountSheet: View {
                 }
             }
             .formStyle(.grouped)
-            .frame(maxHeight: 380)
-            if let s = service {
-                if s.browserSignIn { note("Signing in opens your browser; AlphaReplica waits until you are done.") }
-                if !s.note.isEmpty { note(s.note) }
-                ForEach(s.fields.filter { !$0.help.isEmpty }) { f in note("\(f.label): \(f.help)") }
+            .frame(height: formHeight)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let s = service {
+                        if s.browserSignIn { note("Signing in opens your browser; AlphaReplica waits until you are done.") }
+                        if !s.note.isEmpty { note(s.note) }
+                        ForEach(s.fields.filter { !$0.help.isEmpty }) { f in note("\(f.label): \(f.help)") }
+                    }
+                    note("Accounts are kept in AlphaReplica's own rclone config, encrypted with a password in your login keychain.")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            note("Accounts are kept in AlphaReplica's own rclone config, encrypted with a password in your login keychain.")
+            .frame(minHeight: 40, maxHeight: .infinity)
         }
+    }
+
+    /// The form's height for its rows (about 37 pt each, plus the grouped style's margins). Fixed, so
+    /// no field is ever squeezed out of sight. Up to 7 rows, the most a built-in service has (SFTP,
+    /// FTP); an "Other service" backend with more options scrolls within that.
+    var formHeight: CGFloat {
+        let rows: Int
+        if let s = service { rows = 2 + s.fields.count }
+        else if let b = backend { rows = 4 + b.options.filter { showAdvanced || !$0.advanced }.count }
+        else { rows = 3 }
+        return CGFloat(min(rows, 7)) * 37 + 42
     }
 
     func note(_ s: String) -> some View {
@@ -244,37 +305,64 @@ struct CloudAccountSheet: View {
         }
     }
 
-    var canCreate: Bool {
-        guard CloudTarget.isValidRemoteName(name) else { return false }
-        if let s = service { return s.missing(values).isEmpty }
-        return backend != nil && (backend?.options.filter { $0.required && !$0.advanced && $0.defaultValue.isEmpty }
-            .allSatisfy { !(values[$0.name] ?? "").isEmpty } ?? false)
+    var canCreate: Bool { missingHint == nil }
+
+    /// Why Create is greyed out, or nil when it is not.
+    var missingHint: String? {
+        if name.isEmpty { return "Give the account a name." }
+        if !CloudTarget.isValidRemoteName(name) { return "Account name: \(CloudTarget.remoteNameRule)." }
+        var missing: [String]
+        if let s = service {
+            missing = s.missing(values).map(\.label)
+            if missing.isEmpty, let p = s.problem(values, flags: flags) { return p }
+        } else if let b = backend {
+            missing = b.options.filter { $0.required && !$0.advanced && $0.defaultValue.isEmpty && (values[$0.name] ?? "").isEmpty }
+                .map(\.name)
+        } else {
+            return "Choose a backend."
+        }
+        return missing.isEmpty ? nil : "Still needed: " + missing.joined(separator: ", ") + "."
     }
 
     // MARK: Question
 
+    /// What rclone still needs, in plain words: the question, what the answers mean, then the answers
+    /// right under it (a list to pick from, or a field to type in).
     func questionView(_ q: RemoteQuestion) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("rclone asks:").font(Theme.ui(11, .semibold)).foregroundStyle(Theme.t2)
-            ScrollView { Text(q.option.help).font(Theme.ui(11.5)).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
-                .frame(maxHeight: 160)
-            if !q.error.isEmpty { Text(q.error).font(Theme.ui(11)).foregroundStyle(Theme.error) }
-            if q.option.exclusive && !q.option.examples.isEmpty {
-                Picker(q.option.name, selection: $answer) {
-                    ForEach(q.option.examples, id: \.self) { e in Text(e.help.isEmpty ? e.value : "\(e.value) — \(e.help)").tag(e.value) }
+            Text("Setting up \(name)" + (service.map { " · \($0.title)" } ?? "")).font(Theme.ui(11, .semibold)).foregroundStyle(Theme.t3)
+            longText(q.title, font: Theme.ui(13, .semibold), color: Theme.t1)
+            if !q.detail.isEmpty { longText(q.detail, font: Theme.ui(11), color: Theme.t2) }
+            if !q.error.isEmpty { Text(q.error).font(Theme.ui(11)).foregroundStyle(Theme.error).fixedSize(horizontal: false, vertical: true) }
+            let choices = q.choices
+            if !choices.isEmpty {
+                let picker = Picker("Answer", selection: $answer) {
+                    ForEach(choices, id: \.self) { c in Text(c.detail.isEmpty ? c.label : "\(c.label)   \(c.detail)").tag(c.value) }
                 }
-                .pickerStyle(.radioGroup)
+                .pickerStyle(.radioGroup).labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if choices.count > 8 { ScrollView { picker }.frame(maxHeight: 240) } else { picker }
             } else if q.option.isPassword {
-                SecureField(q.option.name, text: $answer)
+                SecureField("Answer", text: $answer).labelsHidden().frame(maxWidth: 320)
             } else {
-                TextField(q.option.name, text: $answer, prompt: Text(q.option.defaultValue))
-                if !q.option.examples.isEmpty {
-                    Menu("Suggestions") { ForEach(q.option.examples, id: \.self) { e in Button(e.help.isEmpty ? e.value : "\(e.value) — \(e.help)") { answer = e.value } } }
+                HStack {
+                    TextField("Answer", text: $answer, prompt: Text(q.option.defaultValue)).labelsHidden().frame(maxWidth: 320)
+                    if !q.option.examples.isEmpty {
+                        Menu("Suggestions") {
+                            ForEach(q.option.examples, id: \.self) { e in Button(e.help.isEmpty ? e.value : "\(e.help) (\(e.value))") { answer = e.value } }
+                        }
                         .fixedSize()
+                    }
                 }
             }
         }
-        .onAppear { answer = q.option.defaultValue }
+    }
+
+    /// Short text as it is; a long one (rclone's help can run to pages) in its own scroll area.
+    @ViewBuilder func longText(_ s: String, font: Font, color: Color) -> some View {
+        let text = Text(s).font(font).foregroundStyle(color).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        if s.count > 500 { ScrollView { text }.frame(maxHeight: 150) } else { text }
     }
 
     // MARK: Flow
@@ -321,7 +409,7 @@ struct CloudAccountSheet: View {
     func reply(_ value: String) {
         guard let q = question else { return }
         error = nil
-        busy = q.isBrowserSignIn ? "Finish signing in in your browser. AlphaReplica waits for it." : "Sending the answer…"
+        busy = q.isBrowserSignIn ? "Finish signing in in your browser. AlphaReplica waits for it." : "Finishing \(name)…"
         let provider = model.rclone, token = cancel ?? CancelToken()
         cancel = token
         Task.detached {
@@ -336,8 +424,14 @@ struct CloudAccountSheet: View {
         case .success(let next?):
             question = next
             answer = next.option.defaultValue
-            // The browser sign-in needs no typing: say yes and wait for the browser.
-            if next.isBrowserSignIn { reply("true") }
+            // The browser sign-in needs no typing (say yes and wait for the browser), and what the form
+            // already settled (My Drive or a shared drive) is not asked again. A state rclone asks a
+            // second time goes to the operator, with rclone's reason.
+            let automatic = service?.automaticAnswer(to: next, flags: flags) ?? (next.isBrowserSignIn ? "true" : nil)
+            if let a = automatic, !autoAnswered.contains(next.state) {
+                autoAnswered.insert(next.state)
+                reply(a)
+            }
         case .success(nil):
             question = nil
             onCreated(name)
@@ -448,3 +542,4 @@ struct CloudAccountsSheet: View {
         } message: { Text("Its credentials leave AlphaReplica's accounts file. Nothing in the cloud is touched.") }
     }
 }
+

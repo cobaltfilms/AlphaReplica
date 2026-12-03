@@ -43,12 +43,18 @@ public struct CloudTarget: Codable, Sendable, Equatable, Hashable, CustomStringC
         if remote.isEmpty {
             return path.hasPrefix("/") ? nil : "a local folder must be an absolute path"
         }
-        return Self.isValidRemoteName(remote) ? nil : "“\(remote)” is not a valid remote name (letters, digits, _ . - only)"
+        return Self.isValidRemoteName(remote) ? nil : "“\(remote)” is not a valid remote name (\(Self.remoteNameRule))"
     }
 
+    /// What a remote name may hold, for messages.
+    public static let remoteNameRule = "letters, digits and _ . - + @, starting with a letter, a digit or _"
+
+    /// A name rclone accepts that cannot be read as an option ("-x") or an inline backend (":sftp,…",
+    /// "name,opt=…"): ASCII letters, digits and _ . - + @ (so an e-mail address works), first a letter,
+    /// a digit or _. rclone also allows spaces and other letters; they are left out on purpose.
     public static func isValidRemoteName(_ s: String) -> Bool {
         guard let first = s.unicodeScalars.first, s.count <= 64 else { return false }
-        let ok = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+        let ok = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-+@")
         return CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).contains(first) && first.isASCII
             && s.unicodeScalars.allSatisfy { ok.contains($0) }
     }

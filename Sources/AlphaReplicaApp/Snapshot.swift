@@ -58,6 +58,70 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
+    /// `--snapshot-cloud-account out.png [--service drive] [--name x]`: the New cloud account sheet at
+    /// its ideal size, the size a sheet is given — how a field cut off by the sheet's height is seen.
+    static func renderCloudAccount(to url: URL, service: String, name: String?, switchTo: String? = nil, question: String? = nil) {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        // Presented as the app does, as a sheet on a window, so the sheet gets the height macOS gives it.
+        let model = demoModel()
+        let root = Color.clear.frame(width: 1100, height: 760)
+            .sheet(isPresented: .constant(true)) {
+                CloudAccountSheet(initialService: service, initialName: name, switchTo: switchTo,
+                                  question: question.flatMap(demoQuestion)) { _ in }.environmentObject(model)
+            }
+        let host = NSHostingView(rootView: root)
+        host.frame = CGRect(x: 0, y: 0, width: 1100, height: 760)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
+        win.orderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(switchTo == nil ? 2.0 : 3.0))
+        guard let sheet = win.attachedSheet, let view = sheet.contentView?.superview ?? sheet.contentView else {
+            FileHandle.standardError.write(Data("no sheet was presented\n".utf8)); return
+        }
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        FileHandle.standardError.write(Data("sheet \(Int(sheet.frame.width))×\(Int(sheet.frame.height)) pt\n".utf8))
+    }
+
+    /// Questions rclone asks while setting an account up, as it words them (`--question shared|yesno|driveok`).
+    static func demoQuestion(_ kind: String) -> RemoteQuestion? {
+        let option: [String: Any]
+        switch kind {
+        case "shared":
+            option = ["Name": "config_team_drive", "Help": "Shared Drive", "Exclusive": true, "Type": "string",
+                      "Examples": [["Value": "0AAbCdEfGhIjKlMnUk9", "Help": "Productions"], ["Value": "0ABcDeFgHiJkLmNoUk9", "Help": "Rushes 2026"]]]
+        case "yesno":
+            option = ["Name": "config_change_team_drive", "Help": "Configure this as a Shared Drive (Team Drive)?", "Type": "bool",
+                      "DefaultStr": "false", "Exclusive": true, "Examples": [["Value": "true", "Help": "Yes"], ["Value": "false", "Help": "No"]]]
+        case "driveok":
+            option = ["Name": "config_drive_ok", "Help": "Drive OK?\n\nFound drive \"root\" of type \"business\"\nURL: https://example-my.sharepoint.com/personal/rushes/Documents",
+                      "Type": "bool", "DefaultStr": "true", "Exclusive": true, "Examples": [["Value": "true", "Help": "Yes"], ["Value": "false", "Help": "No"]]]
+        default: return nil
+        }
+        return RemoteQuestion(remote: "demo", state: "*demo", option: RcloneOption(json: option))
+    }
+
+    /// `--snapshot-cloud-browser out.png`: the cloud folder browser on demo folders.
+    static func renderCloudBrowser(to url: URL) {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        let demo: [String: [String]] = ["": ["Admin", "Rushes", "Shared with the lab"], "Rushes": ["Archive 2025", "PEX", "Short film"],
+                                        "Rushes/PEX": ["DAY01", "DAY02"]]
+        let host = NSHostingView(rootView: CloudFolderBrowser(remote: "info@example.com", start: "Rushes",
+                                                              load: { p in demo[p] ?? [] }) { _ in })
+        host.frame = CGRect(x: 0, y: 0, width: 640, height: 460)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+    }
+
     static func demoModel() -> OffloadModel {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo", isDirectory: true)
         try? FileManager.default.removeItem(at: tmp)

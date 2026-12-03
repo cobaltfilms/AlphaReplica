@@ -252,6 +252,13 @@ final class CloudCopierTests: XCTestCase {
         XCTAssertNotNil(CloudTarget(remote: "s3", path: "bucket/../other").problem)
         XCTAssertNotNil(CloudTarget(remote: "", path: "relative/folder").problem)
         XCTAssertNil(CloudTarget(remote: "wasabi-cobalt", path: "bucket/PEX").problem)
+        // An e-mail address is a fine account name (rclone takes + and @); options, inline backends,
+        // connection strings and spaces still are not.
+        XCTAssertNil(CloudTarget(remote: "info+rushes@example.com", path: "Rushes").problem)
+        XCTAssertEqual(CloudTarget.parse("info@example.com:Rushes/PEX")?.remote, "info@example.com")
+        for bad in ["@drive", "+drive", "-drive", ".drive", "drive,scope=drive", "my drive", "a:b", "é"] {
+            XCTAssertFalse(CloudTarget.isValidRemoteName(bad), bad)
+        }
         XCTAssertEqual(CloudTarget(remote: "w", path: "bucket/PEX/").appending("DAY04/A012").rcloneSpec, "w:bucket/PEX/DAY04/A012")
         XCTAssertEqual(CloudTarget(remote: "w", path: "").appending("A012").rcloneSpec, "w:A012")
         XCTAssertEqual(CloudTarget(remote: "", path: "/").appending("A012").rcloneSpec, "/A012")

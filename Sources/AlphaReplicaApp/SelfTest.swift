@@ -37,6 +37,12 @@ enum SelfTest {
         ok = check(m.sources.count == 1 && m.sources[0].info.kind == .sony, "card detected as Sony") && ok
         ok = check(m.sources[0].targets.count == 2, "card linked to both destinations") && ok
         ok = check(m.pendingSources(.offload).count == 1, "one transfer pending") && ok
+        // The same folder added again in COPY moves there (it used to be ignored without a word), and back.
+        m.addSourceFolder(card, mode: .copy)
+        ok = check(m.sources.count == 1 && m.sources[0].mode == .copy && m.selectedSourceID == card.path,
+                   "a source added again in COPY moves to COPY") && ok
+        m.addSourceFolder(card, mode: .offload)
+        ok = check(m.sources.count == 1 && m.sources[0].mode == .offload, "and back to OFFLOAD") && ok
 
         m.startPending(.offload)
         let deadline = Date().addingTimeInterval(60)

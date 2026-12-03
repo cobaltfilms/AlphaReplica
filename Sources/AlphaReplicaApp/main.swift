@@ -9,6 +9,18 @@ if let i = args.firstIndex(of: "--snapshot-browser"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderBrowser(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)
 }
+if let i = args.firstIndex(of: "--snapshot-cloud-account"), i + 1 < args.count {
+    func value(_ flag: String) -> String? { args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+    MainActor.assumeIsolated {
+        Snapshot.renderCloudAccount(to: URL(fileURLWithPath: args[i + 1]), service: value("--service") ?? "drive", name: value("--name"),
+                                    switchTo: value("--switch-to"), question: value("--question"))
+    }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--snapshot-cloud-browser"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderCloudBrowser(to: URL(fileURLWithPath: args[i + 1])) }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     MainActor.assumeIsolated {
         Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,
