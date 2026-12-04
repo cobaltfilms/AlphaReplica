@@ -63,8 +63,23 @@ public struct CockpitBridge: Sendable {
     public static func decodeCompositions(_ data: Data) throws -> [Composition] {
         struct Envelope: Decodable { var compositions: [Composition] }
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        // ISO 8601, with or without fractional seconds: a planner that prints
+        // JavaScript's toISOString() (".123Z") must not have its whole list refused.
+        d.dateDecodingStrategy = .custom { decoder in
+            let c = try decoder.singleValueContainer()
+            let text = try c.decode(String.self)
+            if let date = parseISO8601(text) { return date }
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "Expected an ISO 8601 date, got \(text)")
+        }
         return try d.decode(Envelope.self, from: data).compositions
+    }
+
+    static func parseISO8601(_ text: String) -> Date? {
+        let whole = ISO8601DateFormatter()
+        if let date = whole.date(from: text) { return date }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: text)
     }
 
     /// GET /api/replica/compositions — compositions ready to be written.
