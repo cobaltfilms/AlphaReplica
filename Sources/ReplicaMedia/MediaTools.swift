@@ -263,6 +263,22 @@ public enum MediaTools {
         let stagedExe = staged.appendingPathComponent(relative)
         let sig = checkSignature(stagedExe)
         if let why = refusal(sig, for: tool) { throw InstallError("The copy of \(tool.executable) was not installed: \(why).") }
+        if tool.teamID != nil {
+            // The libraries and plugins it loads must come from the same maker, and no link may lead out of the package.
+            for f in machOFiles(in: staged) where f.path != stagedExe.path {
+                if let why = refusal(checkSignature(f), for: tool) {
+                    let name = String(f.path.dropFirst(staged.path.count + 1))
+                    throw InstallError("\(tool.name) in \(label) was not installed: \(name): \(why). Download it again from \(tool.vendor)'s site.")
+                }
+            }
+            if let link = linkLeaving(staged) {
+                throw InstallError("\(tool.name) in \(label) was not installed: \(link) points outside the package.")
+            }
+            // Every file is now known to be the maker's: the copy leaves quarantine, as an installer's files do.
+            // A quarantined library is checked online the first time it loads, and a Mac that cannot reach
+            // Apple then refuses it ("code signature … not valid for use in process").
+            clearQuarantine(in: staged)
+        }
         var version: String?
         if runs {
             let (rc, out) = Tool.run(stagedExe, ["--version"], timeout: 60)
@@ -330,9 +346,46 @@ public enum MediaTools {
         try FileManager.default.trashItem(at: u, resultingItemURL: nil)
     }
 
+    /// The last line a tool printed. A long one keeps its start and its end, where dyld says why.
     static func lastLine(_ out: Data) -> String {
         let lines = String(decoding: out, as: UTF8.self).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        return lines.last.map { String($0.prefix(300)) } ?? "no message"
+        guard let last = lines.last else { return "no message" }
+        return last.count <= 400 ? last : "\(last.prefix(150)) … \(last.suffix(250))"
+    }
+
+    /// Every Mach-O file under `dir`, told by its first bytes; links are not followed.
+    static func machOFiles(in dir: URL) -> [URL] {
+        guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey]) else { return [] }
+        return e.compactMap { $0 as? URL }.filter { u in
+            guard (try? u.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  let h = try? FileHandle(forReadingFrom: u) else { return false }
+            defer { try? h.close() }
+            let b = [UInt8]((try? h.read(upToCount: 8)) ?? Data())
+            guard b.count >= 4 else { return false }
+            switch (b[0], b[1], b[2], b[3]) {
+            case (0xCF, 0xFA, 0xED, 0xFE), (0xCE, 0xFA, 0xED, 0xFE), (0xFE, 0xED, 0xFA, 0xCF), (0xFE, 0xED, 0xFA, 0xCE): return true
+            // A universal binary; a Java class shares its magic but has a version past 40 where the architecture count is.
+            case (0xCA, 0xFE, 0xBA, 0xBE): return b.count == 8 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] < 40
+            default: return false
+            }
+        }
+    }
+
+    /// The first link under `dir` that leads outside it (relative to `dir`), or nil.
+    static func linkLeaving(_ dir: URL) -> String? {
+        let root = dir.resolvingSymlinksInPath().path + "/"
+        guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isSymbolicLinkKey]) else { return nil }
+        for case let u as URL in e where (try? u.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+            if !u.resolvingSymlinksInPath().path.hasPrefix(root) { return String(u.path.dropFirst(dir.path.count + 1)) }
+        }
+        return nil
+    }
+
+    /// Removes the quarantine flag from `dir` and everything in it (links themselves, not what they point to).
+    static func clearQuarantine(in dir: URL) {
+        removexattr(dir.path, "com.apple.quarantine", XATTR_NOFOLLOW)
+        guard let e = FileManager.default.enumerator(atPath: dir.path) else { return }
+        for case let rel as String in e { removexattr(dir.appendingPathComponent(rel).path, "com.apple.quarantine", XATTR_NOFOLLOW) }
     }
 
     // MARK: Trying a clip

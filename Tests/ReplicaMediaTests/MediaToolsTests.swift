@@ -75,6 +75,57 @@ final class MediaToolsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: pkg.appendingPathComponent("bin/art-cmd").path))
     }
 
+    /// A library the tool loads that another maker signed is refused, wherever it sits in the package.
+    func testRefusesALibraryFromAnotherSigner() throws {
+        let pkg = try fakeARTPackage(in: tmp.appendingPathComponent("dl"))
+        let lib = pkg.appendingPathComponent("lib/libArriImageSdk.dylib")
+        try Data([0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1]).write(to: lib)
+        let why = message { try self.install(pkg, signature: { $0.lastPathComponent == "libArriImageSdk.dylib" ? self.otherSigned : self.arriSigned }) }
+        XCTAssertTrue(why.contains("lib/libArriImageSdk.dylib"), why)
+        XCTAssertTrue(why.contains("Someone Else"), why)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tools.appendingPathComponent("art-cmd").path))
+        XCTAssertNoThrow(try install(pkg, signature: { _ in self.arriSigned }))
+    }
+
+    func testRefusesALinkLeavingThePackage() throws {
+        let pkg = try fakeARTPackage(in: tmp.appendingPathComponent("dl"))
+        try FileManager.default.createSymbolicLink(at: pkg.appendingPathComponent("lib/libX.dylib"), withDestinationURL: URL(fileURLWithPath: "/usr/lib/libz.dylib"))
+        XCTAssertTrue(message { try self.install(pkg, signature: { _ in self.arriSigned }) }.contains("points outside"))
+    }
+
+    /// A download is quarantined; the installed copy is not, once every file passed (a quarantined
+    /// library is refused at load on a Mac that cannot check it online).
+    func testInstalledCopyLeavesQuarantine() throws {
+        let pkg = try fakeARTPackage(in: tmp.appendingPathComponent("dl"))
+        let flag = "0081;6b127b77;Chrome;"
+        for rel in ["", "bin/art-cmd", "lib/libArriImageSdk.dylib"] {
+            XCTAssertEqual(setxattr(pkg.appendingPathComponent(rel).path, "com.apple.quarantine", flag, flag.utf8.count, 0, 0), 0)
+        }
+        try install(pkg, signature: { _ in self.arriSigned })
+        for rel in ["", "bin/art-cmd", "lib/libArriImageSdk.dylib"] {
+            XCTAssertLessThan(getxattr(tools.appendingPathComponent("art-cmd").appendingPathComponent(rel).path, "com.apple.quarantine", nil, 0, 0, 0), 0, rel)
+        }
+        // What the user downloaded keeps it.
+        XCTAssertGreaterThan(getxattr(pkg.appendingPathComponent("bin/art-cmd").path, "com.apple.quarantine", nil, 0, 0, 0), 0)
+    }
+
+    func testLongErrorKeepsItsEnd() {
+        let line = "dyld: Library not loaded: @rpath/lib.dylib Reason: tried: '" + String(repeating: "x", count: 500) + "' (code signature not valid for use in process: library load disallowed by system policy)"
+        let short = MediaTools.lastLine(Data(line.utf8))
+        XCTAssertTrue(short.hasSuffix("disallowed by system policy)"))
+        XCTAssertLessThan(short.count, 420)
+    }
+
+    func testMachODetection() throws {
+        let d = tmp.appendingPathComponent("m", isDirectory: true)
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        try Data([0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2]).write(to: d.appendingPathComponent("fat"))
+        try Data([0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52]).write(to: d.appendingPathComponent("Java.class"))
+        try Data("#!/bin/sh\n".utf8).write(to: d.appendingPathComponent("script"))
+        XCTAssertEqual(MediaTools.machOFiles(in: d).map(\.lastPathComponent), ["fat"])
+        XCTAssertEqual(MediaTools.machOFiles(in: URL(fileURLWithPath: "/bin")).isEmpty, false)
+    }
+
     func testRefusesAnotherSignerAndKeepsTheInstalledCopy() throws {
         try install(try fakeARTPackage(in: tmp.appendingPathComponent("good")), signature: { _ in self.arriSigned })
         let bad = try fakeARTPackage(in: tmp.appendingPathComponent("bad"), version: "6.6.6")
