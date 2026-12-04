@@ -21,6 +21,9 @@ enum Snapshot {
         return CGSize(width: 1440, height: 880)
     }
 
+    /// `--writing`: the TAPE snapshot shows a session part-way through.
+    static var writing = false
+
     static func run(to url: URL, workspace: Workspace, size: CGSize, pane: Int? = nil) {
         Notifier.offline = true
         _ = NSApplication.shared
@@ -367,6 +370,26 @@ enum Snapshot {
                                                     items: [.init(name: "Projet Exemple", path: "/Volumes/RAID_A/PEX", bytes: 6_800_000_000_000, pathOnTape: nil)])]
         t.say("Canister: 3 tapes, 4 files, 3 hash lists")
         t.say("Composition “Composition #41” by Alex: 1 items, 6.80 TB")
+        if writing, let a = t.writableNow {
+            // Part-way through: the first item written and read back, the second being written.
+            let items = t.units.filter { a.units.contains($0.name) }.map { TapeSessionProgress.Item(name: $0.name, bytes: $0.bytes) }
+            var s = TapeSessionProgress(tape: a.tape, items: items, alreadyUsed: t.tapes.first { $0.name == a.tape }?.used ?? 0,
+                                        startedAt: Date().addingTimeInterval(-3600))
+            if let first = items.first {
+                s.update(item: first.name, CopyProgress(phase: .sealing, totalBytes: first.bytes, totalFiles: 1, sourceBytesRead: first.bytes,
+                                                        destinationBytes: [first.bytes], filesDone: 1), at: Date().addingTimeInterval(-40))
+            }
+            if items.count > 1 {
+                let b = items[1].bytes
+                s.update(item: items[1].name, CopyProgress(phase: .copying, currentFile: "\(items[1].name)/MASTER/reel3.mov", totalBytes: b, totalFiles: 40,
+                                                           sourceBytesRead: b * 3 / 5, destinationBytes: [b * 3 / 5], filesDone: 24),
+                         at: Date().addingTimeInterval(-20))
+                s.update(item: items[1].name, CopyProgress(phase: .copying, currentFile: "\(items[1].name)/MASTER/reel3.mov", totalBytes: b, totalFiles: 40,
+                                                           sourceBytesRead: b * 3 / 5 + 9_000_000_000, destinationBytes: [b * 3 / 5 + 9_000_000_000], filesDone: 25))
+            }
+            t.sessionProgress = s
+            t.busy = "Writing \(a.tape)"
+        }
         return t
     }
 }

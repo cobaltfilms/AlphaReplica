@@ -37,9 +37,11 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
     exit(0)
 }
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
+// `--writing` (with --tape): a session part-way through, for the progress bar.
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let pane = args.firstIndex(of: "--pane").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
     MainActor.assumeIsolated {
+        Snapshot.writing = args.contains("--writing")
         Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,
                      size: Snapshot.size(from: args), pane: pane)
     }

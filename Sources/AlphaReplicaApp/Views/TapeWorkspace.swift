@@ -113,7 +113,15 @@ struct TapeRow: View {
                     if loaded { Pill(text: "In drive", style: .warn) }
                     Pill(text: t.origin == "canister" ? "Canister" : "Replica", style: t.origin == "canister" ? .neutral : .accent)
                 }
-                if cap > 0 { Bar(fraction: Double(t.used) / Double(cap), color: loaded ? Theme.lto : Theme.rgb(0x5A5A5A)) }
+                if cap > 0 {
+                    // While this tape is written, its space bar shows the session: pale to come, orange written, green read back.
+                    if let s = tape.sessionProgress, s.tape == t.name {
+                        TapeSpaceBar(capacity: Double(cap), already: Double(s.alreadyUsed), planned: Double(s.plannedBytes),
+                                     written: Double(s.bytesWritten), verified: Double(s.bytesVerified), height: 4)
+                    } else {
+                        Bar(fraction: Double(t.used) / Double(cap), color: loaded ? Theme.lto : Theme.rgb(0x5A5A5A))
+                    }
+                }
                 Text("\(t.fileCount) file\(t.fileCount == 1 ? "" : "s") · \(ByteCount.format(t.used))\(cap > 0 ? " of \(ByteCount.format(cap))" : "")\(t.location.isEmpty ? "" : " · \(t.location)")")
                     .font(Theme.mono(10)).foregroundStyle(Theme.t3)
             }
@@ -208,6 +216,82 @@ struct SessionPane: View {
     }
 }
 
+/// A tape's space: what is already on it (grey), what this session puts on it — first as a
+/// preview (pale), then written (orange) and read back (green) as the session goes.
+struct TapeSpaceBar: View {
+    let capacity: Double
+    let already: Double
+    let planned: Double
+    var written: Double?
+    var verified: Double?
+    var dim = false
+    var height: CGFloat = 8
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, cap = max(capacity, 1)
+            let x0 = w * min(1, already / cap)
+            let plannedW = max(4, w * min(1, planned / cap))
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Theme.rgb(0x111111))
+                Rectangle().fill(Theme.rgb(0x5A5A5A)).frame(width: x0)
+                Rectangle().fill(Theme.lto.opacity(written == nil ? (dim ? 0.45 : 1) : 0.28)).frame(width: plannedW).offset(x: x0)
+                if let written {
+                    Rectangle().fill(Theme.lto).frame(width: plannedW * min(1, written / max(planned, 1))).offset(x: x0)
+                }
+                if let verified, verified > 0 {
+                    Rectangle().fill(Theme.ok).frame(width: plannedW * min(1, verified / max(planned, 1))).offset(x: x0)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+        }
+        .frame(height: height)
+        .help(written == nil
+              ? (already > 0 ? "Grey: already on the tape. Orange: this session." : "This session")
+              : "Grey: already on the tape. Pale: still to write. Orange: written. Green: read back and verified.")
+    }
+}
+
+/// Under the bar while writing: which item, what it does, how fast, how long.
+struct SessionProgressLine: View {
+    let s: TapeSessionProgress
+    var body: some View {
+        let phase: String = {
+            switch s.phase {
+            case .verifying, .rereadingSource, .healing: return "Reading back"
+            case .sealing, .done: return "Sealing"
+            case .scanning: return "Scanning"
+            default: return "Writing"
+            }
+        }()
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                if let c = s.current, let n = s.position {
+                    Text("\(phase) \(c) · \(n) of \(s.items.count)").lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text("Preparing the tape…")
+                }
+                Spacer()
+                Text("\(ByteCount.format(s.bytesWritten)) written · \(ByteCount.format(s.bytesVerified)) verified of \(ByteCount.format(s.plannedBytes))")
+            }
+            HStack(spacing: 8) {
+                if let f = s.currentFile { Text(f).lineLimit(1).truncationMode(.middle) }
+                Spacer()
+                if let r = s.rate { Text("\(ByteCount.format(UInt64(r)))/s") }
+                Text(eta)
+            }
+            .foregroundStyle(Theme.t3)
+        }
+        .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+    }
+
+    var eta: String {
+        guard let left = s.secondsLeft, left.isFinite else { return "estimating" }
+        let t = Int(left.rounded(.up))
+        return String(format: "%02d:%02d:%02d left", t / 3600, t / 60 % 60, t % 60)
+    }
+}
+
 struct PlanView: View {
     @EnvironmentObject var tape: TapeModel
     var body: some View {
@@ -225,17 +309,12 @@ struct PlanView: View {
                         Spacer()
                         Text(ByteCount.format(a.bytes)).font(Theme.mono(11)).foregroundStyle(Theme.t2)
                     }
-                    let already = Double(tape.tapes.first { $0.name == a.tape }?.used ?? 0)
-                    GeometryReader { g in
-                        HStack(spacing: 0) {
-                            Rectangle().fill(Theme.rgb(0x5A5A5A)).frame(width: g.size.width * min(1, already / cap))
-                            Rectangle().fill(Theme.lto.opacity(now ? 1 : 0.45)).frame(width: max(4, g.size.width * min(1, Double(a.bytes) / cap)))
-                            Spacer(minLength: 0)
-                        }
-                        .background(Theme.rgb(0x111111)).clipShape(RoundedRectangle(cornerRadius: 3))
-                    }
-                    .frame(height: 8)
-                    .help(already > 0 ? "Grey: already on the tape. Orange: this session." : "This session")
+                    let running = tape.sessionProgress?.tape == a.tape ? tape.sessionProgress : nil
+                    let already = Double(running?.alreadyUsed ?? tape.tapes.first { $0.name == a.tape }?.used ?? 0)
+                    TapeSpaceBar(capacity: cap, already: already, planned: Double(running?.plannedBytes ?? a.bytes),
+                                 written: running.map { Double($0.bytesWritten) }, verified: running.map { Double($0.bytesVerified) },
+                                 dim: !now && running == nil)
+                    if let s = running { SessionProgressLine(s: s) }
                     Text(a.units.joined(separator: " · ")).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(2)
                 }
                 .padding(.horizontal, 12)
@@ -254,9 +333,8 @@ struct PlanView: View {
                 }
                 if tape.busy != nil { Button("Stop") { tape.stop() }.buttonStyle(ConsoleButtonStyle()) }
                 Spacer()
-                if let p = tape.progress, p.totalBytes > 0 {
-                    Text("\(Int(Double(p.phase == .verifying ? (p.destinationBytes.first ?? 0) : p.sourceBytesRead) / Double(p.totalBytes) * 100)) % · \(p.phase == .verifying ? "verifying" : "writing")")
-                        .font(Theme.mono(11)).foregroundStyle(Theme.t2)
+                if let s = tape.sessionProgress {
+                    Text("\(Int(s.fraction * 100)) %").font(Theme.mono(11, .semibold)).foregroundStyle(Theme.t2)
                 }
             }
             .padding(12)

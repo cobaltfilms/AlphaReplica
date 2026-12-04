@@ -28,6 +28,8 @@ final class TapeModel: ObservableObject {
     @Published var log: [TransferJob.LogLine] = []
     @Published var busy: String?
     @Published var progress: CopyProgress?
+    /// The whole session: written and read back, across its items (the plan's bar and the status line).
+    @Published var sessionProgress: TapeSessionProgress?
     @Published var lastLabel: URL?
     /// Only for the simulated library: what to put in the drive.
     @Published var simulatedLoad: String?
@@ -282,6 +284,8 @@ final class TapeModel: ObservableObject {
         let s = TapeSession(driver: driver, catalog: catalog)
         session = s
         busy = "Writing \(a.tape)"
+        sessionProgress = TapeSessionProgress(tape: a.tape, items: chosen.map { .init(name: $0.name, bytes: $0.bytes) },
+                                              alreadyUsed: tapes.first { $0.name == a.tape }?.used ?? 0)
         let drive = settings.drive, gen = settings.generation
         // TAPE has no project: COPY's checksums and the operator in the preferences.
         var opts = app.settings.copyPreset.copyOptions(authors: app.author(for: .copy).map { [$0] } ?? [])
@@ -296,7 +300,9 @@ final class TapeModel: ObservableObject {
                     DispatchQueue.main.async {
                         switch e {
                         case .status(let t): self.say(t)
-                        case .unit(_, .progress(let p)): self.progress = p
+                        case .unit(let u, .progress(let p)):
+                            self.progress = p
+                            self.sessionProgress?.update(item: u, p)
                         case .unit(let u, .fileFailed(_, let f)): self.say("\(u): \(f)", .error)
                         case .unit(let u, .warning(let w)): self.say("\(u): \(w)", .warning)
                         default: break
@@ -312,6 +318,7 @@ final class TapeModel: ObservableObject {
         session = nil
         busy = nil
         progress = nil
+        sessionProgress = nil
         switch r {
         case .failure(let e):
             say("\(a.tape): \(e)", .error)
