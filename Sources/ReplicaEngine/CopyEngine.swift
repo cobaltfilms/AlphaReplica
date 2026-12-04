@@ -4,9 +4,10 @@ import ReplicaMHL
 
 /// Copies one source to N destinations, reading the source once.
 ///
-/// Pipeline per file: the source is read in large uncached chunks into two
-/// alternating buffers; while chunk *n* is hashed (each algorithm on its own
-/// thread) and written to every destination in parallel, chunk *n+1* is read.
+/// Pipeline per file: the source is read in large uncached chunks into a ring of
+/// buffers (two, or as many as `readAheadBytes` allows); while earlier chunks are
+/// hashed (each algorithm on its own thread) and written to every destination in
+/// parallel, in order, the next ones are read.
 /// A destination that fails drops out for that file without stopping the others.
 ///
 /// After the copy: every destination is read back from the medium (in
@@ -186,9 +187,10 @@ public final class CopyEngine {
         // destination's MHL records is this job's to move only when it is in here: see "set aside".
         var fresh = Array(repeating: Set<String>(), count: nDest)
         var carried = Set<String>()
-        let bufA = UnsafeMutableRawPointer.allocate(byteCount: opt.bufferSize, alignment: 16384)
-        let bufB = UnsafeMutableRawPointer.allocate(byteCount: opt.bufferSize, alignment: 16384)
-        defer { bufA.deallocate(); bufB.deallocate() }
+        let ring = (0..<max(2, opt.readAheadBytes / max(opt.bufferSize, 1))).map { _ in
+            UnsafeMutableRawPointer.allocate(byteCount: opt.bufferSize, alignment: 16384)
+        }
+        defer { for b in ring { b.deallocate() } }
         let sourceRoot = spec.source.path
         let reads = SourceReads(options: opt, hooks: hooks, sourceGone: { !FileManager.default.fileExists(atPath: sourceRoot) })
         // Spot check: per file, the hashes of a few windows as first read (window offset → hash).
@@ -224,6 +226,9 @@ public final class CopyEngine {
                         // Already there: read-back judges it. If it then differs from the source, it is
                         // rewritten only when this job wrote it, or to repair it (see heal).
                         if size == file.size && mtimeMatches { continue }
+                        // Written by this very job (an earlier pass or run), at full size, its hashes in the
+                        // journal: read-back judges it too, even where the medium kept a coarser date.
+                        if size == file.size && written[d].contains(file.path) && already[file.path]?.size == file.size { continue }
                         if !written[d].contains(file.path) {
                             fail(d, FileFailure(path: file.path, kind: .conflict,
                                                 detail: "a different file with this name is already on the destination; it was left untouched"))
@@ -253,7 +258,7 @@ public final class CopyEngine {
                     let plan = opt.spotCheckSource ? Self.spotPlan(size: file.size, window: window, seed: "\(spec.id)/\(file.path)") : []
                     var firstReads: [UInt64: String] = [:]
                     let hashes = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: write,
-                                              options: opt, buffers: (bufA, bufB), reads: reads,
+                                              options: opt, buffers: ring, flush: opt.flushEachFile, reads: reads,
                                               spot: (plan, window, { firstReads[$0] = $1 }),
                                               onBytes: { read, wrote in
                                                   progress.sourceBytesRead += UInt64(read)
@@ -292,6 +297,22 @@ public final class CopyEngine {
         } catch let e as CopyError {
             try? journal?.setState(spec.id, .interrupted)
             throw e
+        }
+
+        // Files not flushed one by one go to the medium now, all of them, before anything reads them back.
+        if !opt.flushEachFile {
+            for (d, dest) in spec.destinations.enumerated() where !deadDest[d] {
+                for path in fresh[d].sorted() {
+                    if isCancelled { break }
+                    do {
+                        let fd = try FileIO.openRead(dest.appendingPathComponent(path).path)
+                        defer { close(fd) }
+                        try FileIO.fullSync(fd)
+                    } catch {
+                        fail(d, FileFailure(path: path, kind: .io, detail: "could not flush the file to the medium: \(error)"))
+                    }
+                }
+            }
         }
 
         // Directory times last: writing files inside a directory bumps its mtime.
@@ -339,7 +360,7 @@ public final class CopyEngine {
                 for (off, hash) in first.sorted(by: { $0.key < $1.key }) {
                     let len = Int(min(UInt64(window), file.size - off))
                     let got: Int
-                    do { got = try reads.read(fd, path: file.path, bufA, len, off) } catch {
+                    do { got = try reads.read(fd, path: file.path, ring[0], len, off) } catch {
                         if reads.disconnected(error) {
                             try? journal?.setState(spec.id, .interrupted)
                             throw CopyError.sourceRead(path: file.path, detail: "\(error)")
@@ -352,7 +373,7 @@ public final class CopyEngine {
                         continue
                     }
                     let n = got
-                    let again = Self.windowHash(UnsafeRawBufferPointer(start: bufA, count: n))
+                    let again = Self.windowHash(UnsafeRawBufferPointer(start: ring[0], count: n))
                     if again != hash && changedSinceScan(file) { changedWhileCopied(file); break }
                     reads.health.with { h in
                         h.spotChecks += 1
@@ -367,7 +388,7 @@ public final class CopyEngine {
             for file in scan.files where !carried.contains(file.path) && sourceHashes[file.path] != nil && !rereadDiffers.contains(file.path) {
                 if isCancelled { try? journal?.setState(spec.id, .interrupted); throw CopyError.cancelled }
                 let again: String?
-                do { again = try hashSource(file, in: spec.source, algorithm: a, reads: reads, buffer: bufA, size: opt.bufferSize) } catch {
+                do { again = try hashSource(file, in: spec.source, algorithm: a, reads: reads, buffer: ring[0], size: opt.bufferSize) } catch {
                     if case CopyError.cancelled = error { try? journal?.setState(spec.id, .interrupted); throw error }
                     if reads.disconnected(error) {
                         try? journal?.setState(spec.id, .interrupted)
@@ -476,7 +497,7 @@ public final class CopyEngine {
                         do {
                             var notWritten = false
                             let again = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: [d], options: opt,
-                                                     buffers: (bufA, bufB), reads: reads, spot: ([], window, { _, _ in }),
+                                                     buffers: ring, flush: true, reads: reads, spot: ([], window, { _, _ in }),
                                                      onBytes: { _, _ in }, veto: { _, _ in nil },
                                                      onDestFailure: { _, _, _ in notWritten = true })
                             // From here the copy under this name is this job's own (a repaired one included).
@@ -573,7 +594,7 @@ public final class CopyEngine {
     /// Read `file` once, hash it, write it to each destination in `writeTo`.
     /// Resumes a `.replica-partial` left by an interrupted run when every target has one.
     private func copyFile(_ file: SourceFile, from source: URL, to destinations: [URL], writeTo: [Int],
-                          options opt: CopyOptions, buffers: (UnsafeMutableRawPointer, UnsafeMutableRawPointer),
+                          options opt: CopyOptions, buffers bufs: [UnsafeMutableRawPointer], flush: Bool,
                           reads: SourceReads,
                           spot: (plan: [UInt64], window: Int, record: (UInt64, String) -> Void),
                           onBytes: (Int, [Int]) -> Void,
@@ -607,12 +628,13 @@ public final class CopyEngine {
         defer { for (_, fd) in fds { close(fd) } }
 
         let hasher = MultiHasher(opt.algorithms)
-        let hashQ = DispatchQueue(label: "replica.hash", attributes: .concurrent)
-        let ioQ = DispatchQueue(label: "replica.write", attributes: .concurrent)
-        let bufs = [buffers.0, buffers.1]
+        // One serial queue per destination: its chunks are written in order, while the source reads ahead.
+        let ioQ = Dictionary(uniqueKeysWithValues: writeTo.map { ($0, DispatchQueue(label: "replica.write.\($0)")) })
         var idx = 0
         var offset: UInt64 = 0
-        var pending: DispatchGroup?
+        // The work still using each buffer of the ring: waited on before the buffer is read into again.
+        var inFlight = [DispatchGroup?](repeating: nil, count: bufs.count)
+        func drain() { for g in inFlight { g?.wait() } }
 
         let wanted = Set(spot.plan)
         // Spot-check windows that lie in this read: hashed now, before the buffer is reused.
@@ -642,35 +664,37 @@ public final class CopyEngine {
         }
 
         while true {
-            if isCancelled { pending?.wait(); throw CopyError.cancelled }
+            if isCancelled { drain(); throw CopyError.cancelled }
+            inFlight[idx]?.wait()
+            inFlight[idx] = nil
             let n: Int
             do {
                 try hooks.beforeChunk?(file.path, offset)
                 n = try reads.read(src, path: file.path, bufs[idx], opt.bufferSize, offset)
             } catch {
-                pending?.wait()
+                drain()
                 throw CopyError.sourceRead(path: file.path, detail: "\(error)")
             }
-            pending?.wait()
             if n == 0 { break }
             sample(bufs[idx], n, at: offset)
             let chunk = UnsafeRawBufferPointer(start: bufs[idx], count: n)
             let g = DispatchGroup()
-            hasher.update(chunk, group: g, queue: hashQ)
+            hasher.updateInOrder(chunk, group: g)
             let at = offset
             let live = fds.filter { destError.get[$0.key] == nil }
             for (d, fd) in live {
-                ioQ.async(group: g) {
+                ioQ[d]!.async(group: g) {
+                    guard destError.get[d] == nil else { return }
                     do { try FileIO.writeFully(fd, chunk.baseAddress!, n, at) }
                     catch { destError.with { $0[d] = "write failed at byte \(at): \(error)" } }
                 }
             }
-            pending = g
+            inFlight[idx] = g
             offset += UInt64(n)
             onBytes(n, live.map(\.key))
-            idx ^= 1
+            idx = (idx + 1) % bufs.count
         }
-        pending?.wait()
+        drain()
         let hashes = hasher.finalize()
 
         if offset != file.size {
@@ -688,7 +712,7 @@ public final class CopyEngine {
                 continue
             }
             do {
-                try FileIO.fullSync(fd)
+                if flush { try FileIO.fullSync(fd) }
                 let final = destinations[d].appendingPathComponent(file.path)
                 if rename(partial[d]!.path, final.path) != 0 { throw IOError(FileIO.errnoString()) }
                 FileIO.setTimes(final, modified: file.modified, created: file.created)

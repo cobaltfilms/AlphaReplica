@@ -26,6 +26,17 @@ public final class MultiHasher {
         }
     }
 
+    /// One serial queue per algorithm: chunks queued with `updateInOrder` are hashed in the order queued.
+    private lazy var serial: [DispatchQueue] = algorithms.map { DispatchQueue(label: "replica.hash.\($0)") }
+
+    /// Feed one chunk asynchronously into `group`, after every chunk fed before it. Several chunks may
+    /// be queued at once; each buffer must stay valid until its group is waited on.
+    public func updateInOrder(_ buffer: UnsafeRawBufferPointer, group: DispatchGroup) {
+        for (h, q) in zip(hashers, serial) {
+            q.async(group: group) { h.update(buffer) }
+        }
+    }
+
     public func finalize() -> [HashAlgorithm: String] {
         var out: [HashAlgorithm: String] = [:]
         for (a, h) in zip(algorithms, hashers) { out[a] = h.finalize() }

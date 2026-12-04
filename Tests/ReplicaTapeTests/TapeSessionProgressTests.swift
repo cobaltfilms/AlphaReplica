@@ -22,7 +22,32 @@ final class TapeSessionProgressTests: XCTestCase {
         // From 50 to 350 bytes of work in 4 seconds; 450 left.
         XCTAssertEqual(s.rate ?? 0, 75, accuracy: 1e-9)
         XCTAssertEqual(s.secondsLeft ?? 0, 6, accuracy: 1e-9)
+        s.update(item: "B", p(.verifying, total: 300, lane: 10), at: t0.addingTimeInterval(8))
         s.update(item: "B", p(.sealing, total: 300, lane: 300), at: t0.addingTimeInterval(9))
+        XCTAssertEqual(s.fraction, 1)
+    }
+
+    /// The batch as a tape session runs it: every item written (size-only pass, which ends in "done"
+    /// without read-back), then the second pass reads each back. Written first, verified after.
+    func testWholeBatchWrittenThenReadBack() {
+        var s = TapeSessionProgress(tape: "T", items: [.init(name: "A", bytes: 100), .init(name: "B", bytes: 300)])
+        s.update(item: "A", p(.copying, total: 100, read: 100, lane: 100))
+        s.update(item: "A", p(.done, total: 100))
+        XCTAssertEqual(s.bytesWritten, 100); XCTAssertEqual(s.bytesVerified, 0, "written, not yet read back")
+        s.update(item: "B", p(.copying, total: 300, read: 300, lane: 300))
+        s.update(item: "B", p(.done, total: 300))
+        XCTAssertEqual(s.bytesWritten, 400); XCTAssertEqual(s.bytesVerified, 0)
+        XCTAssertTrue(s.finished.isEmpty)
+        // Second pass: nothing is copied again (the copy phase reports 0 bytes), the bar never moves back.
+        s.update(item: "A", p(.copying, total: 100))
+        XCTAssertEqual(s.bytesWritten, 400)
+        s.update(item: "A", p(.verifying, total: 100, lane: 40))
+        XCTAssertTrue(s.isReadingBack); XCTAssertEqual(s.position, 1)
+        XCTAssertEqual(s.bytesVerified, 40)
+        s.update(item: "A", p(.done, total: 100))
+        XCTAssertEqual(s.finished, ["A"])
+        s.update(item: "B", p(.verifying, total: 300, lane: 300))
+        s.update(item: "B", p(.done, total: 300))
         XCTAssertEqual(s.fraction, 1)
     }
 

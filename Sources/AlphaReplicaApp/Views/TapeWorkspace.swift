@@ -258,8 +258,9 @@ struct SessionProgressLine: View {
     var body: some View {
         let phase: String = {
             switch s.phase {
-            case .verifying, .rereadingSource, .healing: return "Reading back"
-            case .sealing, .done: return "Sealing"
+            case .verifying, .healing: return "Reading back"
+            case .rereadingSource: return "Checking the source of"
+            case .sealing, .done: return s.isReadingBack ? "Sealing" : "Written"
             case .scanning: return "Scanning"
             default: return "Writing"
             }

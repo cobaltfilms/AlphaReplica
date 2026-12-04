@@ -25,6 +25,14 @@ public struct CopyOptions: Codable, Sendable, Equatable {
     /// (network shares and busy drives are slow for other reasons).
     public var slowReadSeconds: Double?
     public var bufferSize = 16 << 20
+    /// How much of the source may be read ahead of the slowest destination (0: one chunk, double
+    /// buffering). A tape drive stops and backs up whenever its feed pauses; a deep read-ahead
+    /// keeps it streaming through a slow moment of the source.
+    public var readAheadBytes = 0
+    /// Flush each file to the medium as soon as it is written. Off for tape: there a flush drains the
+    /// drive while nothing is read, at every file; instead the files are flushed together once the
+    /// copy is done, before read-back (so read-back reads the medium, not a cache).
+    public var flushEachFile = true
     public var extraIgnorePatterns: [String] = []
     /// Watch-folder / shuttle mode: a file already sealed on a destination (same size and
     /// date in that destination's MHL) keeps its recorded hash; it is neither re-read nor
@@ -51,6 +59,8 @@ public struct CopyOptions: Codable, Sendable, Equatable {
         readAttempts = try c.decodeIfPresent(Int.self, forKey: .readAttempts) ?? b.readAttempts
         slowReadSeconds = try c.decodeIfPresent(Double.self, forKey: .slowReadSeconds)
         bufferSize = try c.decodeIfPresent(Int.self, forKey: .bufferSize) ?? b.bufferSize
+        readAheadBytes = try c.decodeIfPresent(Int.self, forKey: .readAheadBytes) ?? b.readAheadBytes
+        flushEachFile = try c.decodeIfPresent(Bool.self, forKey: .flushEachFile) ?? b.flushEachFile
         extraIgnorePatterns = try c.decodeIfPresent([String].self, forKey: .extraIgnorePatterns) ?? b.extraIgnorePatterns
         incremental = try c.decodeIfPresent(Bool.self, forKey: .incremental) ?? b.incremental
         healAttempts = try c.decodeIfPresent(Int.self, forKey: .healAttempts) ?? b.healAttempts

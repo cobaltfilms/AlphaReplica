@@ -93,19 +93,60 @@ public final class TapeSession {
 
         var opts = options
         opts.verification = .readBack
+        // Keep the drive streaming: read 512 MB ahead, and flush the files once, before read-back,
+        // not after each one (each flush drains the drive while nothing is read).
+        opts.readAheadBytes = max(opts.readAheadBytes, 512 << 20)
+        opts.flushEachFile = false
         if !opts.algorithms.contains(.xxh64) { opts.algorithms.append(.xxh64) }   // what Cockpit and Canister catalogues read
         var result = Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
 
+        // One queue for the whole batch: every item is written first, one after the other, so the drive
+        // streams from the first byte to the last; then everything is read back in one pass, in the order
+        // written, and sealed. (Verifying each item before writing the next made the drive rewind to the
+        // item's start and wind forward again for every item.)
+        // The second pass is the same job run again: the engine's journal knows each file is written and
+        // its source hashes, so nothing is read from the source or written again; it reads back and seals.
+        let jobs: Journal
+        var scratch: URL?
+        if let j = journal { jobs = j } else {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("replica-tape-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            scratch = dir
+            jobs = try Journal(url: dir.appendingPathComponent("session.sqlite"))
+        }
+        defer { if let d = scratch { try? FileManager.default.removeItem(at: d) } }
+
+        var written: [(unit: Unit, spec: CopyJobSpec, dest: URL)] = []
+        var writeOnly = opts
+        writeOnly.verification = .sizeOnly
         for u in units {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
             let dest: URL
             do { dest = try TapePath.destination(for: u.pathOnTape, root: root) }
             catch { result.failedUnits.append((u.name, "\(error)")); continue }
             onEvent(.status("Writing \(u.name) to \(tape)/\(u.pathOnTape)"))
-            let engine = CopyEngine(journal: journal)
+            let engine = CopyEngine(journal: jobs)
+            self.engine = engine
+            var spec = CopyJobSpec(source: u.source, destinations: [dest], options: writeOnly)
+            do {
+                let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }
+                if let why = r.destinations.first?.failures.first, r.destinations.first?.state != .copied {
+                    onEvent(.status("\(u.name): written with errors (\(why.description)); read-back decides"))
+                }
+                spec.options = opts
+                written.append((u, spec, dest))
+            } catch {
+                result.failedUnits.append((u.name, "\(error)"))
+            }
+        }
+
+        for (u, spec, dest) in written {
+            if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            onEvent(.status("Reading back \(u.name) from \(tape)"))
+            let engine = CopyEngine(journal: jobs)
             self.engine = engine
             do {
-                let r = try engine.run(CopyJobSpec(source: u.source, destinations: [dest], options: opts)) { onEvent(.unit(u.name, $0)) }
+                let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }
                 result.copyResults.append(r)
                 let rows = r.sourceHashes.map { path, h in
                     TapeCatalog.FileRow(tape: tape, path: u.pathOnTape + "/" + path,

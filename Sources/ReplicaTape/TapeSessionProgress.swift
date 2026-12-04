@@ -1,9 +1,10 @@
 import Foundation
 import ReplicaEngine
 
-/// Progress of a whole tape session, across its items. Each item is written, then read back:
-/// the session's bar shows both — bytes written and bytes read back — against what was planned.
-/// Fed with the per-item copy events; gives the rate over the last half-minute and the time left.
+/// Progress of a whole tape session, across its items. The whole batch is written first, then read
+/// back in one pass: the session's bar shows both — bytes written and bytes read back — against what
+/// was planned. Fed with the per-item copy events of both passes; gives the rate over the last
+/// half-minute and the time left.
 public struct TapeSessionProgress: Sendable, Equatable {
     public struct Item: Sendable, Equatable {
         public var name: String
@@ -20,11 +21,11 @@ public struct TapeSessionProgress: Sendable, Equatable {
     public private(set) var current: String?
     public private(set) var phase: CopyPhase?
     public private(set) var currentFile: String?
-    /// Items fully written and read back.
-    public private(set) var finished: Set<String> = []
-    /// The current item's bytes written and read back, scaled to its planned size.
-    private var currentWritten: UInt64 = 0
-    private var currentRead: UInt64 = 0
+    /// Per item: bytes written, bytes read back (scaled to its planned size). Never move back.
+    private var written: [String: UInt64] = [:]
+    private var verified: [String: UInt64] = [:]
+    /// Items whose read-back has begun (their seal then means everything is verified).
+    private var readingBack: Set<String> = []
     private var samples: [Sample] = []
     private struct Sample: Sendable, Equatable { var at: Date; var work: UInt64 }
 
@@ -36,12 +37,13 @@ public struct TapeSessionProgress: Sendable, Equatable {
     public var plannedBytes: UInt64 { items.reduce(0) { $0 + $1.bytes } }
     /// 1-based position of the current item.
     public var position: Int? { current.flatMap { c in items.firstIndex { $0.name == c } }.map { $0 + 1 } }
+    /// Items fully written and read back.
+    public var finished: Set<String> { Set(items.filter { b in verified[b.name] ?? 0 >= b.bytes && b.bytes > 0 }.map(\.name)) }
+    /// True once the batch is written and being read back.
+    public var isReadingBack: Bool { current.map { readingBack.contains($0) } ?? false }
 
-    private var finishedBytes: UInt64 {
-        items.filter { finished.contains($0.name) && $0.name != current }.reduce(0) { $0 + $1.bytes }
-    }
-    public var bytesWritten: UInt64 { min(finishedBytes + currentWritten, plannedBytes) }
-    public var bytesVerified: UInt64 { min(finishedBytes + currentRead, plannedBytes) }
+    public var bytesWritten: UInt64 { min(written.values.reduce(0, +), plannedBytes) }
+    public var bytesVerified: UInt64 { min(verified.values.reduce(0, +), plannedBytes) }
 
     /// Two passes over every byte: written, then read back.
     public var totalWork: UInt64 { max(plannedBytes, 1) * 2 }
@@ -49,32 +51,28 @@ public struct TapeSessionProgress: Sendable, Equatable {
     public var fraction: Double { Double(workDone) / Double(totalWork) }
 
     public mutating func update(item: String, _ p: CopyProgress, at now: Date = Date()) {
-        if item != current {
-            if let c = current { finished.insert(c) }
-            current = item
-            currentWritten = 0; currentRead = 0
-        }
+        current = item
         phase = p.phase
         currentFile = p.currentFile
         let planned = items.first { $0.name == item }?.bytes ?? p.totalBytes
         let total = p.totalBytes
         let lane = p.destinationBytes.first ?? 0
-        var written: UInt64, read: UInt64
+        var w: UInt64 = 0, v: UInt64 = 0
         switch p.phase {
-        case .scanning: written = 0; read = 0
-        case .copying: written = min(max(lane, p.sourceBytesRead), total); read = 0
-        case .verifying, .rereadingSource, .healing: written = total; read = min(lane, total)
-        case .sealing, .done: written = total; read = total
+        case .scanning: break
+        case .copying: w = min(max(lane, p.sourceBytesRead), total)
+        case .rereadingSource: w = total
+        case .verifying, .healing: w = total; v = min(lane, total); readingBack.insert(item)
+        case .sealing, .done: w = total; if readingBack.contains(item) { v = total }
         }
         // An incremental session skips what is already on tape: those bytes count as done,
         // so the bar matches the plan and never moves back.
         if planned > total {
             let skipped = planned - total
-            written += skipped; read += skipped
+            w += skipped; v += skipped
         }
-        currentWritten = min(written, planned)
-        currentRead = min(read, planned)
-        if p.phase == .done || p.phase == .sealing { finished.insert(item) }
+        written[item] = max(written[item] ?? 0, min(w, planned))
+        verified[item] = max(verified[item] ?? 0, min(v, planned))
         samples.append(Sample(at: now, work: workDone))
         samples.removeAll { now.timeIntervalSince($0.at) > 30 }
     }

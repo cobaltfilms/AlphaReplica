@@ -90,6 +90,34 @@ final class CopyEngineTests: XCTestCase {
                        HashAlgorithm.md5.digest(of: try Data(contentsOf: card.appendingPathComponent("XDROOT/Clip/A012C004.MXF"))))
     }
 
+    /// The tape settings: a ring of buffers read ahead of the destinations (written in order, hashed
+    /// in order) and one flush for the whole copy instead of one per file. Same bytes, same hashes, sealed.
+    func testReadAheadRingAndSingleFlushGiveIdenticalSealedCopies() throws {
+        var o = options()
+        o.readAheadBytes = 8 * o.bufferSize      // 8 buffers of 256 KiB: files of up to 8 chunks in flight
+        o.flushEachFile = false
+        let spec = CopyJobSpec(source: card, destinations: [dest("TAPE"), dest("NAS")], options: o)
+        let r = try CopyEngine(journal: try journal()).run(spec)
+        XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
+        for d in r.destinations {
+            XCTAssertEqual(d.filesVerified, 5)
+            try assertIdentical(card, d.url)
+            XCTAssertTrue(try MHLVerifier.verify(root: d.url).isClean)
+        }
+        for (i, f) in ["A012C001", "A012C002", "A012C003", "A012C004"].enumerated() {
+            let data = try Data(contentsOf: card.appendingPathComponent("XDROOT/Clip/\(f).MXF"))
+            XCTAssertEqual(r.sourceHashes["XDROOT/Clip/\(f).MXF"]?[.md5], HashAlgorithm.md5.digest(of: data), "file \(i + 1)")
+        }
+    }
+
+    /// Options saved before read-ahead and single flush existed decode with today's behaviour.
+    func testOldOptionsDecodeWithoutReadAhead() throws {
+        let old = #"{"algorithms":["xxh128"],"verification":"readback","bufferSize":1048576}"#
+        let o = try JSONDecoder().decode(CopyOptions.self, from: Data(old.utf8))
+        XCTAssertEqual(o.readAheadBytes, 0)
+        XCTAssertTrue(o.flushEachFile)
+    }
+
     /// A write-protected card with locked clips (the exFAT read-only attribute shows as `uchg` on
     /// macOS) and read-only folders. Copying it from its root must give plain copies that the next
     /// tool (Resolve's Clone Tool in post) can copy, rename and delete: AlphaReplica writes new files
