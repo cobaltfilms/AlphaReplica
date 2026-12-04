@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import ReplicaUpdate
+import ReplicaTape
 
 struct AlphaReplicaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
@@ -11,7 +12,9 @@ struct AlphaReplicaApp: App {
     init() {
         let m = OffloadModel()
         _model = StateObject(wrappedValue: m)
-        _tape = StateObject(wrappedValue: TapeModel(app: m))
+        let tape = TapeModel(app: m)
+        tape.logFolder = LTFSDriver.logFolder
+        _tape = StateObject(wrappedValue: tape)
     }
 
     /// Installing an update quits the app: never while anything is being copied, sent or written to tape.

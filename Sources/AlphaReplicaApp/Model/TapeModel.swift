@@ -64,8 +64,26 @@ final class TapeModel: ObservableObject {
         refreshDrive()
     }
 
+    /// The session log on disk too (~/Library/Logs/AlphaReplica/tape-<day>.log): why a session
+    /// stopped must survive quitting the app. Nil in tests and snapshots.
+    var logFolder: URL?
+
     func say(_ text: String, _ level: TransferJob.LogLine.Level = .info) {
-        log.append(.init(date: Date(), text: text, level: level))
+        let now = Date()
+        log.append(.init(date: now, text: text, level: level))
+        guard let folder = logFolder else { return }
+        let day = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withFullDate])
+        let stamp = ISO8601DateFormatter.string(from: now, timeZone: .current, formatOptions: [.withInternetDateTime])
+        let mark = level == .error ? "ERROR " : level == .warning ? "WARN  " : ""
+        let line = Data("\(stamp) \(mark)\(text)\n".utf8)
+        let url = folder.appendingPathComponent("tape-\(day).log")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if let h = try? FileHandle(forWritingTo: url) {
+            defer { try? h.close() }
+            _ = try? h.seekToEnd(); try? h.write(contentsOf: line)
+        } else {
+            try? line.write(to: url)
+        }
     }
 
     // MARK: Catalogue
@@ -106,6 +124,8 @@ final class TapeModel: ObservableObject {
     // MARK: Drive
 
     func refreshDrive() {
+        // Reading the drive ends by unmounting it: never while a session writes to it.
+        guard session == nil, busy == nil else { return }
         let d = driver, drive = settings.drive, sim = isSimulated
         if let f = d as? FolderTapeDriver { f.load(simulatedLoad) }
         driveStatus = "Checking…"
