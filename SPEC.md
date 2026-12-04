@@ -345,7 +345,7 @@ for any MAM; Cockpit is simply the first consumer.
 | **M1 Engine** ✅ 2026-12-01 | ReplicaHash, ReplicaMHL, ReplicaEngine, CLI `replica copy/verify` | a card copies to 2 drives with full read-back, the ASC reference tool (`ascmhl create`, see `scripts/interop-ascmhl.sh`) re-verifies our MHL and agrees on every hash, and resume after a cable pull is proven by test |
 | **M2 Offload app** ✅ 2026-12-01 | cards UI, presets/templates, certificate PDF, eject guard | a DIT offloads a day on set with the app alone |
 | **M3 Automation** ✅ 2026-12-01 | watch drives/folders, ReplicaAgent, SMB first-class, notifications | NAVETTE plugged in → sealed on RAID + NAS → ntfy |
-| **M4 LTO + bridge** ✅ 2026-12-01 (simulated; to validate on the archive Mac's drive) | LTFS phase A, catalogue, Canister importer, spanning, restore, labels, Cockpit bridge | **Canister switched off on the archive Mac** |
+| **M4 LTO + bridge** ✅ 2026-12-01 (simulated); first real format + write + bridge report on the archive Mac's LTO-8 drives 2026-12-04 | LTFS phase A, catalogue, Canister importer, spanning, restore, labels, Cockpit bridge | **Canister switched off on the archive Mac** |
 | **M5 Reports+** ✅ 2026-12-01 (RAW plugins pending) | picture report, ffprobe metadata, wrap report, RAW plugins | report parity with FoolCat |
 | **M6 Cloud** ✅ 2026-12-02 (tested against rclone's local backend; to try on real accounts) | rclone shipped in the app, cloud destinations, parallel upload queue from the sealed copy, read-back seal / provider checksum, accounts, CLI `upload` / `cloud` | a card sealed on the RAID is sealed on Wasabi and Drive while the next card offloads |
 | later | native LTFS, libraries, transcode proxies | |

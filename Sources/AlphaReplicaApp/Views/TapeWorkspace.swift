@@ -271,6 +271,7 @@ struct DrivePane: View {
     @EnvironmentObject var tape: TapeModel
     @State private var tab = 0
     @State private var flashing: TapeHardware?
+    @State private var formatting = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -282,11 +283,19 @@ struct DrivePane: View {
         .background(Theme.b2)
         .onAppear { tape.refreshMaintenance() }
         .sheet(item: $flashing) { hw in FirmwareUpdateSheet(drive: hw).environmentObject(tape) }
+        .sheet(isPresented: $formatting) { FormatTapeSheet().environmentObject(tape) }
     }
 
     var drive: some View {
         VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(title: tape.isSimulated ? "Simulated library" : "LTFS drive \(tape.settings.drive)")
+            SectionLabel(title: tape.isSimulated ? "Simulated library" : "LTO drive")
+            if !tape.isSimulated && !tape.drives.isEmpty {
+                Picker("", selection: Binding(get: { tape.settings.drive }, set: { tape.selectDrive($0) })) {
+                    ForEach(tape.drives, id: \.id) { d in Text("Drive \(d.id) · S/N \(d.serial)").tag(d.id) }
+                }
+                .labelsHidden().disabled(tape.busy != nil).padding(.horizontal, 12).padding(.bottom, 8)
+                .help(tape.drives.map { "Drive \($0.id): \($0.model), serial \($0.serial)" }.joined(separator: "\n"))
+            }
             HStack {
                 Circle().fill(tape.loadedTape != nil || tape.driveStatus.hasPrefix("Blank") ? Theme.ok : Theme.warn).frame(width: 7, height: 7)
                 Text(tape.driveStatus).font(Theme.ui(11.5)).lineLimit(3)
@@ -300,8 +309,10 @@ struct DrivePane: View {
                 .padding(.horizontal, 12).padding(.top, 8)
             }
             HStack(spacing: 8) {
-                Button("Check the drive") { tape.refreshDrive() }
-                // Drive, tape names, Cockpit, archive folders: this Mac's, so in Settings › Tape.
+                Button("Check the drive") { tape.refreshDrive() }.disabled(tape.busy != nil)
+                Button(tape.loadedTape == nil ? "Format…" : "Erase…") { formatting = true }
+                    .disabled(!tape.tapeInDrive || tape.busy != nil)
+                // Tape names, Cockpit, archive folders: this Mac's, so in Settings › Tape.
                 SettingsButton(title: "Tape settings…", tab: .tape)
             }
             .buttonStyle(ConsoleButtonStyle(small: true)).padding(12)
@@ -319,7 +330,7 @@ struct DrivePane: View {
                 .padding(.horizontal, 12).padding(.vertical, 3)
             }
             if !tape.isSimulated {
-                Text("LTFS support follows the LTFS 2.4 reference tools (ltfs, mkltfs). It has not yet been run against a physical drive: try it first on a scratch tape.")
+                Text("Reading tapes was checked on LTO-8 drives. Formatting and writing are new: try them first on a scratch tape.")
                     .font(Theme.ui(10.5)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
             }
             if let l = tape.lastLabel {
@@ -430,6 +441,70 @@ struct DrivePane: View {
 
 
 /// Firmware update with ITDT: every condition is shown and must be green before the button works.
+/// Format a blank tape, or erase an LTFS one: the same few choices as Canister's "Erase LTO Tape".
+struct FormatTapeSheet: View {
+    @EnvironmentObject var tape: TapeModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var serial = TapeFormat.defaultSerial()
+    @State private var discovery = true
+    @State private var netflix = false
+    @State private var confirm = ""
+    @State private var running = false
+    @State private var failure: String?
+
+    /// The LTFS volume this would destroy (nil: a blank tape).
+    var erasing: String? { tape.loadedTape }
+    var format: TapeFormat {
+        TapeFormat(name: name.trimmingCharacters(in: .whitespaces), serial: serial, discovery: discovery, netflix: netflix, erase: erasing != nil)
+    }
+    var ready: Bool { !running && format.problems.isEmpty && (erasing == nil || confirm == erasing) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(erasing.map { "Erase \($0)?" } ?? "Format the blank tape").font(Theme.ui(15, .semibold))
+            Text(erasing == nil ? "The tape in drive \(tape.settings.drive) becomes an LTFS tape with this name."
+                                : "Everything on this tape is deleted. This cannot be undone.")
+                .font(Theme.ui(11.5)).foregroundStyle(erasing == nil ? Theme.t2 : Theme.warn).fixedSize(horizontal: false, vertical: true)
+            Form {
+                TextField("Name", text: $name, prompt: Text("Tape name"))
+                TextField("Serial", text: $serial)
+                    .onChange(of: serial) { _, new in
+                        let clean = String(new.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(6))
+                        if clean != new { serial = clean }
+                    }
+                Toggle("Discovery Channel compatibility", isOn: $discovery)
+                Toggle("Netflix compatibility (no hardware compression)", isOn: $netflix)
+                if let e = erasing { TextField("Confirm", text: $confirm, prompt: Text("Type \(e)")) }
+            }
+            .formStyle(.grouped).scrollDisabled(true).fixedSize(horizontal: false, vertical: true).disabled(running)
+            if running {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Formatting takes a minute or two. Leave the tape in the drive.").font(Theme.ui(11)).foregroundStyle(Theme.t2)
+                }
+            } else if let failure {
+                Text(failure).font(Theme.ui(11)).foregroundStyle(Theme.error).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            } else if !name.isEmpty, let why = format.problems.first {
+                Text(why).font(Theme.ui(11)).foregroundStyle(Theme.warn)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
+                Button(erasing == nil ? "Format" : "Erase") {
+                    running = true; failure = nil
+                    tape.format(format) { e in
+                        running = false
+                        if let e { failure = "\(e)" } else { dismiss() }
+                    }
+                }
+                .keyboardShortcut(.defaultAction).disabled(!ready)
+            }
+        }
+        .padding(20).frame(width: 440)
+    }
+}
+
 struct FirmwareUpdateSheet: View {
     @EnvironmentObject var tape: TapeModel
     @Environment(\.dismiss) private var dismiss

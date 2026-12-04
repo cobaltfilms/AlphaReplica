@@ -26,6 +26,11 @@ if let i = args.firstIndex(of: "--snapshot-cloud-browser"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderCloudBrowser(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)
 }
+// `--snapshot-tape-drive out.png [--erase]`: the LTO drive pane and the Format sheet, side by side.
+if let i = args.firstIndex(of: "--snapshot-tape-drive"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderTapeDrive(to: URL(fileURLWithPath: args[i + 1]), erase: args.contains("--erase")) }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
     let tab = args.firstIndex(of: "--tab").flatMap { $0 + 1 < args.count ? SettingsTab(rawValue: args[$0 + 1]) : nil } ?? .general
     MainActor.assumeIsolated { Snapshot.renderSettings(to: URL(fileURLWithPath: args[i + 1]), tab: tab) }

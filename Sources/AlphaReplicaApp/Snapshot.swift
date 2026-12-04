@@ -153,6 +153,39 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
+    /// Two LTO-8 drives, a tape in drive 1 (blank, or an LTFS tape with --erase): the drive pane and the Format sheet.
+    static func renderTapeDrive(to url: URL, erase: Bool) {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        Notifier.offline = true
+        let m = demoModel()
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-drive-\(UUID().uuidString)", isDirectory: true)
+        m.settings.tape.driver = "ltfs"
+        m.settings.tape.drive = "1"
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"))
+        t.drives = [TapeDrive(id: "0", model: "QUANTUM ULTRIUM-HH8", serial: "10WT000001"), TapeDrive(id: "1", model: "QUANTUM ULTRIUM-HH8", serial: "10WT000002")]
+        t.loadedTape = erase ? "ARCLTO8_117" : nil
+        t.tapeInDrive = true
+        t.driveStatus = erase ? "ARCLTO8_117 in drive 1" : "Blank tape in drive 1"
+        t.preflight = [PreflightCheck(title: "LTFS 2.4.8.2", state: .ok, detail: "/usr/local/canister/bin/ltfs (installed by Canister)"),
+                       PreflightCheck(title: "macFUSE 5.5.0", state: .ok, detail: "installed")]
+        let view = HStack(alignment: .top, spacing: 0) {
+            DrivePane().frame(width: 320, height: 520)
+            FormatTapeSheet().background(Theme.b1)
+        }
+        .environmentObject(m).environmentObject(t)
+        let host = NSHostingView(rootView: view)
+        host.frame = CGRect(x: 0, y: 0, width: 760, height: 520)
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
     /// RAW tools as they are on this Mac (what is installed, strays in the Plugins folder).
     /// `--snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates]`: one tab of
     /// Settings (⌘,), at the window's size, with the demo data.

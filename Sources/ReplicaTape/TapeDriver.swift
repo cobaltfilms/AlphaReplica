@@ -8,16 +8,70 @@ public protocol TapeDriver: AnyObject {
     func drives() throws -> [TapeDrive]
     /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
     func loadedTape(in drive: String) throws -> String?
-    func format(drive: String, name: String, serial: String) throws
+    func format(drive: String, _ format: TapeFormat) throws
     func mount(drive: String) throws -> URL
     func unmount(drive: String) throws
     func preflight() -> [PreflightCheck]
+}
+
+public extension TapeDriver {
+    /// The defaults Canister uses (Discovery Channel layout, compression on), on a tape that holds no LTFS volume.
+    func format(drive: String, name: String, serial: String) throws {
+        try format(drive: drive, TapeFormat(name: name, serial: serial))
+    }
+}
+
+/// How a tape is formatted: what Canister's "Erase LTO Tape" sheet offers.
+public struct TapeFormat: Equatable, Sendable {
+    /// LTFS volume name (what Finder, Canister and the catalogue show).
+    public var name: String
+    /// LTFS tape serial: 6 characters, A–Z and 0–9 (Canister proposes the date, yyMMdd).
+    public var serial: String
+    /// Discovery Channel's delivery spec: a `metadata.xml` at the root must sit in the index partition.
+    /// Canister formats every tape this way; it changes nothing for other workflows.
+    public var discovery = true
+    /// Netflix (and most studio deliveries): LTO hardware compression off.
+    public var netflix = false
+    /// The tape holds an LTFS volume that this format destroys (mkltfs --force).
+    public var erase = false
+
+    public init(name: String, serial: String, discovery: Bool = true, netflix: Bool = false, erase: Bool = false) {
+        self.name = name; self.serial = serial; self.discovery = discovery; self.netflix = netflix; self.erase = erase
+    }
+
+    /// Canister's default serial: today's date, yyMMdd.
+    public static func defaultSerial(_ date: Date = Date()) -> String {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyMMdd"
+        return f.string(from: date)
+    }
+
+    public static func isValidSerial(_ s: String) -> Bool {
+        s.count == 6 && s.unicodeScalars.allSatisfy { ("A"..."Z").contains($0) || ("0"..."9").contains($0) }
+    }
+
+    /// Why this format cannot run, empty when it can.
+    public var problems: [String] {
+        var p: [String] = []
+        if name.isEmpty { p.append("Give the tape a name.") }
+        else if !TapeName.isSafe(name) { p.append("“\(TapeName.safeFileName(name))” is not a usable tape name (no /, :, leading dot or control character).") }
+        if !Self.isValidSerial(serial) { p.append("The serial must be 6 characters, A–Z and 0–9.") }
+        return p
+    }
+
+    /// The arguments Canister passes to mkltfs, in the same long form.
+    public func mkltfsArguments(drive: String) -> [String] {
+        ["--device=\(drive)", "--volume-name=\(name)", "--tape-serial=\(serial)"]
+            + (discovery ? ["--rules=size=1M/name=metadata.xml"] : [])
+            + (netflix ? ["--no-compression"] : [])
+            + (erase ? ["--force"] : [])
+    }
 }
 
 public struct TapeDrive: Equatable, Sendable, Codable {
     public var id: String
     public var model: String
     public var serial: String
+    public init(id: String, model: String, serial: String) { self.id = id; self.model = model; self.serial = serial }
 }
 
 public struct PreflightCheck: Equatable, Sendable {
@@ -55,7 +109,8 @@ public final class FolderTapeDriver: TapeDriver {
     public func drives() throws -> [TapeDrive] { [TapeDrive(id: "0", model: "Simulated LTO", serial: "SIM0001")] }
     public func loadedTape(in drive: String) throws -> String? { loaded.flatMap { formatted.contains($0) ? $0 : nil } }
 
-    public func format(drive: String, name: String, serial: String) throws {
+    public func format(drive: String, _ format: TapeFormat) throws {
+        let name = format.name
         guard TapeName.isSafe(name) else { throw TapeError("“\(TapeName.safeFileName(name))” is not a usable tape name.") }
         let u = library.appendingPathComponent(name)
         try? FileManager.default.removeItem(at: u)
@@ -86,12 +141,16 @@ public final class FolderTapeDriver: TapeDriver {
 ///  -o sync_type=time@5 -o daemon_timeout=600 -f`; an older LTFS 2.4.6 sits in /Library/Frameworks/LTFS.framework.
 /// AlphaReplica prefers Canister's LTFS, mounts under its own Application Support folder (never
 /// /Volumes, which only root may write) and never touches a drive another program has mounted.
-/// **Writing has not yet been run against a physical drive.**
+/// Like Canister it runs `ltfs -f` and keeps it running for as long as the tape is mounted; ltfs's
+/// messages go to ~/Library/Logs/AlphaReplica/ltfs-drive<n>.log (a pipe nobody reads fills up at
+/// 16 KB and blocks ltfs mid-mount, as happened on the archive Mac on 2026-12-04; a pipe closed by a
+/// quitting app would kill ltfs with SIGPIPE in the middle of a write).
+/// Mounting read-only, unmounting, a blank tape and an empty drive were checked on the archive Mac on
+/// 2026-12-04 (two LTO-8 drives); **formatting and writing have not yet been run against a physical drive.**
 public final class LTFSDriver: TapeDriver {
     public let name = "LTFS"
     public let ltfs: URL?
     public let mkltfs: URL?
-    private var mounts: [String: URL] = [:]
 
     static let searchPaths = ["/usr/local/canister/bin",
                               "/Library/Frameworks/LTFS.framework/Versions/Current/usr/bin",
@@ -100,6 +159,21 @@ public final class LTFSDriver: TapeDriver {
     public static var mountRoot: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AlphaReplica/Mounts", isDirectory: true)
+    }
+
+    /// Where each mount's ltfs messages go.
+    public static var logFolder: URL {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/AlphaReplica", isDirectory: true)
+    }
+
+    /// Where this driver mounts tapes and keeps ltfs's messages (the static folders, except in tests).
+    let mounts: URL
+    let logs: URL
+
+    /// For tests: explicit tools and folders.
+    init(ltfs: URL?, mkltfs: URL?, mounts: URL, logs: URL) {
+        self.ltfs = ltfs; self.mkltfs = mkltfs; self.mounts = mounts; self.logs = logs
     }
 
     public init() {
@@ -113,6 +187,8 @@ public final class LTFSDriver: TapeDriver {
         }
         ltfs = find("ltfs")
         mkltfs = find("mkltfs")
+        mounts = Self.mountRoot
+        logs = Self.logFolder
     }
 
     public static var macFUSEVersion: String? {
@@ -147,7 +223,8 @@ public final class LTFSDriver: TapeDriver {
             guard let sp = line.firstIndex(of: " "), let pid = Int32(line[..<sp]) else { continue }
             let cmd = String(line[line.index(after: sp)...])
             guard cmd.contains("/ltfs "), cmd.contains("devname=\(drive) ") || cmd.hasSuffix("devname=\(drive)") else { continue }
-            let owner = cmd.contains("/canister/") ? "Canister" : cmd.contains("AlphaReplica") ? "AlphaReplica" : "another program"
+            // AlphaReplica runs Canister's own ltfs binary: tell them apart by the mount point.
+            let owner = cmd.contains("AlphaReplica/Mounts/") ? "AlphaReplica" : cmd.contains("/canister/") ? "Canister" : "another program"
             let tape = cmd.range(of: #"volname=[^ ]+"#, options: .regularExpression).map { String(cmd[$0].dropFirst(8)) }
             let afterTool = cmd.components(separatedBy: "/ltfs ").dropFirst().first ?? ""
             let mp = afterTool.components(separatedBy: " -o ").first ?? ""
@@ -185,28 +262,44 @@ public final class LTFSDriver: TapeDriver {
     }
 
     @discardableResult
-    func run(_ tool: URL?, _ args: [String], timeout: TimeInterval = 600) throws -> String {
+    func run(_ tool: URL?, _ args: [String], timeout: TimeInterval = 600, anyStatus: Bool = false) throws -> String {
         guard let tool else { throw TapeError("LTFS tools are not installed.") }
         let p = Process()
         p.executableURL = tool
         p.arguments = args
+        p.standardInput = FileHandle.nullDevice
         let out = Pipe()
         p.standardOutput = out
         p.standardError = out
+        // Read while the tool runs: ltfs and mkltfs print far more than a pipe holds, and a full
+        // pipe blocks them forever.
+        final class Box: @unchecked Sendable { var data = Data() }
+        let box = Box(), done = DispatchSemaphore(value: 0)
+        let reader = out.fileHandleForReading
+        DispatchQueue.global().async { box.data = reader.readDataToEndOfFile(); done.signal() }
         try p.run()
         let deadline = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.1) }
         if p.isRunning { p.terminate(); throw TapeError("\(tool.lastPathComponent) did not answer within \(Int(timeout)) s") }
-        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        guard p.terminationStatus == 0 else {
-            throw TapeError("\(tool.lastPathComponent) \(args.joined(separator: " ")) failed (\(p.terminationStatus)): \(text.suffix(400))")
+        // A child the tool left behind may keep the pipe open: do not wait for it.
+        let text = done.wait(timeout: .now() + 5) == .success ? String(decoding: box.data, as: UTF8.self) : ""
+        guard p.terminationStatus == 0 || anyStatus else {
+            throw TapeError("\(tool.lastPathComponent) \(args.joined(separator: " ")) failed (\(p.terminationStatus)): \(Self.errorSummary(text))")
         }
         return text
     }
 
+    /// ltfs's error lines ("LTFS17168E …"), else the end of its output.
+    static func errorSummary(_ text: String) -> String {
+        let errors = text.split(separator: "\n").filter { $0.range(of: #"LTFS[0-9]+E "#, options: .regularExpression) != nil }
+        if !errors.isEmpty { return errors.suffix(3).joined(separator: " · ") }
+        return String(text.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400))
+    }
+
     /// `ltfs -o device_list` prints one line per drive: "Device Name = 0, Vender ID = IBM, Product ID = ULTRIUM-HH8, Serial Number = …".
+    /// LTFS 2.4.8 exits with 1 even when it lists drives (archive Mac, 2026-12-04): the lines decide.
     public func drives() throws -> [TapeDrive] {
-        Self.parseDeviceList(try run(ltfs, ["-o", "device_list"], timeout: 60))
+        Self.parseDeviceList(try run(ltfs, ["-o", "device_list"], timeout: 60, anyStatus: true))
     }
 
     static func parseDeviceList(_ text: String) -> [TapeDrive] {
@@ -224,7 +317,7 @@ public final class LTFSDriver: TapeDriver {
     }
 
     func mountPoint(_ drive: String) -> URL {
-        Self.mountRoot.appendingPathComponent("LTFS_\(drive.filter { $0.isLetter || $0.isNumber })", isDirectory: true)
+        mounts.appendingPathComponent("LTFS_\(drive.filter { $0.isLetter || $0.isNumber })", isDirectory: true)
     }
 
     func refuseIfBusy(_ drive: String) throws {
@@ -234,45 +327,119 @@ public final class LTFSDriver: TapeDriver {
         }
     }
 
+    /// Mounts the tape read-only to read its name (unless it is already mounted here), then leaves it as it found it.
+    /// nil: a blank tape (never partitioned, or wiped). An empty drive throws "No tape in drive …".
     public func loadedTape(in drive: String) throws -> String? {
         try refuseIfBusy(drive)
-        let mp = try mount(drive: drive)
-        // LTFS exposes the volume name as an extended attribute on the mount root.
-        for key in ["user.ltfs.volumeName", "ltfs.volumeName"] {
+        let wasMounted = Self.mountState(mountPoint(drive)) != nil
+        let mp: URL
+        do { mp = try mount(drive: drive, readOnly: true) } catch let e as TapeError {
+            if e.description.contains(Self.notPartitioned) { return nil }
+            if e.description.contains(Self.noMedium) { throw TapeError("No tape in drive \(drive).") }
+            throw e
+        }
+        defer { if !wasMounted { try? unmount(drive: drive) } }
+        return Self.volumeName(mp)
+    }
+
+    /// LTFS 2.4 messages: "Cannot read volume: medium is not partitioned" (a blank tape), "No medium present".
+    static let notPartitioned = "LTFS17168E", noMedium = "LTFS12016E"
+
+    /// LTFS exposes the volume name as an extended attribute on the mount root ("ltfs.volumeName" with LTFS 2.4.8).
+    static func volumeName(_ mp: URL) -> String? {
+        for key in ["ltfs.volumeName", "user.ltfs.volumeName"] {
             let n = getxattr(mp.path, key, nil, 0, 0, 0)
             if n > 0 {
                 var buf = [UInt8](repeating: 0, count: n)
                 getxattr(mp.path, key, &buf, n, 0, 0)
-                return String(decoding: buf, as: UTF8.self).trimmingCharacters(in: .controlCharacters)
+                return String(decoding: buf, as: UTF8.self).trimmingCharacters(in: .controlCharacters.union(.whitespaces))
             }
         }
         return nil
     }
 
-    /// Formats the loaded tape. Never forced: mkltfs refuses a tape that already holds LTFS data.
-    public func format(drive: String, name: String, serial: String) throws {
-        try refuseIfBusy(drive)
-        try? unmount(drive: drive)
-        try run(mkltfs, ["-d", drive, "-n", name, "-s", String(serial.prefix(6)).uppercased()], timeout: 1800)
+    /// nil when `mp` is not an LTFS mount; otherwise whether it is mounted read-only.
+    static func mountState(_ mp: URL) -> Bool? {
+        var s = statfs()
+        guard statfs(mp.path, &s) == 0 else { return nil }
+        func text<T>(_ field: T) -> String {
+            withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+        guard text(s.f_mntonname) == mp.resolvingSymlinksInPath().path, text(s.f_mntfromname).hasPrefix("ltfs") else { return nil }
+        return s.f_flags & UInt32(MNT_RDONLY) != 0
     }
 
-    public func mount(drive: String) throws -> URL {
+    func logFile(_ drive: String) -> URL {
+        logs.appendingPathComponent("ltfs-drive\(drive.filter { $0.isLetter || $0.isNumber }).log")
+    }
+
+    /// Formats the loaded tape like Canister does. Without `erase`, mkltfs refuses a tape that already
+    /// holds an LTFS volume; with it (the operator typed that volume's name) the volume is destroyed.
+    public func format(drive: String, _ format: TapeFormat) throws {
+        if let why = format.problems.first { throw TapeError(why) }
         try refuseIfBusy(drive)
-        if let m = mounts[drive], FileManager.default.fileExists(atPath: m.path) { return m }
+        try unmount(drive: drive)
+        guard mkltfs != nil else { throw TapeError("mkltfs is not installed on this Mac (Canister's installer provides it).") }
+        try run(mkltfs, format.mkltfsArguments(drive: drive), timeout: 3600)
+    }
+
+    public func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
+
+    /// Starts `ltfs -f` (it stays running while the tape is mounted) and waits until the mount
+    /// point is an LTFS volume, ltfs gives up, or `timeout` passes. A writable mount already in
+    /// place is reused; a read-only one is unmounted first when writing is asked for.
+    func mount(drive: String, readOnly: Bool, timeout: TimeInterval = 600) throws -> URL {
+        try refuseIfBusy(drive)
         let mp = mountPoint(drive)
-        try FileManager.default.createDirectory(at: mp, withIntermediateDirectories: true)
-        // Same options Canister uses; without -f, ltfs returns once the volume is mounted.
-        try run(ltfs, [mp.path, "-o", "devname=\(drive)", "-o", "sync_type=time@5", "-o", "daemon_timeout=600"], timeout: 600)
-        mounts[drive] = mp
-        return mp
+        if let ro = Self.mountState(mp) {
+            if readOnly || !ro { return mp }
+            try unmount(drive: drive)
+        }
+        guard let ltfs else { throw TapeError("LTFS is not installed on this Mac.") }
+        let fm = FileManager.default
+        try fm.createDirectory(at: mp, withIntermediateDirectories: true)
+        try fm.createDirectory(at: logs, withIntermediateDirectories: true)
+        let log = logFile(drive)
+        fm.createFile(atPath: log.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: log)
+        defer { try? fh.close() }   // ltfs keeps its own copy
+
+        let p = Process()
+        p.executableURL = ltfs
+        // Canister's options, plus read-only when only the name is needed.
+        p.arguments = [mp.path, "-o", "devname=\(drive)", "-o", "sync_type=time@5", "-o", "daemon_timeout=600"]
+            + (readOnly ? ["-o", "ro"] : []) + ["-f"]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = fh
+        p.standardError = fh
+        try p.run()
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if Self.mountState(mp) != nil { return mp }
+            if !p.isRunning {
+                let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+                throw TapeError("LTFS could not mount drive \(drive): \(Self.errorSummary(text))")
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        p.terminate()
+        throw TapeError("LTFS did not mount drive \(drive) within \(Int(timeout)) s (log: \(log.path)).")
     }
 
+    /// Unmounts and waits for ltfs to write its index and exit.
     public func unmount(drive: String) throws {
-        let mp = mounts[drive] ?? mountPoint(drive)
+        let mp = mountPoint(drive)
+        guard Self.mountState(mp) != nil else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/sbin/umount")
         p.arguments = [mp.path]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         try p.run(); p.waitUntilExit()
-        mounts[drive] = nil
+        guard p.terminationStatus == 0 else {
+            throw TapeError("Drive \(drive) could not be unmounted (a file on the tape may still be open).")
+        }
+        let deadline = Date().addingTimeInterval(600)
+        while let b = Self.busy(drive: drive), b.mountPoint == mp.path, Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
     }
 }

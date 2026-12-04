@@ -146,6 +146,127 @@ final class LegacyAndCanisterTests: XCTestCase {
         XCTAssertNil(LTFSDriver.busy(drive: "1", processList: ps))
     }
 
+    func testBusyDriveMountedByAlphaReplica() {
+        // AlphaReplica runs Canister's ltfs binary: the mount point says who owns the drive.
+        let ps = " 80032 /usr/local/canister/bin/ltfs /Users/x/Library/Application Support/AlphaReplica/Mounts/LTFS_0 -o devname=0 -o sync_type=time@5 -o daemon_timeout=600 -f"
+        let b = LTFSDriver.busy(drive: "0", processList: ps)
+        XCTAssertEqual(b?.owner, "AlphaReplica")
+        XCTAssertEqual(b?.mountPoint, "/Users/x/Library/Application Support/AlphaReplica/Mounts/LTFS_0")
+    }
+
+    /// A fake ltfs/mkltfs that prints far more than a pipe holds (ltfs blocked on a full pipe on the archive Mac).
+    func fakeTool(_ dir: URL, exit code: Int32, lastLine: String) throws -> URL {
+        let u = dir.appendingPathComponent("ltfs")
+        try """
+        #!/bin/sh
+        i=0; while [ $i -lt 3000 ]; do echo "103 LTFS11330I Loading cartridge, message number $i of a chatty tool."; i=$((i+1)); done
+        echo "\(lastLine)" >&2
+        exit \(code)
+        """.write(to: u, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: u.path)
+        return u
+    }
+
+    func tempDir() throws -> URL {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("replica-ltfs-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: d) }
+        return d
+    }
+
+    func testChattyToolDoesNotBlock() throws {
+        let d = try tempDir()
+        let tool = try fakeTool(d, exit: 0, lastLine: "done")
+        let drv = LTFSDriver(ltfs: tool, mkltfs: nil, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        let start = Date()
+        let out = try drv.run(tool, ["-o", "device_list"], timeout: 30)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 20)
+        XCTAssertGreaterThan(out.utf8.count, 100_000)
+        XCTAssertTrue(out.hasSuffix("done\n"))
+    }
+
+    func testFailedMountReportsLTFSError() throws {
+        let d = try tempDir()
+        let tool = try fakeTool(d, exit: 1, lastLine: "103 LTFS17168E Cannot mount the volume: medium is not partitioned")
+        let drv = LTFSDriver(ltfs: tool, mkltfs: nil, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        XCTAssertThrowsError(try drv.mount(drive: "0", readOnly: true, timeout: 30)) { e in
+            XCTAssertTrue("\(e)".contains("LTFS17168E"), "\(e)")
+        }
+        let log = try String(contentsOf: d.appendingPathComponent("Logs/ltfs-drive0.log"), encoding: .utf8)
+        XCTAssertTrue(log.contains("message number 2999"), "ltfs's messages go to the log file, not a pipe")
+        XCTAssertNil(LTFSDriver.mountState(d.appendingPathComponent("Mounts/LTFS_0")))
+    }
+
+    func testFormatArgumentsMatchCanister() {
+        var f = TapeFormat(name: "ARCLTO8_122", serial: "261204")
+        XCTAssertEqual(f.mkltfsArguments(drive: "1"),
+                       ["--device=1", "--volume-name=ARCLTO8_122", "--tape-serial=261204", "--rules=size=1M/name=metadata.xml"])
+        f.netflix = true; f.discovery = false; f.erase = true
+        XCTAssertEqual(f.mkltfsArguments(drive: "0"),
+                       ["--device=0", "--volume-name=ARCLTO8_122", "--tape-serial=261204", "--no-compression", "--force"])
+        XCTAssertTrue(f.problems.isEmpty)
+    }
+
+    func testFormatRefusals() {
+        XCTAssertFalse(TapeFormat(name: "", serial: "261204").problems.isEmpty)
+        XCTAssertFalse(TapeFormat(name: "A/B", serial: "261204").problems.isEmpty)
+        for bad in ["26120", "2612045", "26120a", "2612 4", "26120É"] {
+            XCTAssertFalse(TapeFormat.isValidSerial(bad), bad)
+        }
+        XCTAssertTrue(TapeFormat.isValidSerial("ABC123"))
+        var c = DateComponents(); c.year = 2026; c.month = 12; c.day = 4; c.hour = 12
+        XCTAssertEqual(TapeFormat.defaultSerial(Calendar(identifier: .gregorian).date(from: c)!), "261204")
+    }
+
+    /// A fake ltfs that answers like LTFS 2.4.8 on the archive Mac and exits.
+    func fakeLTFS(_ d: URL, lines: [String]) throws -> LTFSDriver {
+        let tool = d.appendingPathComponent("ltfs")
+        try ("#!/bin/sh\n" + lines.map { "echo '\($0)'" }.joined(separator: "\n") + "\nexit 1\n").write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        return LTFSDriver(ltfs: tool, mkltfs: nil, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+    }
+
+    func testBlankTapeIsNotAnError() throws {
+        let drv = try fakeLTFS(try tempDir(), lines: ["103 LTFS11332I Load successful.",
+                                                       "103 LTFS17168E Cannot read volume: medium is not partitioned.",
+                                                       "103 LTFS14013E Cannot mount the volume."])
+        XCTAssertNil(try drv.loadedTape(in: "1"))
+    }
+
+    func testEmptyDrive() throws {
+        let drv = try fakeLTFS(try tempDir(), lines: ["103 LTFS12016E No medium present.",
+                                                       "103 LTFS11331E Failed to load the cartridge (ltfs_load_tape)."])
+        XCTAssertThrowsError(try drv.loadedTape(in: "0")) { XCTAssertEqual("\($0)", "No tape in drive 0.") }
+    }
+
+    func testFormatRefusesBadInputBeforeRunningMkltfs() throws {
+        let d = try tempDir()
+        let marker = d.appendingPathComponent("ran")
+        let mk = d.appendingPathComponent("mkltfs")
+        try "#!/bin/sh\ntouch '\(marker.path)'\n".write(to: mk, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mk.path)
+        let drv = LTFSDriver(ltfs: mk, mkltfs: mk, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        XCTAssertThrowsError(try drv.format(drive: "1", TapeFormat(name: "ARCLTO8_122", serial: "12")))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testFormatPassesCanisterArguments() throws {
+        let d = try tempDir()
+        let args = d.appendingPathComponent("args")
+        let mk = d.appendingPathComponent("mkltfs")
+        try "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\" >> '\(args.path)'; done\n".write(to: mk, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mk.path)
+        let drv = LTFSDriver(ltfs: mk, mkltfs: mk, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        try drv.format(drive: "1", TapeFormat(name: "ARCLTO8_122", serial: "261204", netflix: true))
+        XCTAssertEqual(try String(contentsOf: args, encoding: .utf8).split(separator: "\n"),
+                       ["--device=1", "--volume-name=ARCLTO8_122", "--tape-serial=261204", "--rules=size=1M/name=metadata.xml", "--no-compression"])
+    }
+
+    func testErrorSummary() {
+        XCTAssertEqual(LTFSDriver.errorSummary("103 LTFS11330I Loading\n103 LTFS17168E Bad tape\n103 LTFS14000I x\n"), "103 LTFS17168E Bad tape")
+        XCTAssertEqual(LTFSDriver.errorSummary("  plain failure \n"), "plain failure")
+    }
+
     func testDeviceListParsing() {
         let text = """
         LTFS15041I Launched by "ltfs -o device_list".
@@ -157,6 +278,30 @@ final class LegacyAndCanisterTests: XCTestCase {
         XCTAssertEqual(d.map(\.id), ["0", "1"])
         XCTAssertEqual(d[0].model, "IBM ULTRIUM-HH8")
         XCTAssertEqual(d[1].serial, "HU1234ABCD")
+    }
+
+    func testDeviceListFromLTFS248() {
+        // Canister's LTFS 2.4.8.2 on the archive Mac: "Vendor", padded product, trailing dot; exit status 1.
+        let text = """
+        103 LTFS17085I Plugin: Loading "iokit" tape backend.
+        Tape Device list:.
+        Device Name = 0, Vendor ID = QUANTUM, Product ID = ULTRIUM-HH8    , Serial Number = 10WT000001, Product Name =[ULTRIUM-HH8].
+        Device Name = 1, Vendor ID = QUANTUM, Product ID = ULTRIUM-HH8    , Serial Number = 10WT000002, Product Name =[ULTRIUM-HH8].
+        """
+        let d = LTFSDriver.parseDeviceList(text)
+        XCTAssertEqual(d.map(\.id), ["0", "1"])
+        XCTAssertEqual(d[0].model, "QUANTUM ULTRIUM-HH8")
+        XCTAssertEqual(d[1].serial, "10WT000002")
+    }
+
+    func testDevicesListedDespiteExitStatus() throws {
+        let d = try tempDir()
+        let tool = d.appendingPathComponent("ltfs")
+        try "#!/bin/sh\necho 'Device Name = 0, Vendor ID = QUANTUM, Product ID = ULTRIUM-HH8 , Serial Number = 10WT000001, Product Name =[ULTRIUM-HH8].'\nexit 1\n"
+            .write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let drv = LTFSDriver(ltfs: tool, mkltfs: nil, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        XCTAssertEqual(try drv.drives().map(\.serial), ["10WT000001"])
     }
 }
 

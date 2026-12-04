@@ -76,8 +76,9 @@ USAGE
   replica hash <file>... [--hash LIST]
       Print checksums.
 
-  replica tapes [--json]
-      LTFS drives, what is loaded, and the preflight checks (ltfs, mkltfs, macFUSE).
+  replica tapes [--json] [--loaded]
+      LTFS drives and the preflight checks (ltfs, mkltfs, macFUSE). --loaded also names the tape in
+      each free drive: it mounts it read-only (about 30 s per drive) and unmounts it.
 
   replica drive [--json]
       Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
@@ -565,13 +566,25 @@ func main() -> Int32 {
             // Never query a drive another program has mounted (Canister on the archive Mac): read the process list instead.
             let busy = LTFSDriver.busy(drive: "0")
             let drives = busy == nil ? ((try? d.drives()) ?? []) : []
+            // A drive another program holds is never opened; a free one is mounted read-only to read the tape's name.
+            var loaded: [String: String] = [:]
+            if a.flags.contains("--loaded") {
+                for dr in drives where LTFSDriver.busy(drive: dr.id) == nil {
+                    do { loaded[dr.id] = try d.loadedTape(in: dr.id) ?? "(blank or not LTFS)" } catch { loaded[dr.id] = "✗ \(error)" }
+                }
+            }
             if a.flags.contains("--json") {
-                var obj: [String: Any] = ["drives": drives.map { ["id": $0.id, "model": $0.model, "serial": $0.serial] },
+                var obj: [String: Any] = ["drives": drives.map { dr in
+                    var o: [String: Any] = ["id": dr.id, "model": dr.model, "serial": dr.serial]
+                    if let l = loaded[dr.id] { o["loaded"] = l }
+                    return o
+                },
                                           "checks": checks.map { ["title": $0.title, "ok": $0.state == .ok, "detail": $0.detail] }]
                 if let b = busy { obj["busy"] = ["drive": "0", "owner": b.owner, "tape": b.tape as Any, "mountPoint": b.mountPoint] }
                 print(String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
             } else {
                 for c in checks { print("\(c.state == .ok ? "✓" : c.state == .warning ? "!" : "✗") \(t(c.title)): \(t(c.detail))") }
+                for dr in drives { if let l = loaded[dr.id] { print("  drive \(t(dr.id)) (\(t(dr.serial))): \(t(l))") } }
             }
             return checks.contains { $0.state == .failed } ? 1 : 0
 

@@ -18,7 +18,9 @@ copy certificate and a picture report. GPL-3.0.
 - **M3 automation** — done: COPY (drives and folders as they are), watch rules for drives
   and folders, incremental shuttle copies, SMB shares mounted and remounted by the app,
   ntfy / webhook notifications, menu-bar mode.
-- **M4 tape** — done, **not yet run on a physical drive**: TAPE workspace, catalogue,
+- **M4 tape** — done; first real run on 2026-12-04 (LTO-8, two drives: format, write with
+  read-back, report to a planner). TAPE workspace, drive picker, Format / Erase (Discovery and
+  Netflix options, as Canister), catalogue,
   Canister import, planner (films never split), LTFS write with read-back, restore verified
   against the catalogue, case-insert labels, catalogue export, Cockpit bridge (AlphaReplica
   side; Cockpit endpoints still to write, see docs/bridge.md).
@@ -72,7 +74,7 @@ replica verify /Volumes/RAID/PEX/DAY04/A012_SXS
 replica hash clip.mov --hash xxh64,xxh128
 replica copy … --certificate ~/Reports --project "Projet Exemple" --author "A. Dupont" --pictures
 replica copy /Volumes/NAVETTE_03 /Volumes/RAID --incremental   # shuttle: only what is not sealed yet
-replica tapes                                                   # LTFS drives + preflight (ltfs, mkltfs, macFUSE)
+replica tapes [--loaded]                                        # LTFS drives + preflight; --loaded names each tape (read-only mount)
 replica catalog import-canister "<Canister data folder>" --pad 3
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export

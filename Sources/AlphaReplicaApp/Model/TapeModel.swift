@@ -20,6 +20,10 @@ final class TapeModel: ObservableObject {
     @Published var fromComposition: CockpitBridge.Composition?
     @Published var preflight: [PreflightCheck] = []
     @Published var loadedTape: String?
+    /// The drives LTFS lists (empty with the simulated library).
+    @Published var drives: [TapeDrive] = []
+    /// A tape the drive can format: blank, or an LTFS volume (`loadedTape`).
+    @Published var tapeInDrive = false
     @Published var driveStatus = "Not checked"
     @Published var log: [TransferJob.LogLine] = []
     @Published var busy: String?
@@ -103,15 +107,58 @@ final class TapeModel: ObservableObject {
         let d = driver, drive = settings.drive, sim = isSimulated
         if let f = d as? FolderTapeDriver { f.load(simulatedLoad) }
         driveStatus = "Checking…"
+        tapeInDrive = false
         Task.detached(priority: .userInitiated) {
             let checks = d.preflight()
+            let list = (try? d.drives()) ?? []
             let tape: Result<String?, Error> = Result { try d.loadedTape(in: drive) }
             if !sim { try? d.unmount(drive: drive) }
             await MainActor.run {
                 self.preflight = checks
+                self.drives = list
                 switch tape {
-                case .success(let t): self.loadedTape = t; self.driveStatus = t.map { "\($0) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
+                case .success(let t):
+                    self.loadedTape = t; self.tapeInDrive = true
+                    self.driveStatus = t.map { "\($0) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
                 case .failure(let e): self.loadedTape = nil; self.driveStatus = "\(e)"
+                }
+            }
+        }
+    }
+
+    /// Picks the drive TAPE works with (kept in the settings) and looks at what it holds.
+    func selectDrive(_ id: String) {
+        guard id != settings.drive, busy == nil, session == nil else { return }
+        app.settings.tape.drive = id
+        loadedTape = nil
+        refreshDrive()
+    }
+
+    /// Formats (or erases) the tape in the drive, then records it in the catalogue. An erased tape's
+    /// old catalogue entries are dropped: its files are gone.
+    func format(_ f: TapeFormat, done: @escaping (Error?) -> Void) {
+        guard busy == nil, session == nil else { return }
+        let d = driver, drive = settings.drive, gen = settings.generation, old = loadedTape, catalog = catalog
+        busy = f.erase ? "Erasing \(old ?? "the tape")" : "Formatting \(f.name)"
+        say(f.erase ? "Erasing \(old ?? "the tape") in drive \(drive) as \(f.name)…" : "Formatting the tape in drive \(drive) as \(f.name)…")
+        Task.detached(priority: .userInitiated) {
+            let r = Result {
+                try d.format(drive: drive, f)
+                if f.erase, let old { try catalog?.removeTape(old) }
+                try catalog?.upsertTape(f.name, generation: gen, capacity: LTOGeneration.capacity[gen] ?? 0, origin: "replica")
+            }
+            await MainActor.run {
+                self.busy = nil
+                switch r {
+                case .success:
+                    self.say("\(f.name) formatted (serial \(f.serial)\(f.netflix ? ", no compression" : "")).")
+                    self.simulatedLoad = f.name
+                    self.reloadTapes()
+                    self.refreshDrive()
+                    done(nil)
+                case .failure(let e):
+                    self.say("Format failed: \(e)", .error)
+                    done(e)
                 }
             }
         }
