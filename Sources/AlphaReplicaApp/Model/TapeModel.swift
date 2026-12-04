@@ -30,6 +30,10 @@ final class TapeModel: ObservableObject {
     @Published var progress: CopyProgress?
     /// The whole session: written and read back, across its items (the plan's bar and the status line).
     @Published var sessionProgress: TapeSessionProgress?
+    /// The last session, kept after it ends so its chart can still be read.
+    @Published var lastSession: TapeSessionProgress?
+    /// Samples the session every 2 s, so a drive that stands still shows as zero on the chart.
+    private var sessionTicker: Timer?
     @Published var lastLabel: URL?
     /// Only for the simulated library: what to put in the drive.
     @Published var simulatedLoad: String?
@@ -306,6 +310,10 @@ final class TapeModel: ObservableObject {
         busy = "Writing \(a.tape)"
         sessionProgress = TapeSessionProgress(tape: a.tape, items: chosen.map { .init(name: $0.name, bytes: $0.bytes) },
                                               alreadyUsed: tapes.first { $0.name == a.tape }?.used ?? 0)
+        sessionTicker?.invalidate()
+        sessionTicker = Timer.scheduledTimer(withTimeInterval: TapeSessionProgress.pointInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sessionProgress?.tick() }
+        }
         let drive = settings.drive, gen = settings.generation
         // TAPE has no project: COPY's checksums and the operator in the preferences.
         var opts = app.settings.copyPreset.copyOptions(authors: app.author(for: .copy).map { [$0] } ?? [])
@@ -338,6 +346,10 @@ final class TapeModel: ObservableObject {
         session = nil
         busy = nil
         progress = nil
+        sessionTicker?.invalidate()
+        sessionTicker = nil
+        sessionProgress?.tick()
+        if let s = sessionProgress, !s.history.isEmpty { lastSession = s }
         sessionProgress = nil
         switch r {
         case .failure(let e):

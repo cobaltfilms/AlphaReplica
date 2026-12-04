@@ -371,22 +371,38 @@ enum Snapshot {
         t.say("Canister: 3 tapes, 4 files, 3 hash lists")
         t.say("Composition “Composition #41” by Alex: 1 items, 6.80 TB")
         if writing, let a = t.writableNow {
-            // Part-way through: the first item written and read back, the second being written.
-            let items = t.units.filter { a.units.contains($0.name) }.map { TapeSessionProgress.Item(name: $0.name, bytes: $0.bytes) }
-            var s = TapeSessionProgress(tape: a.tape, items: items, alreadyUsed: t.tapes.first { $0.name == a.tape }?.used ?? 0,
-                                        startedAt: Date().addingTimeInterval(-3600))
-            if let first = items.first {
-                s.update(item: first.name, CopyProgress(phase: .sealing, totalBytes: first.bytes, totalFiles: 1, sourceBytesRead: first.bytes,
-                                                        destinationBytes: [first.bytes], filesDone: 1), at: Date().addingTimeInterval(-40))
+            // A session an hour in: both items written at about 195 MB/s (a dip at each new file, the
+            // first seconds spent mounting), the tape rewound, the first item being read back.
+            let names = t.units.filter { a.units.contains($0.name) }.map(\.name)
+            let sizes: [UInt64] = [300_000_000_000, 250_000_000_000]
+            let items = zip(names.isEmpty ? ["Film A", "Film B"] : names + ["Film B"], sizes).map { TapeSessionProgress.Item(name: $0, bytes: $1) }
+            let t0 = Date().addingTimeInterval(-3720)
+            var s = TapeSessionProgress(tape: a.tape, items: items, alreadyUsed: t.tapes.first { $0.name == a.tape }?.used ?? 0, startedAt: t0)
+            func p(_ phase: CopyPhase, _ total: UInt64, _ n: UInt64, file: String) -> CopyProgress {
+                CopyProgress(phase: phase, currentFile: file, totalBytes: total, totalFiles: 40, sourceBytesRead: phase == .copying ? n : 0,
+                             destinationBytes: [n], filesDone: 0)
             }
-            if items.count > 1 {
-                let b = items[1].bytes
-                s.update(item: items[1].name, CopyProgress(phase: .copying, currentFile: "\(items[1].name)/MASTER/reel3.mov", totalBytes: b, totalFiles: 40,
-                                                           sourceBytesRead: b * 3 / 5, destinationBytes: [b * 3 / 5], filesDone: 24),
-                         at: Date().addingTimeInterval(-20))
-                s.update(item: items[1].name, CopyProgress(phase: .copying, currentFile: "\(items[1].name)/MASTER/reel3.mov", totalBytes: b, totalFiles: 40,
-                                                           sourceBytesRead: b * 3 / 5 + 9_000_000_000, destinationBytes: [b * 3 / 5 + 9_000_000_000], filesDone: 25))
+            var clock = 0.0
+            s.tick(at: t0)
+            func run(_ item: TapeSessionProgress.Item, _ phase: CopyPhase, base: Double, until limit: Double? = nil) {
+                var done: UInt64 = 0
+                while done < item.bytes {
+                    clock += 2
+                    if let limit, clock > limit { return }
+                    let wobble = sin(clock / 37) * 4 + sin(clock / 11) * 2
+                    let dip = Int(clock) % 150 < 2 ? 0.35 : 1
+                    done = min(item.bytes, done + UInt64((base + wobble) * 1e6 * 2 * dip))
+                    s.update(item: item.name, p(phase, item.bytes, done, file: "\(item.name)/MASTER/reel\(Int(clock) / 150 % 9 + 1).mov"),
+                             at: t0.addingTimeInterval(clock))
+                }
+                s.update(item: item.name, p(.done, item.bytes, item.bytes, file: ""), at: t0.addingTimeInterval(clock))
             }
+            func idle(_ seconds: Double) { let end = clock + seconds; while clock < end { clock += 2; s.tick(at: t0.addingTimeInterval(clock)) } }
+            idle(16)                                     // mounting, finding the end of data
+            for it in items { run(it, .copying, base: 195) }
+            idle(40)                                     // rewinding to the first item
+            s.update(item: items[0].name, p(.copying, items[0].bytes, 0, file: ""), at: t0.addingTimeInterval(clock))
+            run(items[0], .verifying, base: 205, until: 3720)
             t.sessionProgress = s
             t.busy = "Writing \(a.tape)"
         }

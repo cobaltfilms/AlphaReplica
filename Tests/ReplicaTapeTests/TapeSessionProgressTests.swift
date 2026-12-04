@@ -66,4 +66,42 @@ final class TapeSessionProgressTests: XCTestCase {
         s.update(item: "A", p(.copying, total: 100, read: 20, lane: 20), at: t0.addingTimeInterval(1))
         XCTAssertNil(s.rate); XCTAssertNil(s.secondsLeft)
     }
+
+    /// The chart's history: a point every 2 s, a zero while the drive stands still (ticks between
+    /// events), per-pass average, peak and idle time.
+    func testHistoryShowsSpeedAndStalls() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var s = TapeSessionProgress(tape: "T", items: [.init(name: "A", bytes: 1_000)], startedAt: t0)
+        s.tick(at: t0)
+        // 10 s at 20 B/s, then 10 s with nothing moving, then 10 s at 20 B/s.
+        for k in 1...5 { s.update(item: "A", p(.copying, total: 1_000, read: UInt64(k * 40), lane: UInt64(k * 40)), at: t0.addingTimeInterval(Double(k * 2))) }
+        for k in 6...10 { s.tick(at: t0.addingTimeInterval(Double(k * 2))) }
+        for k in 11...15 { s.update(item: "A", p(.copying, total: 1_000, read: UInt64((k - 5) * 40), lane: UInt64((k - 5) * 40)), at: t0.addingTimeInterval(Double(k * 2))) }
+        XCTAssertEqual(s.history.count, 15)
+        XCTAssertEqual(s.history.map(\.bytesPerSecond).filter { $0 == 0 }.count, 5)
+        XCTAssertTrue(s.history.allSatisfy { !$0.readingBack && $0.item == 1 })
+        let w = try! XCTUnwrap(s.stats(readingBack: false))
+        XCTAssertEqual(w.average, 400.0 / 30.0, accuracy: 1e-9)
+        XCTAssertEqual(w.peak, 20, accuracy: 1e-9)
+        XCTAssertEqual(w.stalled, 10, accuracy: 1e-9)
+        XCTAssertEqual(w.stalls, 1)
+        XCTAssertNil(s.stats(readingBack: true))
+        // Read-back points are their own pass.
+        s.update(item: "A", p(.verifying, total: 1_000, lane: 100), at: t0.addingTimeInterval(34))
+        XCTAssertEqual(s.history.last?.readingBack, true)
+        XCTAssertNotNil(s.stats(readingBack: true))
+    }
+
+    /// A long session is thinned, never cut: the chart still spans the whole of it, and the average holds.
+    func testLongSessionIsThinnedNotCut() {
+        let t0 = Date(timeIntervalSince1970: 0)
+        var s = TapeSessionProgress(tape: "T", items: [.init(name: "A", bytes: 10_000_000)], startedAt: t0)
+        s.tick(at: t0)
+        for k in 1...2_000 {
+            s.update(item: "A", p(.copying, total: 10_000_000, read: UInt64(k * 1_000), lane: UInt64(k * 1_000)), at: t0.addingTimeInterval(Double(k * 2)))
+        }
+        XCTAssertLessThanOrEqual(s.history.count, TapeSessionProgress.maxPoints)
+        XCTAssertEqual(s.history.last?.seconds ?? 0, 4_000, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(s.stats(readingBack: false)).average, 500, accuracy: 1e-6)
+    }
 }

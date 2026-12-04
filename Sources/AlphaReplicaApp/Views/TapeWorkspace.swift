@@ -196,6 +196,10 @@ struct SessionPane: View {
                         .dropDestination(for: URL.self) { urls, _ in urls.forEach { tape.addUnit($0) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
 
                     if !tape.units.isEmpty { PlanView() }
+                    if tape.sessionProgress == nil, let last = tape.lastSession {
+                        SectionLabel(title: "Last session", note: last.tape)
+                        SessionChart(s: last, live: false).padding(.horizontal, 12).padding(.bottom, 12)
+                    }
                 }
             }
             PaneHeader(tabs: ["Log"], selected: $logTab, note: "")
@@ -315,7 +319,7 @@ struct PlanView: View {
                     TapeSpaceBar(capacity: cap, already: already, planned: Double(running?.plannedBytes ?? a.bytes),
                                  written: running.map { Double($0.bytesWritten) }, verified: running.map { Double($0.bytesVerified) },
                                  dim: !now && running == nil)
-                    if let s = running { SessionProgressLine(s: s) }
+                    if let s = running { SessionProgressLine(s: s); SessionChart(s: s).padding(.top, 4) }
                     Text(a.units.joined(separator: " · ")).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(2)
                 }
                 .padding(.horizontal, 12)

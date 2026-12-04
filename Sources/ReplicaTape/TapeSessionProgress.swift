@@ -29,6 +29,25 @@ public struct TapeSessionProgress: Sendable, Equatable {
     private var samples: [Sample] = []
     private struct Sample: Sendable, Equatable { var at: Date; var work: UInt64 }
 
+    /// The session's speed over time, for the chart: one point every `pointInterval` seconds or more
+    /// (written and read-back bytes alike), and zero while the drive stands still — the app ticks it
+    /// between progress events. Long sessions are thinned so the whole of it stays drawable.
+    public struct RatePoint: Sendable, Equatable {
+        /// Seconds since the session started, at the end of the interval.
+        public var seconds: Double
+        public var bytesPerSecond: Double
+        public var readingBack: Bool
+        /// 1-based position of the item being written or read back.
+        public var item: Int
+        public init(seconds: Double, bytesPerSecond: Double, readingBack: Bool, item: Int) {
+            self.seconds = seconds; self.bytesPerSecond = bytesPerSecond; self.readingBack = readingBack; self.item = item
+        }
+    }
+    public private(set) var history: [RatePoint] = []
+    public static let pointInterval: Double = 2
+    public static let maxPoints = 720
+    private var lastPoint: Sample?
+
     public init(tape: String, items: [Item], alreadyUsed: UInt64 = 0, startedAt: Date = Date()) {
         self.tape = tape; self.items = items; self.alreadyUsed = alreadyUsed; self.startedAt = startedAt
     }
@@ -75,6 +94,68 @@ public struct TapeSessionProgress: Sendable, Equatable {
         verified[item] = max(verified[item] ?? 0, min(v, planned))
         samples.append(Sample(at: now, work: workDone))
         samples.removeAll { now.timeIntervalSince($0.at) > 30 }
+        tick(at: now)
+    }
+
+    /// Adds a chart point if `pointInterval` has passed since the last one; with no new bytes, a zero.
+    public mutating func tick(at now: Date = Date()) {
+        guard let last = lastPoint else { lastPoint = Sample(at: now, work: workDone); return }
+        let dt = now.timeIntervalSince(last.at)
+        guard dt >= Self.pointInterval else { return }
+        let rate = Double(workDone >= last.work ? workDone - last.work : 0) / dt
+        history.append(RatePoint(seconds: now.timeIntervalSince(startedAt), bytesPerSecond: rate,
+                                 readingBack: isReadingBack, item: position ?? 0))
+        lastPoint = Sample(at: now, work: workDone)
+        if history.count > Self.maxPoints { thin() }
+    }
+
+    /// Halves the points: neighbours of the same pass and item become one (time-weighted mean).
+    private mutating func thin() {
+        var out: [RatePoint] = []
+        var i = 0
+        var prevEnd = 0.0
+        while i < history.count {
+            let a = history[i]
+            if i + 1 < history.count, history[i + 1].readingBack == a.readingBack, history[i + 1].item == a.item {
+                let b = history[i + 1]
+                let da = max(a.seconds - prevEnd, 0.001), db = max(b.seconds - a.seconds, 0.001)
+                out.append(RatePoint(seconds: b.seconds, bytesPerSecond: (a.bytesPerSecond * da + b.bytesPerSecond * db) / (da + db),
+                                     readingBack: a.readingBack, item: a.item))
+                prevEnd = b.seconds
+                i += 2
+            } else {
+                out.append(a); prevEnd = a.seconds; i += 1
+            }
+        }
+        history = out
+    }
+
+    /// What the chart says in words: per pass, the average and the peak, and how long the drive stood still.
+    public struct PassStats: Sendable, Equatable {
+        public var average: Double
+        public var peak: Double
+        /// Seconds with (almost) nothing moving, after the pass got going.
+        public var stalled: Double
+        public var stalls: Int
+    }
+
+    public func stats(readingBack: Bool) -> PassStats? {
+        var prev = 0.0
+        var spans: [(d: Double, r: Double)] = []
+        for p in history {
+            defer { prev = p.seconds }
+            if p.readingBack == readingBack { spans.append((max(p.seconds - prev, 0), p.bytesPerSecond)) }
+        }
+        let total = spans.reduce(0) { $0 + $1.d }
+        guard total > 0 else { return nil }
+        let average = spans.reduce(0) { $0 + $1.d * $1.r } / total
+        let peak = spans.map(\.r).max() ?? 0
+        // A stall: under a tenth of the pass's average. The pass's first moments (mount, positioning) count too.
+        var stalled = 0.0, stalls = 0, inStall = false
+        for s in spans {
+            if s.r < average * 0.1 { stalled += s.d; if !inStall { stalls += 1 }; inStall = true } else { inStall = false }
+        }
+        return PassStats(average: average, peak: peak, stalled: stalled, stalls: stalls)
     }
 
     /// Bytes per second over the last half-minute (writing and reading back alike).
