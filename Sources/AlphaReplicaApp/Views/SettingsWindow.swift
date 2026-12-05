@@ -250,6 +250,11 @@ struct TapeSettingsView: View {
             }
             .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12)
             row("Device") { TextField("0", text: $app.settings.tape.drive).textFieldStyle(.roundedBorder) }
+            Toggle("Keep the Mac at full speed while writing", isOn: $app.settings.tape.fullSpeed)
+                .font(Theme.ui(11.5)).padding(.horizontal, 12).padding(.top, 6)
+                .disabled(!FullSpeedHold.isSupported)
+            Text("An Apple-silicon Mac slows the path to a Thunderbolt SAS adapter while its GPU is idle: measured on a Mac mini M2 with LTO-8, 164 MB/s written without this, 258 MB/s with it. A tiny GPU task runs while a tape is written (about a fifth of one processor core).")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
             SectionLabel(title: "New tapes")
             row("Name") { TextField("ARCLTO8_", text: $app.settings.tape.newTapePrefix).textFieldStyle(.roundedBorder) }
             row("Generation") {

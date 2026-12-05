@@ -269,6 +269,22 @@ cross-vendor LTFS 2.4.8.2 and macFUSE, so there are no new kexts.
   - files ordered folder-contiguous (no shoe-shining);
   - read-back verification by default;
   - ASC MHL and a catalogue index written *on the tape* as well.
+- **Speed** (measured on the archive Mac, 2026-12-05: Mac mini M2, SAS adapter in a Thunderbolt
+  enclosure, half-height LTO-8 drives whose own top speed is 306 MB/s):
+  - a batch is written in one go, then read back in one pass and sealed (no rewind per item);
+  - **the Mac is kept out of its idle power state while writing** (`FullSpeedHold`, Settings › Tape).
+    While the GPU is idle, an Apple-silicon Mac lets the adapter fetch the data from its memory at
+    about 180 MB/s only — whatever the block size, the compression, the source or the processor
+    load — and the drive settles on a slow tape speed. While the GPU works, however little, the
+    adapter fetches at about 265 MB/s. A tiny Metal task running during the write takes a session
+    from 164 to 258 MB/s written. Found with the drive's own counters (IBM log page 37h) and raw
+    SCSI writes; reading is not affected;
+  - LTFS writes its own index every 30 minutes, not every 5 as LTFS and Canister do: each index
+    stops the drive for about half a minute. The session writes the index itself once everything
+    is written, before reading back (otherwise the drive winds to the end of the data and back in
+    the middle of the read-back). A power cut costs at most 30 minutes of writing, redone on resume;
+  - reading back runs at the drive's speed (290–300 MB/s).
+  The same 80 GB session, written, read back and sealed: 20 min 15 s before, 13 min 46 s after.
 - **Spanning:** the planner never splits a *unit* (a film, a shoot day, a card folder;
   the user picks the unit) across tapes. Cockpit's knapsack rule (`archivage.ts`)
   becomes the default planner. Tape requests are shown before the session starts.

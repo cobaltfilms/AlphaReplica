@@ -306,6 +306,7 @@ final class TapeModel: ObservableObject {
         guard let a = writableNow, let catalog, session == nil else { return }
         let chosen = units.filter { a.units.contains($0.name) }
         let s = TapeSession(driver: driver, catalog: catalog)
+        s.holdFullSpeed = settings.fullSpeed
         session = s
         busy = "Writing \(a.tape)"
         sessionProgress = TapeSessionProgress(tape: a.tape, items: chosen.map { .init(name: $0.name, bytes: $0.bytes) },

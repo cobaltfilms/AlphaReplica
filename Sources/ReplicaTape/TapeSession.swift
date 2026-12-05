@@ -42,6 +42,8 @@ public final class TapeSession {
     let journal: Journal?
     public private(set) var engine: CopyEngine?
     private var cancelled = false
+    /// Keep the Mac out of its idle power state while writing (see `FullSpeedHold`).
+    public var holdFullSpeed = true
 
     public init(driver: TapeDriver, catalog: TapeCatalog, journal: Journal? = nil) {
         self.driver = driver; self.catalog = catalog; self.journal = journal
@@ -119,6 +121,9 @@ public final class TapeSession {
         var written: [(unit: Unit, spec: CopyJobSpec, dest: URL)] = []
         var writeOnly = opts
         writeOnly.verification = .sizeOnly
+        let hold = holdFullSpeed ? FullSpeedHold() : nil
+        defer { hold?.stop() }
+        if hold?.start() == true { onEvent(.status("Keeping the Mac at full speed while writing")) }
         for u in units {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
             let dest: URL
@@ -138,6 +143,17 @@ public final class TapeSession {
             } catch {
                 result.failedUnits.append((u.name, "\(error)"))
             }
+        }
+
+        hold?.stop()   // reading back runs at the drive's speed without it
+
+        // The index of what was just written goes to the tape now, while the drive stands at the end of
+        // the data: left to LTFS's timer, it would be written in the middle of the read-back, and the
+        // drive would wind to the end of the data and back for it.
+        if !written.isEmpty && !cancelled {
+            onEvent(.status("Writing the LTFS index"))
+            do { try driver.syncIndex(drive: drive) }
+            catch { onEvent(.status("The index was not written now (\(error)); LTFS writes it later")) }
         }
 
         for (u, spec, dest) in written {

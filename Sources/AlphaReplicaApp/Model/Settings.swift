@@ -143,6 +143,8 @@ struct TapeSettings: Codable, Equatable {
     /// Folders this Mac may archive from. Empty: any folder (as before). When set, a unit
     /// (a Cockpit composition item or a dropped folder) outside them is refused.
     var archiveRoots: [String] = []
+    /// Keep the Mac out of its idle power state while a tape is written (`FullSpeedHold`).
+    var fullSpeed = true
 
     init() {}
     init(from d: Decoder) throws {
@@ -157,6 +159,7 @@ struct TapeSettings: Codable, Equatable {
         cockpitURL = try c.decodeIfPresent(String.self, forKey: .cockpitURL) ?? b.cockpitURL
         exportFolder = try c.decodeIfPresent(String.self, forKey: .exportFolder) ?? b.exportFolder
         archiveRoots = (try? c.decodeIfPresent([String].self, forKey: .archiveRoots)) ?? b.archiveRoots
+        fullSpeed = try c.decodeIfPresent(Bool.self, forKey: .fullSpeed) ?? b.fullSpeed
     }
 }
 

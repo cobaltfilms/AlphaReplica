@@ -207,6 +207,28 @@ final class LegacyAndCanisterTests: XCTestCase {
         XCTAssertTrue(f.problems.isEmpty)
     }
 
+    /// LTFS's own index every 30 minutes, not Canister's 5: each one stops the drive for half a minute.
+    func testMountWritesTheIndexLessOftenThanCanister() {
+        XCTAssertEqual(LTFSDriver.mountArguments(mountPoint: "/m/LTFS_1", drive: "1", readOnly: false),
+                       ["/m/LTFS_1", "-o", "devname=1", "-o", "sync_type=time@30", "-o", "daemon_timeout=600", "-f"])
+        XCTAssertEqual(LTFSDriver.mountArguments(mountPoint: "/m/LTFS_0", drive: "0", readOnly: true),
+                       ["/m/LTFS_0", "-o", "devname=0", "-o", "sync_type=time@30", "-o", "daemon_timeout=600", "-o", "ro", "-f"])
+    }
+
+    func testFullSpeedHoldStartsAndStops() throws {
+        try XCTSkipUnless(FullSpeedHold.isSupported, "no Metal device, or not Apple silicon")
+        let hold = FullSpeedHold()
+        XCTAssertTrue(hold.start())
+        XCTAssertFalse(hold.start(), "one hold at a time")
+        XCTAssertTrue(hold.isRunning)
+        Thread.sleep(forTimeInterval: 0.2)
+        hold.stop()
+        XCTAssertFalse(hold.isRunning)
+        hold.stop()   // twice is harmless
+        XCTAssertTrue(hold.start(), "and it starts again")
+        hold.stop()
+    }
+
     func testFormatRefusals() {
         XCTAssertFalse(TapeFormat(name: "", serial: "261204").problems.isEmpty)
         XCTAssertFalse(TapeFormat(name: "A/B", serial: "261204").problems.isEmpty)
@@ -315,6 +337,43 @@ final class TapeSessionTests: XCTestCase {
         try FileManager.default.createDirectory(at: u.appendingPathComponent("MASTER"), withIntermediateDirectories: true)
         for i in 0..<files { try Data((0..<(50_000 + i)).map { UInt8(truncatingIfNeeded: $0 &* (i + 3)) }).write(to: u.appendingPathComponent("MASTER/reel\(i).mov")) }
         return u
+    }
+
+    /// The index of a session goes to the tape once, when everything is written and before anything is read back.
+    func testSessionWritesTheIndexBeforeReadingBack() throws {
+        final class Recorder: TapeDriver {
+            let inner: FolderTapeDriver
+            var syncs = 0
+            init(_ d: FolderTapeDriver) { inner = d }
+            var name: String { inner.name }
+            func drives() throws -> [TapeDrive] { try inner.drives() }
+            func loadedTape(in drive: String) throws -> String? { try inner.loadedTape(in: drive) }
+            func format(drive: String, _ format: TapeFormat) throws { try inner.format(drive: drive, format) }
+            func mount(drive: String) throws -> URL { try inner.mount(drive: drive) }
+            func unmount(drive: String) throws { try inner.unmount(drive: drive) }
+            func syncIndex(drive: String) throws { syncs += 1 }
+            func preflight() -> [PreflightCheck] { inner.preflight() }
+        }
+        let cat = try TapeCatalog(url: root.appendingPathComponent("tapes.sqlite"))
+        let folder = FolderTapeDriver(library: root.appendingPathComponent("library"))
+        folder.load(nil)
+        let driver = Recorder(folder)
+        let units = [TapeSession.Unit(name: "A", source: try makeFilm("A", files: 2), pathOnTape: "A", bytes: 100_001),
+                     TapeSession.Unit(name: "B", source: try makeFilm("B", files: 2), pathOnTape: "B", bytes: 100_001)]
+        var o = CopyOptions(); o.bufferSize = 1 << 16
+        let lock = NSLock()
+        var log: [String] = []
+        let session = TapeSession(driver: driver, catalog: cat)
+        session.holdFullSpeed = false
+        let r = try session.write(units: units, to: "ARCLTO8_200", drive: "0", generation: 8, formatIfBlank: true, options: o) { e in
+            if case .status(let s) = e { lock.lock(); log.append(s); lock.unlock() }
+        }
+        XCTAssertTrue(r.isComplete, "\(r.failedUnits)")
+        XCTAssertEqual(driver.syncs, 1)
+        let index = try XCTUnwrap(log.firstIndex(of: "Writing the LTFS index"))
+        XCTAssertGreaterThan(index, try XCTUnwrap(log.lastIndex { $0.hasPrefix("Writing B") }))
+        XCTAssertLessThan(index, try XCTUnwrap(log.firstIndex { $0.hasPrefix("Reading back") }))
+        XCTAssertFalse(log.contains { $0.hasPrefix("Keeping the Mac") }, "no hold when the session is told not to")
     }
 
     func testWriteVerifyCatalogueRestore() throws {

@@ -80,6 +80,13 @@ USAGE
       LTFS drives and the preflight checks (ltfs, mkltfs, macFUSE). --loaded also names the tape in
       each free drive: it mounts it read-only (about 30 s per drive) and unmounts it.
 
+  replica tape write <folder>... --tape NAME [--drive N] [--hash LIST] [--catalog PATH] [--no-full-speed]
+      Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
+      in one go, read back from the tape in one pass, sealed. Prints the speed of both passes.
+      Never opens a drive another program holds. --no-full-speed leaves the Mac in its idle power
+      state while writing (to compare: an Apple-silicon Mac feeds a Thunderbolt SAS adapter faster
+      while its GPU works, so a tiny GPU task runs during the write).
+
   replica drive [--json]
       Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
       firmware status against AlphaReplica's catalogue, macFUSE / LTFS / ITDT versions and the latest releases.
@@ -104,7 +111,8 @@ struct Args {
     var options: [String: [String]] = [:]
     var flags: Set<String> = []
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
-                                      "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config"]
+                                      "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
+                                      "--tape", "--drive"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -124,6 +132,16 @@ struct UsageError: Error, CustomStringConvertible { let description: String; ini
 func stderr(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 /// Names from cards and drives, made safe to print (escape sequences shown, not obeyed).
 func t(_ s: String) -> String { TextSafety.terminal(s) }
+
+/// Bytes in the regular files under `url`.
+func folderBytes(_ url: URL) -> UInt64 {
+    var total: UInt64 = 0
+    let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+    while let f = e?.nextObject() as? URL {
+        if let v = try? f.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true { total += UInt64(v.fileSize ?? 0) }
+    }
+    return total
+}
 
 func journal(_ a: Args) throws -> Journal {
     if let p = a.value("--journal") { return try Journal(url: URL(fileURLWithPath: (p as NSString).expandingTildeInPath)) }
@@ -587,6 +605,49 @@ func main() -> Int32 {
                 for dr in drives { if let l = loaded[dr.id] { print("  drive \(t(dr.id)) (\(t(dr.serial))): \(t(l))") } }
             }
             return checks.contains { $0.state == .failed } ? 1 : 0
+
+        case "tape":
+            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write") }
+            let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
+            guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
+            let drive = a.value("--drive") ?? "0"
+            setlinebuf(stdout)   // a session lasts hours: each line shows as it is printed, in a file or a pipe too
+            // A drive another program has mounted (Canister on the archive Mac) is never opened.
+            if let b = LTFSDriver.busy(drive: drive) {
+                print("✗ drive \(t(drive)) is in use by \(t(b.owner)) (\(t(b.mountPoint))); nothing was done")
+                return 1
+            }
+            let catalog = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
+            var opt = CopyOptions()
+            if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
+            opt.incremental = true
+            let units = folders.map { TapeSession.Unit(name: $0.lastPathComponent, source: $0, pathOnTape: $0.lastPathComponent, bytes: folderBytes($0)) }
+            var progress = TapeSessionProgress(tape: tape, items: units.map { .init(name: $0.name, bytes: $0.bytes) })
+            let lock = NSLock()
+            var lastLine = Date()
+            let session = TapeSession(driver: LTFSDriver(), catalog: catalog)
+            session.holdFullSpeed = !a.flags.contains("--no-full-speed")
+            let r = try session
+                .write(units: units, to: tape, drive: drive, generation: nil, formatIfBlank: false, options: opt) { e in
+                    lock.lock(); defer { lock.unlock() }
+                    switch e {
+                    case .status(let line): print(t(line))
+                    case .unit(let name, .progress(let p)):
+                        progress.update(item: name, p)
+                        guard Date().timeIntervalSince(lastLine) >= 10, let rate = progress.rate else { return }
+                        lastLine = Date()
+                        print(String(format: "  %@ %3.0f %%  %.0f MB/s", progress.isReadingBack ? "read back" : "written  ", progress.fraction * 100, rate / 1e6))
+                    case .unit(let name, .warning(let w)): print("! \(t(name)): \(t(w))")
+                    case .unit: break
+                    }
+                }
+            for pass in [false, true] {
+                guard let st = progress.stats(readingBack: pass) else { continue }
+                print(String(format: "%@: %.0f MB/s on average, peak %.0f, standing still %.0f s", pass ? "read back" : "written", st.average / 1e6, st.peak / 1e6, st.stalled))
+            }
+            for u in r.sealedUnits { print("✓ \(t(u)) sealed on \(t(tape))") }
+            for f in r.failedUnits { print("✗ \(t(f.unit)): \(t(f.why))") }
+            return r.isComplete ? 0 : 1
 
         case "drive":
             let hw = TapeHardware.inventory()

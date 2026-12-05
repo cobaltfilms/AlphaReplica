@@ -75,6 +75,7 @@ replica hash clip.mov --hash xxh64,xxh128
 replica copy … --certificate ~/Reports --project "Projet Exemple" --author "A. Dupont" --pictures
 replica copy /Volumes/NAVETTE_03 /Volumes/RAID --incremental   # shuttle: only what is not sealed yet
 replica tapes [--loaded]                                        # LTFS drives + preflight; --loaded names each tape (read-only mount)
+replica tape write /Volumes/RAID/PEX --tape TAPE_001 --drive 0   # archive to the loaded tape: write, read back, seal; prints both speeds
 replica catalog import-canister "<Canister data folder>" --pad 3
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export

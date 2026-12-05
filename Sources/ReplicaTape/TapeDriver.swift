@@ -11,10 +11,13 @@ public protocol TapeDriver: AnyObject {
     func format(drive: String, _ format: TapeFormat) throws
     func mount(drive: String) throws -> URL
     func unmount(drive: String) throws
+    /// Writes the tape's index now (the tape is mounted for writing). A driver that cannot does nothing.
+    func syncIndex(drive: String) throws
     func preflight() -> [PreflightCheck]
 }
 
 public extension TapeDriver {
+    func syncIndex(drive: String) throws {}
     /// The defaults Canister uses (Discovery Channel layout, compression on), on a tape that holds no LTFS volume.
     func format(drive: String, name: String, serial: String) throws {
         try format(drive: drive, TapeFormat(name: name, serial: serial))
@@ -138,7 +141,7 @@ public final class FolderTapeDriver: TapeDriver {
 /// On the archive Mac (checked 2026-12-01): Hedge Canister installs its own LTFS 2.4.8.2 in
 /// `/usr/local/canister/bin` and mounts a tape with
 /// `ltfs <~/Library/Application Support/Canister/.MountIndexData/<id>> -o devname=0 -o volname=<TAPE>
-///  -o sync_type=time@5 -o daemon_timeout=600 -f`; an older LTFS 2.4.6 sits in /Library/Frameworks/LTFS.framework.
+///  -o sync_type=time@5 -o daemon_timeout=600 -f` (AlphaReplica writes the index less often, see `indexMinutes`); an older LTFS 2.4.6 sits in /Library/Frameworks/LTFS.framework.
 /// AlphaReplica prefers Canister's LTFS, mounts under its own Application Support folder (never
 /// /Volumes, which only root may write) and never touches a drive another program has mounted.
 /// Like Canister it runs `ltfs -f` and keeps it running for as long as the tape is mounted; ltfs's
@@ -406,9 +409,7 @@ public final class LTFSDriver: TapeDriver {
 
         let p = Process()
         p.executableURL = ltfs
-        // Canister's options, plus read-only when only the name is needed.
-        p.arguments = [mp.path, "-o", "devname=\(drive)", "-o", "sync_type=time@5", "-o", "daemon_timeout=600"]
-            + (readOnly ? ["-o", "ro"] : []) + ["-f"]
+        p.arguments = Self.mountArguments(mountPoint: mp.path, drive: drive, readOnly: readOnly)
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = fh
         p.standardError = fh
@@ -424,6 +425,29 @@ public final class LTFSDriver: TapeDriver {
         }
         p.terminate()
         throw TapeError("LTFS did not mount drive \(drive) within \(Int(timeout)) s (log: \(log.path)).")
+    }
+
+    /// Minutes between the indexes LTFS writes by itself while a tape is written.
+    /// Each one stops the drive: measured on LTO-8, about half a minute with nothing written. Canister
+    /// and LTFS's default write one every 5 minutes — a tenth of the session lost. A session writes
+    /// its own index when everything is written (`syncIndex`), so this one only bounds what a power
+    /// cut can cost: at most this much writing is redone when the session resumes.
+    public static let indexMinutes = 30
+
+    /// Canister's options, with the index written less often; read-only when only the name is needed.
+    static func mountArguments(mountPoint: String, drive: String, readOnly: Bool) -> [String] {
+        [mountPoint, "-o", "devname=\(drive)", "-o", "sync_type=time@\(indexMinutes)", "-o", "daemon_timeout=600"]
+            + (readOnly ? ["-o", "ro"] : []) + ["-f"]
+    }
+
+    /// Asks LTFS to write its index now (its `ltfs.sync` attribute on the volume's root).
+    public func syncIndex(drive: String) throws {
+        let mp = mountPoint(drive)
+        guard Self.mountState(mp) == false else { throw TapeError("Drive \(drive) is not mounted for writing.") }
+        let one = Array("1".utf8)
+        guard setxattr(mp.path, "ltfs.sync", one, one.count, 0, 0) == 0 else {
+            throw TapeError("LTFS did not write its index: \(String(cString: strerror(errno)))")
+        }
     }
 
     /// Unmounts and waits for ltfs to write its index and exit.
