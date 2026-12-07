@@ -499,7 +499,10 @@ production tape without Paul.
    once, one per drive (speed of each against one alone, from the share and from the local SSD);
    how long `ltfs` takes to answer for an empty drive and for a loaded one; whether LTFS's `eject`
    mount option ejects the tape at unmount on these drives. Decides how much *spread* is worth,
-   how often drives can be looked at, and whether eject goes through LTFS.
+   how often drives can be looked at, and whether eject goes through LTFS. Since 2026-12-08 also the
+   drive probe (TEST UNIT READY): its answer for an empty drive, a cartridge in the mouth and a loaded
+   one, how long it takes, that nothing reloads an ejected cartridge while the app runs with a
+   restore waiting, Reload from the card, and a cartridge taken out and pushed back in.
 1. **Catalogue: two writers, and the review's fixes.** — **done 2026-12-07** (simulated; the
    archive Mac check below remains). As planned, plus: `TapeDriver.tapeInfo(in:)` (name, volume
    UUID, free space in one mount) came forward from step 3, since the plan needs the tape's own free
@@ -871,6 +874,72 @@ production tape without Paul.
      test asserts nothing was formatted. Self-test: a restore from a tape mounted to browse.
    - On the archive Mac, still to see: LTFS's `eject` option (step 0), how long an empty drive takes
      to answer, and a named eject and a restore with one mount each.
+   **Verification review of the two-drive code** (2026-12-08; fixed the same day, simulated and with a
+   fake `ltfs` and a fake drive probe — nothing of it tried on a real drive yet):
+   - A. An eject whose unmount failed no longer leaves the drive marked exclusive: the exclusive
+     window belongs to a token (`ExclusiveClaim`), closed by `releaseExclusive` whatever the count;
+     the mount is given up as a leftover (`LTFSDriver.abandonMount`) and the error says to check the
+     drive.
+   - B. `unmountClaimed` itself refuses a mount another living process's ltfs holds (not only its
+     callers).
+   - C. A job that could not take over a browse mount gives the drive back still mounted to browse,
+     not as free.
+   - D. One name and one tape place per item: two items with the same name (NFC, case ignored), the
+     same tape path, or one inside the other are refused before any drive is touched
+     (`TapeItems`), in `write`, `writeDuplicate`, and when the TAPE list or a plan takes an item
+     already listed or in a job. The bridge v1 report is keyed by item id, names only at the end.
+   - E. A composition (bridge v1) is reported once nothing of it is left to try: no job of it runs
+     or waits and no item that failed is still listed (it may be tried again). The report is kept
+     in `cockpit-compositions.json` beside the catalogue (`CompositionLedger`) and sent until the
+     planner answers 2xx, every 30 s when due, with a pause doubling from 1 min to 30 min, after a
+     restart too; what earlier jobs archived is remembered across restarts. docs/bridge.md § 12.
+   - F and the seal. Right before each seal, in `write` and `writeDuplicate`, the engine asks
+     (`CopyTestHooks.beforeSeal`): the mount watch's failure, else a fresh full `verifyMount`; a reason
+     fails that tape's item without a seal. A watch failure seen after the read-back stops the tape
+     with the watch's own reason.
+   - Restore (Paul, 2026-12-08, « option 2 »). The restore mounts read-only *without* the eject
+     option. Only after a restore verified against the catalogue is the tape ejected (one more
+     mount with `-o ro -o eject` on LTFS; `TapeRestore.ejectIfDue`). A restore that fails or is not
+     verified leaves the tape loaded, unmounted, ready for a retry; `ejectAfterFailedRestore = false`
+     is the only behaviour. A failed restore is not followed by a look (no extra mount).
+   - **Looks never load a cartridge.** An LTO drive leaves an ejected cartridge in its mouth, and
+     LTFS loads such a cartridge back at every mount (`tape_load_tape`: TEST UNIT READY's
+     « initializing command required », then LOAD) — so a look that mounts pulled back in a tape just
+     ejected. `CTapeProbe` + `TapePresence.probeIOKit`: TEST UNIT READY through IOKit (the drives
+     LTFS's IOKit backend lists, in its order: `SCSITaskUserClientDevice`, sequential access),
+     exclusive access only for the command (refused → « not ready », nothing more), retried on a unit
+     attention; answers `empty` (2/3A/xx), `inMouth` (2/04/02), `loaded` (good), `notReady`. It is
+     never asked while a session of ours holds the drive or another program has it mounted
+     (`LTFSDriver.presence`). Every automatic look — the scheduler, `checkDrives`, a waiting job's
+     poll — asks first and mounts only a loaded cartridge (`TapeLook.info(mayLoad: false)`); an
+     eject is confirmed by the probe, never by a mount. Without a probe (it could not be built or
+     finds no such drive) a drive AlphaReplica ejected is not looked at by a mount until the
+     operator acts on it.
+   - **Ejected, and Reload** (Paul, 2026-12-08). The name of a tape AlphaReplica ejected is
+     remembered per drive, with the time, while the probe says « in the mouth » (`EjectedTapes`,
+     `.ejected.json` beside the drive locks, shared by the app and `replica`), and forgotten once it
+     says empty (taken out) or loaded. The card shows « Ejected · NAME — still in the drive » (pill
+     EJECTED) with **Reload**, the only button that loads it, then reads its name; another volume is
+     named and not used. A write or restore asking for exactly the remembered tape (app, CLI, and so
+     a future Cockpit job) loads it back and identifies it as always (`TapeLook.prepareForJob`); a
+     job for any other tape, or a new tape, is refused without loading it; the scheduler offers an
+     ejected drive as where to insert another tape (`Holds.ejected`). CLI: `replica tape load --drive
+     N [--tape NAME] [--force]` (with `--tape`, refused unless NAME is the remembered one or
+     `--force`; always identified after). docs/bridge.md § 4 (`ejected` drive state), § 6, § 7, § 10.
+   - Tests: `TwoDriveVerificationTests` — `ExclusiveClaimVerificationTests` (X1), `HandoverVerificationTests`
+     (H1–H3), `SealCheckVerificationTests` (W1–W3 and the last check before the seal: all four
+     failed on the code before), `SameNameVerificationTests` (N1, N2), `CompositionReportVerificationTests`
+     (C1, resend, restart), `EjectedCartridgeTests` (the probe's answers, looks never load, Reload,
+     removal, jobs for the ejected tape and for another one, R1/R2/R4/R5 for option 2, LTFS with and
+     without a probe). The simulated drive models the mouth (`Slot.ejected`, `pushIn`, `loads`).
+     Self-test: an eject leaves the cartridge in the mouth with Reload offered; a waiting restore
+     never loads it; Reload; a restore asking for the ejected tape loads it, restores, ejects.
+   - **Unverified, to check on the archive Mac (step 0):** the IOKit probe as a whole (it was only
+     run on this Mac, which has no tape drive: it finds none and answers nil); which sense a real
+     LTO-8 drive gives for a cartridge in its mouth (assumed 2/04/02, as LTFS's own code reads it);
+     whether drive N of the probe is LTFS's `devname=N` (same IOKit matching and order); whether
+     taking exclusive access for one command ever disturbs Canister's ltfs on the other drive or on
+     that one before it is mounted; how long the probe takes.
 
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),

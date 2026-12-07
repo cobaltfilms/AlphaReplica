@@ -329,6 +329,7 @@ alone, and the two allow-lists (§ 11).
 |---|---|
 | `empty` | no tape in it |
 | `idle` | a tape is in it (or a blank one: `"tape": { "blank": true }`), nothing uses it |
+| `ejected` | AlphaReplica ejected its tape and the cartridge is still in the drive's mouth, unloaded: `"tape": { "name": "ARCLTO8_117" }` is the name it had (`ejectedAt`: when), absent if it was blank. Nothing loads it again on its own; a job asking for exactly that tape does (§ 10) |
 | `in_use` | an AlphaReplica job uses it: `job`, and `mount` is `ro` or `rw` |
 | `busy` | another program has it mounted: `"owner": "Canister"` (or `another program`), with the tape that program names. AlphaReplica does not open it |
 | `unknown` | not looked at yet, or could not be read: `message` |
@@ -616,10 +617,13 @@ The planner then reads the new catalogue from the export (§ 1) as usual.
 5. **Verifying**: every restored file is read back from the destination and compared with what
    was read from the tape; one that differs is copied again once.
 6. When every file of the job is verified, an ASC MHL generation listing them is written in
-   `<destination>/<folder>/ascmhl/`. The tape is unmounted (ejected when `eject` is true: the
-   restore's own read-only mount carries LTFS's eject option, so the tape comes out at that
-   unmount — one mount for the restore and its eject, not a mount of its own afterwards; the drive
-   is then looked at to say whether it came out).
+   `<destination>/<folder>/ascmhl/`. The tape is unmounted.
+7. **Eject only after success** (Paul, 2026-12-08). With `eject` true, the tape is ejected only
+   when the restore is `done` and verified: one more read-only mount with LTFS's eject option
+   (the restore's own mount never carries it), then the drive is asked — without loading anything,
+   § 10 — whether the cartridge came out. **After a failure, or a restore not verified, the tape
+   stays loaded in the drive** (unmounted), so it can be tried again at once, and the drive is
+   reported `idle` with that tape.
 
 ### Result
 
@@ -662,9 +666,11 @@ eject option, then unmounted: about a minute), so a blank or non-LTFS tape is ej
 The name is read from the tape first (one more read-only mount) unless AlphaReplica's own look
 named it under two minutes ago; on the ejecting mount the name is checked again (LTFS's option
 acts at unmount, so a different volume found there comes out all the same, and the result says so).
-**`done` only when the drive is looked at afterwards and answers empty** (an empty drive answers
-without a mount); a tape still in it is `failed`, with the tape named in `message` (precision of
-2026-12-07, after the review of the two-drive code: an eject returning is not a tape out).
+**`done` only when the drive, asked afterwards, says the cartridge is out of the reading
+position** — in its mouth or taken out — **asked without a mount** (TEST UNIT READY, § 10: a mount
+would load an ejected cartridge back in); a tape still loaded is `failed`, with the tape named in
+`message`. After `done` the drive is reported `ejected` with that tape's name until the cartridge is
+taken out (precision of 2026-12-07 and 2026-12-08: an eject returning is not a tape out).
 A planner should give an eject a short `expires`. A planner offers an eject only when both hold:
 the agent's last `sync` is under 120 s old (the age a restore asks for too, § 6), and that `sync`
 reports the drive `idle` with that tape in it.
@@ -775,8 +781,13 @@ drive runs one job at a time.
 For each tape a job needs, in this order:
 
 1. The tape is **already in an available drive**: it is used there. Available drives whose content
-   is not known yet are looked at before going further (the tape may be in one of them).
-2. An available drive is **empty**: `waiting_for_tape`, `action: "insert"`, with that drive.
+   is not known yet are looked at before going further (the tape may be in one of them). A drive
+   reported `ejected` **with that very tape** counts: the job loads the cartridge back from the
+   drive's mouth and identifies it as always (another volume found there is refused). A planner may
+   therefore ask for a tape sitting ejected in a drive.
+2. An available drive is **empty**, or holds an ejected cartridge of another tape: `waiting_for_tape`,
+   `action: "insert"`, with that drive. A job for another tape (or a new one) never loads an ejected
+   cartridge: the operator takes it out and inserts the tape asked for.
 3. An available drive **holds another tape**: `action: "replace"`, with `holds` and `canEject`.
    AlphaReplica does not eject it on its own; the planner may offer an eject job (§ 7).
 4. No drive is available: `waiting_for_drive`, with who holds each one.
@@ -791,6 +802,14 @@ For each tape a job needs, in this order:
 - **The tape decides what runs.** When two jobs wait, the drive goes to the one whose tape turns
   up; jobs for the same tape run in the order they were created, and the tape stays mounted
   between two restores.
+- **Looks never load a cartridge** (2026-12-08). An LTO drive leaves an ejected cartridge in its
+  mouth, and every LTFS mount loads such a cartridge back. So every automatic look first asks the
+  drive with TEST UNIT READY through IOKit — empty, cartridge in the mouth, loaded — which loads
+  nothing, and mounts (to read a name) only a loaded cartridge. It is not sent to a drive an
+  AlphaReplica job uses or another program has mounted. Only an operator's action loads an ejected
+  cartridge (Reload on the drive's card, `replica tape load`), or a job asking for that very tape.
+  Where the drive cannot be asked, a drive AlphaReplica ejected is not looked at until the operator
+  acts on it.
 - **Seeing a tape arrive.** Reading a tape's name means mounting it, which takes the drive tens of
   seconds. So while a job waits, AlphaReplica looks at its **empty** available drives every 15
   seconds (nothing is mounted to find a drive empty), and at a drive believed to hold another tape only when
@@ -808,9 +827,9 @@ For each tape a job needs, in this order:
 
 **Each mount may write.** Every mount of a tape, read-only or not, is a chance for LTFS to write an
 index (below), and takes the drive tens of seconds: AlphaReplica mounts no more than it must. A
-restore that ejects mounts once (LTFS's eject option on its read-only mount); an eject mounts once
+restore mounts once, and once more to eject after a verified success (§ 6); an eject mounts once
 when a look named the tape under two minutes ago (else once more to read the name); reading a
-name is one mount; finding a drive empty is none.
+name is one mount; finding a drive empty, or a cartridge in its mouth, is none.
 
 **What "read-only" means here.** Restores (§ 6), indexes (§ 7b), ejects (§ 7) and the look that
 reads a tape's name mount it with LTFS's `-o ro`: AlphaReplica writes no file on it. LTFS itself
@@ -970,3 +989,8 @@ planner and AlphaReplica need not be updated the same day.
   yet. Still to check on real drives
   before it is fixed: LTFS's eject option, how long an empty and a loaded drive take to answer,
   and two drives writing at once (`SPEC.md` § 3.8, step 0).
+- 2026-12-08 (`SPEC.md` § 3.8, verification review), implemented on AlphaReplica's side, simulated:
+  a restore ejects only after a verified success (§ 6), the drive probe and « looks never load a
+  cartridge » (§ 10), the `ejected` drive state and a job reloading the tape it asks for (§ 4,
+  § 10), v1 reports sent until accepted (§ 12). The drive probe is not tried on a real drive yet;
+  the `ejected` state goes out with the version 2 client (step 8).

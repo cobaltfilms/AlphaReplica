@@ -58,8 +58,8 @@ public extension TapeError {
 /// A look at a drive: what it holds, by its name when a cartridge is loaded.
 public enum TapeLook {
     /// The tape in `drive` (nil: blank or not LTFS), as `TapeDriver.tapeInfo`, but a cartridge in
-    /// the drive's mouth is loaded only when `mayLoad` — an action of the operator on that drive (Check
-    /// on its card, Mount, Reload, a job asking for that very tape). The drive is asked first without
+    /// the drive's mouth is loaded only when `mayLoad` — Reload (the card's, `replica tape load`); a
+    /// job asking for that very tape goes through `prepareForJob`; Check never loads. The drive is asked first without
     /// loading (`presence`): empty throws `noTape` and in the mouth `inMouth`, both without a mount;
     /// not ready throws without a mount unless `mayLoad`. A driver that cannot ask (`presence` nil)
     /// is looked at as before (a mount), except a drive `knownEjected` (AlphaReplica ejected its
