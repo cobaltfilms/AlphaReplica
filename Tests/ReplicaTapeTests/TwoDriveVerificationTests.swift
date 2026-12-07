@@ -211,3 +211,87 @@ final class SameNameVerificationTests: ReviewCase {
         XCTAssertEqual(TapeItems.conflicts(in: list + [u("Other", "Projets/Scène")]).count, 1)
     }
 }
+
+final class CompositionReportVerificationTests: ReviewCase {
+    typealias Outcome = CockpitBridge.Archived.JobOutcome
+    typealias Item = CompositionLedger.Item
+    let comp = CockpitBridge.Composition(id: "41", name: "Composition #41", author: nil, created: Date(timeIntervalSince1970: 1_796_055_600), generation: 8, tape: nil,
+                                         items: [.init(name: "PEX", path: "/RAID/PEX", bytes: 10, pathOnTape: nil),
+                                                 .init(name: "Court", path: "/RAID/Court", bytes: 10, pathOnTape: nil)])
+    let items = [Item(id: "/RAID/PEX\u{1}PEX", name: "PEX"), Item(id: "/RAID/Court\u{1}Court", name: "Court")]
+    var ledgerURL: URL { root.appendingPathComponent("Application Support/cockpit-compositions.json") }
+
+    /// C1 (finding D). Two items of one name, one sealed and one failed: by id, the failed one is
+    /// reported (by name it vanished: "names are the identity").
+    func testC1_TwoItemsOfOneNameAreToldApartById() {
+        let two = [Item(id: "a", name: "MASTER"), Item(id: "b", name: "MASTER")]
+        let r = CockpitBridge.Archived.report(items: two, finished: [Outcome(tapes: ["T1"], sealed: [["a"]], items: ["a", "b"], duplicate: false)], active: 0, pending: [])
+        XCTAssertEqual(r, .init(tapes: [.init(tape: "T1", items: ["MASTER"])], failed: ["MASTER"]))
+    }
+
+    /// Finding E (1). A failed item still in the operator's list may be tried again: no report yet.
+    /// Retried and sealed, the composition is reported once, whole; removed from the list instead,
+    /// it is reported failed.
+    func testAFailedItemStillListedHoldsTheReport() {
+        let l = CompositionLedger(url: nil)
+        l.begin(comp, items: items)
+        l.jobEnded("41", Outcome(tapes: ["A"], sealed: [[items[0].id]], items: items.map(\.id), duplicate: false))
+        XCTAssertNil(l.reportIfDue("41", active: 0, listed: [items[1].id]), "Court failed and is still listed: it may be tried again")
+        l.jobEnded("41", Outcome(tapes: ["B"], sealed: [[items[1].id]], items: [items[1].id], duplicate: false))
+        XCTAssertEqual(l.reportIfDue("41", active: 0, listed: [items[1].id]),
+                       .init(tapes: [.init(tape: "A", items: ["PEX"]), .init(tape: "B", items: ["Court"])], failed: []))
+        XCTAssertNil(l.reportIfDue("41", active: 0, listed: []), "reported once")
+
+        let other = CompositionLedger(url: nil)
+        other.begin(comp, items: items)
+        other.jobEnded("41", Outcome(tapes: ["A"], sealed: [[items[0].id]], items: items.map(\.id), duplicate: false))
+        XCTAssertNil(other.reportIfDue("41", active: 1, listed: []), "a job of it still runs")
+        XCTAssertEqual(other.reportIfDue("41", active: 0, listed: [])?.failed, ["Court"], "removed from the list: reported failed")
+    }
+
+    /// Finding E (2). A report is kept until the planner answers 2xx, then sent again after a pause
+    /// that grows; after a restart too.
+    func testAReportIsKeptUntilThePlannerTakesIt() {
+        let l = CompositionLedger(url: ledgerURL)
+        l.begin(comp, items: items)
+        l.jobEnded("41", Outcome(tapes: ["A"], sealed: [items.map(\.id)], items: items.map(\.id), duplicate: false))
+        let now = Date()
+        XCTAssertNotNil(l.reportIfDue("41", active: 0, listed: [], now: now))
+        XCTAssertEqual(l.due(now: now).map(\.id), ["41"])
+        l.failed("41", "Cockpit answered 502", now: now)
+        XCTAssertTrue(l.due(now: now).isEmpty)
+        XCTAssertEqual(l.due(now: now.addingTimeInterval(61)).map(\.id), ["41"])
+        l.failed("41", "offline", now: now)
+        XCTAssertTrue(l.due(now: now.addingTimeInterval(61)).isEmpty, "the pause doubles")
+        let after = CompositionLedger(url: ledgerURL)   // a restart
+        XCTAssertEqual(after.pending.map(\.id), ["41"])
+        XCTAssertEqual(after.pending.first?.report.tapes.first?.items, ["PEX", "Court"])
+        after.sent("41")
+        XCTAssertTrue(CompositionLedger(url: ledgerURL).pending.isEmpty)
+    }
+
+    /// Finding E (3). After a restart, what earlier jobs archived is remembered: the composition used
+    /// again reports PEX on its tape, not failed.
+    func testARestartRemembersWhatWasArchived() {
+        let l = CompositionLedger(url: ledgerURL)
+        l.begin(comp, items: items)
+        l.jobEnded("41", Outcome(tapes: ["A"], sealed: [[items[0].id]], items: items.map(\.id), duplicate: false))
+        XCTAssertNil(l.reportIfDue("41", active: 0, listed: [items[1].id]))
+        let after = CompositionLedger(url: ledgerURL)
+        after.begin(comp, items: items)
+        XCTAssertEqual(after.track("41")?.archived, [items[0].id], "the app plans only Court again")
+        after.jobEnded("41", Outcome(tapes: ["B"], sealed: [[items[1].id]], items: [items[1].id], duplicate: false))
+        XCTAssertEqual(after.reportIfDue("41", active: 0, listed: [items[1].id])?.failed, [])
+    }
+
+    /// A record that cannot be read is set aside, never overwritten.
+    func testAnUnreadableRecordIsSetAside() throws {
+        try FileManager.default.createDirectory(at: ledgerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: ledgerURL)
+        let l = CompositionLedger(url: ledgerURL)
+        XCTAssertNotNil(l.problem)
+        let aside = try FileManager.default.contentsOfDirectory(atPath: ledgerURL.deletingLastPathComponent().path).filter { $0.contains("unreadable") }
+        XCTAssertEqual(aside.count, 1)
+        XCTAssertEqual(try String(contentsOf: ledgerURL.deletingLastPathComponent().appendingPathComponent(aside[0]), encoding: .utf8), "not json")
+    }
+}

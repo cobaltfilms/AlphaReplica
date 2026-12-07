@@ -43,20 +43,25 @@ final class TapeModel: ObservableObject {
     @Published var query = ""
     @Published var results: [TapeCatalog.FileRow] = []
     @Published var selected: Set<String> = []          // "tape\u{1}path"
-    @Published var units: [TapeSession.Unit] = []
+    /// The items to archive. An item of a composition leaving the list (removed by hand, or the list
+    /// replaced) may make that composition's report due.
+    @Published var units: [TapeSession.Unit] = [] {
+        didSet {
+            let removed = Set(oldValue.map(Self.unitKey)).subtracting(units.map(Self.unitKey))
+            guard !removed.isEmpty else { return }
+            for t in ledger.tracks where !t.reported && !t.ids.isDisjoint(with: removed) { reportCompositionIfDone(t.composition.id) }
+        }
+    }
     @Published var compositions: [CockpitBridge.Composition] = []
     /// The composition the list was planned from (cleared once it is reported to Cockpit).
     @Published var fromComposition: CockpitBridge.Composition?
-    /// Per composition used: its items, and what each of its finished jobs sealed, until it is
-    /// reported (version 1, docs/bridge.md § 12: once, when nothing more of it can happen).
-    private var compositionTracks: [String: CompositionTrack] = [:]
-    private struct CompositionTrack {
-        var composition: CockpitBridge.Composition
-        /// Its items as planned (`unitKey`): a folder dropped by hand beside them is not one.
-        var keys: Set<String>
-        var outcomes: [CockpitBridge.Archived.JobOutcome] = []
-        var reported = false
-    }
+    /// Per composition used: its items, what each of its finished jobs archived, its report until
+    /// Cockpit accepted it (version 1, docs/bridge.md § 12). Kept beside the catalogue, so a restart
+    /// neither forgets a report nor calls earlier-archived items failed.
+    let ledger: CompositionLedger
+    /// Sends the reports Cockpit has not accepted yet, while there are any.
+    private var reportTimer: Timer?
+    private var sending: Set<String> = []
     /// An item's identity in a composition: where it is read from and where it lands on the tape.
     static func unitKey(_ u: TapeSession.Unit) -> String { u.source.standardizedFileURL.path + "\u{1}" + u.pathOnTape }
     /// Names of tapes the catalogue records as erased (under another name): never proposed again.
@@ -95,6 +100,7 @@ final class TapeModel: ObservableObject {
     init(app: OffloadModel, catalogURL: URL = TapeCatalog.defaultURL, openCatalogueNow: Bool = false) {
         self.app = app
         self.realCatalogURL = catalogURL
+        self.ledger = CompositionLedger(url: catalogURL.deletingLastPathComponent().appendingPathComponent("cockpit-compositions.json"))
         self.driver = Self.makeDriver(app.settings.tape)
         if let f = driver as? FolderTapeDriver { setDriveList((try? f.drives()) ?? []) }
         if openCatalogueNow {
@@ -103,6 +109,8 @@ final class TapeModel: ObservableObject {
         } else {
             openCatalogue()
         }
+        if let p = ledger.problem { say(p, .warning) }
+        if !ledger.pending.isEmpty { sendPendingReports() }
     }
 
     /// Opens the catalogue away from the main thread (a catalogue of an earlier version gets its new
@@ -697,15 +705,16 @@ final class TapeModel: ObservableObject {
             for p in problems { say("✗ \(p)", .error) }
             return
         }
+        ledger.begin(c, items: planned.map { .init(id: Self.unitKey($0), name: $0.name) })
+        // Items an earlier session of this composition archived are not written again.
+        let archived = ledger.track(c.id)?.archived ?? []
+        let done = planned.filter { archived.contains(Self.unitKey($0)) }
         fromComposition = c
-        units = planned
-        var track = compositionTracks[c.id] ?? CompositionTrack(composition: c, keys: [])
-        track.composition = c
-        track.keys = Set(planned.map(Self.unitKey))
-        track.reported = false
-        compositionTracks[c.id] = track
+        units = planned.filter { !archived.contains(Self.unitKey($0)) }
         say("Composition “\(c.name)”\(c.author.map { " by \($0)" } ?? ""): \(c.items.count) items, \(ByteCount.format(c.bytes))")
-        for u in planned { say("  \(u.source.path) → tape:/\(u.pathOnTape)") }
+        for u in units { say("  \(u.source.path) → tape:/\(u.pathOnTape)") }
+        for u in done { say("  \(u.name): archived already by an earlier session, not written again") }
+        if units.isEmpty { reportCompositionIfDone(c.id) }
     }
 
     /// The next new tape name: after every number the catalogue, the drives and the jobs know.
@@ -875,7 +884,7 @@ final class TapeModel: ObservableObject {
                           isNew: s.isNew, phase: s.isReady ? .preparing : .waiting(s.missing.joined(separator: " · ")),
                           alreadyUsed: s.tapes.map { t in tapes.first { $0.name == t }?.used ?? 0 })
         // Only a job that writes items of the composition reports to it (not one of folders dropped by hand).
-        if let c = fromComposition, let keys = compositionTracks[c.id]?.keys, items.contains(where: { keys.contains(Self.unitKey($0)) }) {
+        if let c = fromComposition, let ids = ledger.track(c.id)?.ids, items.contains(where: { ids.contains(Self.unitKey($0)) }) {
             job.composition = c
         }
         jobs.insert(job, at: 0)
@@ -926,8 +935,10 @@ final class TapeModel: ObservableObject {
             defer { for b in handed { drv.release(drive: b) } }
             do { for b in browse { try drv.takeOverBrowseMount(drive: b); handed.append(b) } }
             catch {
-                let e = error
-                await MainActor.run { self.finished(job, .failure(TapeError("The tape mounted to browse could not be unmounted for the session: \(e)"))) }
+                // The browse mounts not handed over are still there, still this AlphaReplica's: their
+                // cards keep them (Unmount), and they are browse mounts again.
+                let e = error, kept = Set(browse).subtracting(handed)
+                await MainActor.run { self.finished(job, .failure(TapeError("The tape mounted to browse could not be unmounted for the session: \(e)")), keptMounts: kept) }
                 return
             }
             if !browse.isEmpty { await MainActor.run { for b in browse { self.driveStates[b]?.mount = nil } } }
@@ -977,12 +988,19 @@ final class TapeModel: ObservableObject {
         }
     }
 
-    private func finished(_ job: TapeJob, _ r: Result<[TapeSession.Result], Error>) {
+    /// `keptMounts`: drives whose browse mount the job could not take over (finding C): they keep
+    /// their mount, what they hold, and their use as a browse mount.
+    private func finished(_ job: TapeJob, _ r: Result<[TapeSession.Result], Error>, keptMounts: Set<String> = []) {
         job.session = nil
         job.finished = Date()
         for i in job.tapes.indices { job.progress[i].tick() }
         for (i, d) in job.drives.enumerated() {
             driveStates[d]?.activity = nil
+            if keptMounts.contains(d) {
+                scheduler.giveBack(d, holds: driveStates[d]?.holds)
+                try? scheduler.take(d, for: "mount")
+                continue
+            }
             driveStates[d]?.mount = nil
             driveStates[d]?.info = nil   // its free space changed: the catalogue tells until the next look
             // The drive holds the job's tape only when its session ended with that tape identified and
@@ -1022,8 +1040,11 @@ final class TapeModel: ObservableObject {
                 job.phase = .partial("\(all.count) of \(n) archived")
                 say("\(prefix(job)): \(all.count) of \(n) archived\(job.kind == .duplicate ? " on both tapes" : "")", .error)
             }
-            // A film leaves the list once archived (a duplicate's: sealed on both tapes).
-            units.removeAll { all.contains($0.name) }
+            // A film leaves the list once archived (a duplicate's: sealed on both tapes). Names are
+            // unique in a job (`TapeItems`): the job's own items are the ones that leave.
+            let archivedKeys = Set(job.items.filter { all.contains($0.name) }.map(Self.unitKey))
+            if let c = job.composition { compositionJobEnded(job, c) }
+            units.removeAll { archivedKeys.contains(Self.unitKey($0)) }
             reloadTapes()
             export()
             for (i, t) in job.tapes.enumerated() where !job.sealed[i].isEmpty { writeLabel(t) }
@@ -1031,7 +1052,7 @@ final class TapeModel: ObservableObject {
                           body: "\(all.count) of \(n) items archived\(job.kind == .duplicate ? " on both tapes" : "").", failure: all.count != n,
                           settings: app.settings.notifications)
         }
-        if let c = job.composition { compositionJobEnded(job, c) }
+        if case .failure = r, let c = job.composition { compositionJobEnded(job, c) }
         stopTickerIfIdle()
         tryStartWaiting()
     }
@@ -1232,35 +1253,64 @@ final class TapeModel: ObservableObject {
 
     // MARK: Cockpit (version 1)
 
-    /// A job of composition `c` is over: what it sealed is kept, and the composition is reported
-    /// once nothing more of it can happen.
+    /// A job of composition `c` is over: what it sealed is kept (by item id), and the composition is
+    /// reported once nothing more of it can happen.
     private func compositionJobEnded(_ job: TapeJob, _ c: CockpitBridge.Composition) {
-        guard var track = compositionTracks[c.id] else { return }
-        let mine = job.items.filter { track.keys.contains(Self.unitKey($0)) }.map(\.name)
-        track.outcomes.append(.init(tapes: job.tapes, sealed: job.sealed.map { $0.filter(mine.contains) }, items: mine,
+        guard let ids = ledger.track(c.id)?.ids else { return }
+        let mine = job.items.filter { ids.contains(Self.unitKey($0)) }
+        let key = Dictionary(mine.map { ($0.name, Self.unitKey($0)) }, uniquingKeysWith: { a, _ in a })
+        ledger.jobEnded(c.id, .init(tapes: job.tapes, sealed: job.sealed.map { $0.compactMap { key[$0] } }, items: mine.map(Self.unitKey),
                                     duplicate: job.kind == .duplicate))
-        compositionTracks[c.id] = track
         reportCompositionIfDone(c.id)
+        if let t = ledger.track(c.id), !t.reported, !jobs.contains(where: { $0.phase.isActive && $0.composition?.id == c.id }) {
+            let left = units.filter { t.ids.contains(Self.unitKey($0)) && !t.archived.contains(Self.unitKey($0)) }.map(\.name)
+            if !left.isEmpty {
+                say("Composition “\(c.name)”: \(left.joined(separator: ", ")) not archived yet, still in the list. Write \(left.count == 1 ? "it" : "them") again, or remove \(left.count == 1 ? "it" : "them") from the list: Cockpit is told once nothing of the composition is left to try.", .warning)
+            }
+        }
     }
 
     /// Reports a composition to Cockpit (docs/bridge.md § 12) once no job of it is running or waiting
-    /// and every item still listed has been tried: per tape, what all its jobs sealed there; `failed`,
-    /// what none archived. Once: `fromComposition` is then cleared, if it is still that composition.
+    /// and none of its items not archived is still in the list (one the operator keeps there may be
+    /// tried again: version 1 takes one report per composition). Per tape, what all its jobs sealed
+    /// there; `failed`, what none archived. `fromComposition` is then cleared, if it is still that
+    /// composition; the report is sent until Cockpit accepts it (`sendPendingReports`).
     func reportCompositionIfDone(_ id: String) {
-        guard var track = compositionTracks[id], !track.reported else { return }
+        guard cockpit != nil else { return }
         let active = jobs.filter { $0.phase.isActive && $0.composition?.id == id }.count
-        let names = track.composition.items.map(\.name)
-        let tried = Set(track.outcomes.flatMap(\.items))
-        let listed = Set(units.filter { track.keys.contains(Self.unitKey($0)) }.map(\.name))
-        let pending = Set(names).subtracting(tried).intersection(listed)
-        guard let report = CockpitBridge.Archived.report(items: names, finished: track.outcomes, active: active, pending: pending),
-              let bridge = cockpit else { return }
-        track.reported = true
-        compositionTracks[id] = track
+        guard let report = ledger.reportIfDue(id, active: active, listed: Set(units.map(Self.unitKey))) else { return }
         if fromComposition?.id == id { fromComposition = nil }
-        Task {
-            do { try await bridge.reportArchived(id, report); say("Cockpit told: composition \(id) archived (\(report.tapes.map(\.tape).joined(separator: ", "))\(report.failed.isEmpty ? "" : "; \(report.failed.count) not archived"))") }
-            catch { say("Could not report to Cockpit: \(error)", .warning) }
+        say("Cockpit: composition \(id) is over (\(report.tapes.map(\.tape).joined(separator: ", "))\(report.failed.isEmpty ? "" : "; \(report.failed.count) not archived: \(report.failed.joined(separator: ", "))")); reporting it")
+        sendPendingReports()
+    }
+
+    /// Sends every report Cockpit has not accepted yet whose time has come; one that fails is sent
+    /// again later (a minute, then twice as long each time, up to half an hour), after a restart too.
+    func sendPendingReports() {
+        guard let bridge = cockpit else { return }
+        for p in ledger.due() where !sending.contains(p.id) {
+            sending.insert(p.id)
+            Task {
+                do {
+                    try await bridge.reportArchived(p.id, p.report)
+                    ledger.sent(p.id)
+                    say("Cockpit told: composition \(p.id) archived (\(p.report.tapes.map(\.tape).joined(separator: ", "))\(p.report.failed.isEmpty ? "" : "; \(p.report.failed.count) not archived"))\(p.attempts > 0 ? " after \(p.attempts + 1) tries" : "")")
+                } catch {
+                    ledger.failed(p.id, "\(error)")
+                    if p.attempts == 0 { say("Could not report composition \(p.id) to Cockpit (\(error)): it is sent again until Cockpit takes it.", .warning) }
+                }
+                sending.remove(p.id)
+                ensureReportTimer()
+            }
+        }
+        ensureReportTimer()
+    }
+
+    private func ensureReportTimer() {
+        if ledger.pending.isEmpty { reportTimer?.invalidate(); reportTimer = nil; return }
+        guard reportTimer == nil else { return }
+        reportTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sendPendingReports() }
         }
     }
 

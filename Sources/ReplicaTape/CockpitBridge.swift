@@ -44,8 +44,9 @@ public struct CockpitBridge: Sendable {
         public var failed: [String]
         public init(tapes: [TapeUnits], failed: [String]) { self.tapes = tapes; self.failed = failed }
 
-        /// One finished job of a composition, as the report needs it.
-        public struct JobOutcome: Equatable, Sendable {
+        /// One finished job of a composition, as the report needs it. Items are named by their id
+        /// (`CompositionLedger.Item.id`: unique in the composition), not by their name.
+        public struct JobOutcome: Codable, Equatable, Sendable {
             public var tapes: [String]
             /// Per tape (same order), the composition's items sealed there.
             public var sealed: [[String]]
@@ -64,15 +65,17 @@ public struct CockpitBridge: Sendable {
             }
         }
 
-        /// The report of a composition (`items`, in its order) once nothing more of it can happen:
-        /// nil while a job of it is still running or waiting (`active`), or while an item no job has
-        /// tried yet may still be started (`pending`). A composition written in Spread is two jobs,
-        /// one in One drive mode may be several: the report gathers what each sealed, per tape (a
-        /// tape written by two jobs listed once). `failed`: the items archived by no job (sealed
-        /// nowhere; for a duplicate, not sealed on both of its tapes).
-        public static func report(items: [String], finished: [JobOutcome], active: Int, pending: Set<String>) -> Archived? {
+        /// The report of a composition (`items`, in its order: id and name) once nothing more of it
+        /// can happen: nil while a job of it is still running or waiting (`active`), or while an item
+        /// not archived yet may still be written in this session (`pending`: ids the operator still
+        /// has in the list — never tried, or failed and kept to try again). A composition written in
+        /// Spread is two jobs, one in One drive mode may be several: the report gathers what each
+        /// sealed, per tape (a tape written by two jobs listed once). `failed`: the items archived by
+        /// no job (sealed nowhere; for a duplicate, not sealed on both of its tapes). Names are what
+        /// version 1 carries; ids keep two items apart until then.
+        public static func report(items: [CompositionLedger.Item], finished: [JobOutcome], active: Int, pending: Set<String>) -> Archived? {
             guard active == 0, pending.isEmpty, !finished.isEmpty else { return nil }
-            let wanted = Set(items)
+            let wanted = Set(items.map(\.id))
             var order: [String] = []
             var perTape: [String: Set<String>] = [:]
             for j in finished {
@@ -84,10 +87,15 @@ public struct CockpitBridge: Sendable {
             }
             let archived = finished.reduce(into: Set<String>()) { $0.formUnion($1.archived) }
             return Archived(tapes: order.compactMap { t in
-                                let on = items.filter { perTape[t]!.contains($0) }
+                                let on = items.filter { perTape[t]!.contains($0.id) }.map(\.name)
                                 return on.isEmpty ? nil : TapeUnits(tape: t, items: on)
                             },
-                            failed: items.filter { !archived.contains($0) })
+                            failed: items.filter { !archived.contains($0.id) }.map(\.name))
+        }
+
+        /// As above, for items whose names are their ids.
+        public static func report(items: [String], finished: [JobOutcome], active: Int, pending: Set<String>) -> Archived? {
+            report(items: items.map { CompositionLedger.Item(id: $0, name: $0) }, finished: finished, active: active, pending: pending)
         }
     }
 
@@ -135,7 +143,8 @@ public struct CockpitBridge: Sendable {
         return try Self.decodeCompositions(data)
     }
 
-    /// POST /api/replica/compositions/<id>/archived — what ended up on which tape.
+    /// POST /api/replica/compositions/<id>/archived — what ended up on which tape. Throws unless the
+    /// planner answers 2xx (the report is then kept and sent again: `CompositionLedger`).
     public func reportArchived(_ id: String, _ a: Archived) async throws {
         let body = try JSONEncoder().encode(a)
         let (data, resp) = try await URLSession.shared.data(for: request("api/replica/compositions/\(id)/archived", method: "POST", body: body))

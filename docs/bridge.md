@@ -907,7 +907,20 @@ Compositions ready to be written.
 
 ### `POST {base}/api/replica/compositions/{id}/archived`
 
-Sent once the session ends.
+Sent **once per composition**, when nothing more of it can happen in AlphaReplica: no job of it
+runs or waits, and every item not archived has left the operator's list (removed by hand, or the
+list replaced by another composition). An item that failed and is still listed may be written
+again, so it holds the report: version 1 takes one report per composition (it closes it). A
+composition written in several jobs (Spread, or one tape after another) is one report, with each
+tape's items. `failed` lists the items no job archived (for a duplicate: not sealed on both tapes).
+
+AlphaReplica keeps the report until the planner answers 2xx, and sends it again after a pause that
+doubles from a minute up to half an hour, after a restart too. What each job of a composition
+archived is kept on disk (`cockpit-compositions.json` beside the catalogue), so a composition used
+again after a restart writes only what is not archived yet and reports the earlier items as
+archived, not failed. Item names are unique within a composition (and within the operator's list):
+a composition with two items of one name, or whose tape paths are the same or one inside the
+other, is refused whole.
 
 ```json
 { "tapes": [ { "tape": "ARCLTO8_117", "items": ["Projet Exemple", "Second Projet"] } ],
