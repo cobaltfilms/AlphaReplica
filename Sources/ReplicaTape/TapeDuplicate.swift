@@ -53,6 +53,7 @@ extension TapeSession {
         for t in targets where !TapeName.isSafe(t.tape) {
             throw TapeError("“\(TapeName.safeFileName(t.tape))” cannot be used as a tape name (no /, \\, :, control characters or leading dot).")
         }
+        if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written on either tape.") }
         var refused: [(unit: String, why: String)] = []
         var units = units
         units.removeAll { u in

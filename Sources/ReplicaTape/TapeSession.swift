@@ -80,6 +80,7 @@ public final class TapeSession {
                       options: CopyOptions, allowedSourceRoots: [String] = [],
                       onEvent: @escaping (Event) -> Void = { _ in }) throws -> Result {
         guard TapeName.isSafe(tape) else { throw TapeError("“\(TapeName.safeFileName(tape))” cannot be used as a tape name (no /, \\, :, control characters or leading dot).") }
+        if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written.") }
         var refused: [(unit: String, why: String)] = []
         var units = units
         units.removeAll { u in

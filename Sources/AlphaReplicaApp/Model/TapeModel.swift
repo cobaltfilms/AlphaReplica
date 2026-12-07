@@ -661,7 +661,9 @@ final class TapeModel: ObservableObject {
             say("\(url.path) is outside the folders this Mac archives from (TAPE › Settings › Archive only from).", .error)
             return
         }
-        units.append(TapeSession.Unit(name: name, source: url, pathOnTape: name, bytes: 0))
+        let unit = TapeSession.Unit(name: name, source: url, pathOnTape: name, bytes: 0)
+        if let why = TapeItems.conflict(unit, with: itemsInUse) { say("\(url.path) was not added: \(why)", .error); return }
+        units.append(unit)
         Task.detached(priority: .utility) {
             let size = OffloadModel.folderSize(url)
             await MainActor.run { if let i = self.units.firstIndex(where: { $0.source == url }) { self.units[i].bytes = size } }
@@ -681,7 +683,11 @@ final class TapeModel: ObservableObject {
                 guard TapePath.isAllowed(source: source, roots: settings.archiveRoots) else {
                     throw TapePath.Refusal("\(source.path) is outside the folders this Mac archives from")
                 }
-                planned.append(TapeSession.Unit(name: item.name, source: source, pathOnTape: onTape, bytes: item.bytes))
+                let unit = TapeSession.Unit(name: item.name, source: source, pathOnTape: onTape, bytes: item.bytes)
+                // The list is replaced by the composition's items: each is checked against the ones
+                // before it and against the items of jobs still running or waiting.
+                if let why = TapeItems.conflict(unit, with: planned + itemsInActiveJobs) { throw TapePath.Refusal(why) }
+                planned.append(unit)
             } catch {
                 problems.append("\(item.name): \(error)")
             }
@@ -711,6 +717,16 @@ final class TapeModel: ObservableObject {
         let next = (used.max() ?? 0) + 1 + n
         let digits = max(settings.padDigits, 1)
         return prefix + String(format: "%0\(digits)d", next)
+    }
+
+    /// Items of running or waiting write jobs (a list replaced by a composition may no longer hold them).
+    var itemsInActiveJobs: [TapeSession.Unit] {
+        jobs.filter { $0.phase.isActive && $0.kind != .restore }.flatMap(\.items)
+    }
+    /// What a new item is checked against (names and tape paths, `TapeItems`): the list, and the
+    /// items of jobs still running or waiting.
+    var itemsInUse: [TapeSession.Unit] {
+        units + itemsInActiveJobs.filter { j in !units.contains { $0.source == j.source && $0.pathOnTape == j.pathOnTape } }
     }
 
     /// Films a running or waiting job already has: not planned again.

@@ -93,3 +93,37 @@ public enum TapePath {
         String(String.UnicodeScalarView(s.unicodeScalars.flatMap { isControl($0) ? Array("\\u{\(String($0.value, radix: 16))}".unicodeScalars) : [$0] }))
     }
 }
+
+/// An item's name is its identity (in the TAPE list, a session's result, a composition's report),
+/// and its tape path is where it lands: two items of one name, or whose tape paths are the same or
+/// one inside the other, would be told apart by nothing, or the second would land in the first's
+/// sealed folder. Compared in NFC and whatever the case (a tape path on a case-insensitive Mac
+/// volume, LTFS on macOS too).
+public enum TapeItems {
+    static func key(_ s: String) -> String { s.precomposedStringWithCanonicalMapping.lowercased() }
+    static func components(_ path: String) -> [String] { path.split(separator: "/").map { key(String($0)) } }
+
+    /// Why `unit` cannot go beside `others`, nil when it can.
+    public static func conflict(_ unit: TapeSession.Unit, with others: [TapeSession.Unit]) -> String? {
+        let name = key(unit.name), path = components(unit.pathOnTape)
+        for o in others {
+            if key(o.name) == name {
+                return "“\(TapePath.printable(unit.name))” is already in the list (\(o.source.path)): two items of one name cannot be told apart. Rename one folder, or archive them one after the other."
+            }
+            let p = components(o.pathOnTape)
+            if p == path {
+                return "“\(TapePath.printable(unit.name))” would land on the tape at \(TapePath.printable(unit.pathOnTape)), where “\(TapePath.printable(o.name))” lands already."
+            }
+            if p.starts(with: path) || path.starts(with: p) {
+                let (outer, inner) = p.count < path.count ? (o, unit) : (unit, o)
+                return "“\(TapePath.printable(inner.name))” would land on the tape inside “\(TapePath.printable(outer.name))” (\(TapePath.printable(inner.pathOnTape)) in \(TapePath.printable(outer.pathOnTape))): an item's folder holds only that item."
+            }
+        }
+        return nil
+    }
+
+    /// Every conflict within one list, each item against the ones before it.
+    public static func conflicts(in units: [TapeSession.Unit]) -> [String] {
+        units.indices.compactMap { i in conflict(units[i], with: Array(units[..<i])) }
+    }
+}

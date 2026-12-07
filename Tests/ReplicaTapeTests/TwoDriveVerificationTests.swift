@@ -167,3 +167,47 @@ final class SealCheckVerificationTests: ReviewCase {
         XCTAssertFalse(exists("ARCLTO8_201/FilmOne/ascmhl"))
     }
 }
+
+final class SameNameVerificationTests: ReviewCase {
+    /// N1 (finding D). Two items of one name (two projects' MASTER folders, different tape paths):
+    /// a session refuses them before touching the drive — by name, the result could not tell them apart.
+    func testN1_ASessionRefusesTwoItemsOfOneName() throws {
+        let lib = try twoTapes()
+        let cat = try catalogue()
+        let a = try film("ProjA_MASTER", files: 2), b = try film("ProjB_MASTER", files: 1)
+        let ua = TapeSession.Unit(name: "MASTER", source: a, pathOnTape: "ProjA/MASTER", bytes: bytes(a))
+        let ub = TapeSession.Unit(name: "master", source: b, pathOnTape: "ProjB/MASTER", bytes: bytes(b))
+        XCTAssertThrowsError(try session(lib, cat).write(units: [ua, ub], to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options)) {
+            XCTAssertTrue("\($0)".contains("two items of one name"), "\($0)")
+        }
+        XCTAssertThrowsError(try session(lib, cat).writeDuplicate(units: [ua, ub], targets: targets, generation: 8, options: options))
+        XCTAssertFalse(exists("ARCLTO8_201/ProjA"), "nothing written")
+    }
+
+    /// N2. Two folders of one name dropped by hand share a tape path: the second's files used to land
+    /// in the first's sealed folder. Refused.
+    func testN2_TwoItemsOfOneTapePathAreRefused() throws {
+        let lib = try twoTapes()
+        let cat = try catalogue()
+        let a = try film("ProjA/MASTER", files: 2), b = try film("ProjB/MASTER", files: 3, size: 70_000)
+        let ua = TapeSession.Unit(name: "A", source: a, pathOnTape: "MASTER", bytes: bytes(a))
+        let ub = TapeSession.Unit(name: "B", source: b, pathOnTape: "Master", bytes: bytes(b))
+        XCTAssertThrowsError(try session(lib, cat).write(units: [ua, ub], to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options)) {
+            XCTAssertTrue("\($0)".contains("where “A” lands already"), "\($0)")
+        }
+        XCTAssertFalse(exists("ARCLTO8_201/MASTER"))
+    }
+
+    /// What the app checks before adding an item: names and tape paths, whatever the case and the
+    /// Unicode form, and a tape path inside another one.
+    func testTheListRefusesASecondItemOfOneNameOrPlace() {
+        let u = { (n: String, p: String) in TapeSession.Unit(name: n, source: URL(fileURLWithPath: "/RAID/\(n)"), pathOnTape: p, bytes: 1) }
+        let list = [u("Scène", "Projets/Scène")]
+        XCTAssertNotNil(TapeItems.conflict(u("SCE\u{300}NE", "Other"), with: list), "the same name in NFD and upper case")
+        XCTAssertNotNil(TapeItems.conflict(u("Other", "projets/sce\u{300}ne"), with: list), "the same tape path")
+        XCTAssertNotNil(TapeItems.conflict(u("Inner", "Projets/Scène/Inner"), with: list), "inside the first item's folder")
+        XCTAssertNotNil(TapeItems.conflict(u("Outer", "Projets"), with: list), "around the first item's folder")
+        XCTAssertNil(TapeItems.conflict(u("Scènes", "Projets/Scènes"), with: list), "a different name and a sibling path")
+        XCTAssertEqual(TapeItems.conflicts(in: list + [u("Other", "Projets/Scène")]).count, 1)
+    }
+}
