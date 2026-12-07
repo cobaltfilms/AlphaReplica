@@ -369,7 +369,9 @@ struct DrivePane: View {
             SectionLabel(title: tape.isSimulated ? "Simulated library" : "LTO drive")
             if !tape.isSimulated && !tape.drives.isEmpty {
                 Picker("", selection: Binding(get: { tape.settings.drive }, set: { tape.selectDrive($0) })) {
-                    ForEach(tape.drives, id: \.id) { d in Text("Drive \(d.id) · S/N \(d.serial)").tag(d.id) }
+                    ForEach(tape.drives, id: \.id) { d in
+                        Text("Drive \(d.id)" + (d.serial.isEmpty ? "" : " · S/N \(d.serial)") + (tape.drivesHeld[d.id].map { " · in use by \($0)" } ?? "")).tag(d.id)
+                    }
                 }
                 .labelsHidden().disabled(tape.busy != nil).padding(.horizontal, 12).padding(.bottom, 8)
                 .help(tape.drives.map { "Drive \($0.id): \($0.model), serial \($0.serial)" }.joined(separator: "\n"))

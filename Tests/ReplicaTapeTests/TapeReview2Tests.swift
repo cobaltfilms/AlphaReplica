@@ -324,4 +324,95 @@ final class TapeReview2Tests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: cat.beforeNFCURL.path))
         XCTAssertEqual(userVersion(url), TapeCatalog.schemaVersion)
     }
+
+    // MARK: N4. a drive whose look failed
+
+    /// Drive 0 cannot be read by LTFS; drive 1 is empty: the tape is asked for in drive 1, not
+    /// hidden behind a look at drive 0 that fails every time.
+    func testADriveWhoseLookFailedDoesNotHideTheInsert() {
+        final class HalfBroken: TapeDriver {
+            var name = "half"
+            func drives() throws -> [TapeDrive] { [] }
+            func tapeInfo(in drive: String) throws -> TapeInfo? {
+                if drive == "0" { throw TapeError("LTFS could not mount drive 0: LTFS11331E") }
+                throw TapeError.noTape(drive)
+            }
+            func format(drive: String, _ format: TapeFormat) throws {}
+            func mount(drive: String, readOnly: Bool) throws -> URL { throw TapeError("no") }
+            func unmount(drive: String) throws {}
+            func verifyMount(drive: String, root: URL, tape: String, writable: Bool) throws {}
+            func preflight() -> [PreflightCheck] { [] }
+        }
+        let s = TapeDriveScheduler(drives: ["0", "1"])
+        s.look(with: HalfBroken())
+        XCTAssertNotNil(s.drive("0")?.problem)
+        XCTAssertEqual(s.drive("1")?.holds, .empty)
+        XCTAssertEqual(s.decide(tape: "ARCLTO8_117"), .insert(drive: "1"))
+        // The only drive left is the one LTFS cannot read: it is looked at again, on its schedule.
+        let one = TapeDriveScheduler(drives: ["0"])
+        one.look(with: HalfBroken())
+        XCTAssertEqual(one.decide(tape: "ARCLTO8_117"), .look(drives: ["0"]))
+    }
+
+    // MARK: N5. a format kept for later, applied late
+
+    /// The reviewer's scenario: the format of ARCLTO8_420 could not be recorded (the catalogue was
+    /// locked) and waits; the catalogue is free again and a session adds the rows of what it sealed;
+    /// later the pending batch is applied. The rows stay, and the format date is the format's.
+    func testRowsAddedAfterAFormatThatWaitsAreKept() throws {
+        let url = root.appendingPathComponent("tapes.sqlite")
+        let cat = try TapeCatalog(url: url, busyTimeout: 0.05)
+        try cat.upsertTape("ARCLTO8_420", generation: 8, capacity: 0, origin: "canister")
+        try cat.addFiles([row("ARCLTO8_420", "Old/erased.mov")])
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        XCTAssertEqual(try cat.recordFormatSafely("ARCLTO8_420", generation: 8, capacity: 0, erased: "ARCLTO8_420", at: when).count, 1)
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+
+        try cat.addFiles([row("ARCLTO8_420", "New/sealed.mov", xxh128: "0000000000000000000000000000eeee")])
+        try cat.addPending()
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_420").map(\.path), ["New/sealed.mov"], "the erased file is gone, the sealed one stays")
+        XCTAssertEqual(try cat.tape("ARCLTO8_420")?.formatted, when)
+    }
+
+    /// Still locked when the rows come: they wait too, after the format, and are added after it.
+    func testRowsWaitBehindAFormatThatStillCannotBeRecorded() throws {
+        let url = root.appendingPathComponent("tapes.sqlite")
+        let cat = try TapeCatalog(url: url, busyTimeout: 0.05)
+        try cat.upsertTape("ARCLTO8_421", generation: 8, capacity: 0, origin: "canister")
+        try cat.addFiles([row("ARCLTO8_421", "Old/erased.mov"), row("ARCLTO8_422", "Other/kept.mov")])
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let when = Date(timeIntervalSince1970: 1_796_000_000)
+        _ = try cat.recordFormatSafely("ARCLTO8_421", generation: 8, capacity: 0, erased: "ARCLTO8_421", at: when)
+        XCTAssertNoThrow(try cat.addFiles([row("ARCLTO8_421", "New/sealed.mov")]), "kept beside the catalogue, behind the format")
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+        try cat.addPending()
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_421").map(\.path), ["New/sealed.mov"])
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_422").map(\.path), ["Other/kept.mov"])
+        XCTAssertEqual(try cat.tape("ARCLTO8_421")?.formatted, when)
+    }
+
+    /// A format kept for later is not applied over a later format recorded meanwhile.
+    func testAnOlderPendingFormatDoesNotUndoALaterOne() throws {
+        let url = root.appendingPathComponent("tapes.sqlite")
+        let cat = try TapeCatalog(url: url, busyTimeout: 0.05)
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        _ = try cat.recordFormatSafely("ARCLTO8_423", generation: 8, capacity: 0, erased: nil, at: Date(timeIntervalSince1970: 1_796_000_000))
+        XCTAssertEqual(sqlite3_exec(other, "COMMIT", nil, nil, nil), SQLITE_OK)
+        let later = Date(timeIntervalSince1970: 1_796_100_000)
+        try cat.recordFormat("ARCLTO8_423", generation: 8, capacity: 0, at: later)
+        try cat.recordIndex("ARCLTO8_423", rows: [row("ARCLTO8_423", "Film/a.mov")], generation: 8, capacity: 0)
+        try cat.addPending()
+        XCTAssertEqual(try cat.tape("ARCLTO8_423")?.formatted, later)
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_423").count, 1)
+    }
 }

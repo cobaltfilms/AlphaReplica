@@ -298,13 +298,17 @@ struct TapeSettingsView: View {
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
             SectionLabel(title: "Catalogue", note: "\(tape.tapes.count) tape\(tape.tapes.count == 1 ? "" : "s")")
             Text("Export").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).padding(.horizontal, 12).padding(.top, 2)
-            Text(app.settings.tape.exportFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+            Text(tape.exportFolder.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
                 .padding(.horizontal, 12).lineLimit(2).truncationMode(.middle)
+            if tape.isSimulated {
+                Text("The simulated library has its own catalogue and export, inside the library: simulated tapes never reach the real ones.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 8) {
                 Button("Export now") { tape.export() }
                     .help("Write tapes.json and tapes/<TAPE>.jsonl for Cockpit and other tools (also done after every session)")
                 Button("Show in Finder") {
-                    let u = URL(fileURLWithPath: app.settings.tape.exportFolder, isDirectory: true)
+                    let u = tape.exportFolder
                     try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
                     NSWorkspace.shared.open(u)
                 }

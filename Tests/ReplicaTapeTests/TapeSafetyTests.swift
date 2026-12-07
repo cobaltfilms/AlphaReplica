@@ -560,8 +560,16 @@ final class TapeSafetyTests: XCTestCase {
         let out = root.appendingPathComponent("Export")
         try FileManager.default.createDirectory(at: out.appendingPathComponent("tapes"), withIntermediateDirectories: true)
         try Data("{}\n".utf8).write(to: out.appendingPathComponent("tapes/ARCLTO8_111.jsonl"))
+        try Data("[{\"name\":\"ARCLTO8_111\"}]".utf8).write(to: out.appendingPathComponent("tapes.json"))
         XCTAssertEqual(try CatalogExport.exportAll(catalog: try catalogue(), to: out), 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: out.appendingPathComponent("tapes/ARCLTO8_111.jsonl").path))
+        XCTAssertEqual(try String(contentsOf: out.appendingPathComponent("tapes.json"), encoding: .utf8), "[{\"name\":\"ARCLTO8_111\"}]",
+                       "tapes.json is not replaced by an empty list")
+        // A folder with no export yet gets one, even empty.
+        let fresh = root.appendingPathComponent("Fresh")
+        XCTAssertEqual(try CatalogExport.exportAll(catalog: try catalogue(), to: fresh), 0)
+        let list = try JSONSerialization.jsonObject(with: Data(contentsOf: fresh.appendingPathComponent("tapes.json"))) as? [Any]
+        XCTAssertEqual(list?.count, 0)
     }
 
     // MARK: tape paths

@@ -233,9 +233,11 @@ public final class TapeDriveScheduler {
                 }
             } else if let d = free.first(where: { $0.holds == .blank }) { return .use(drive: d.id) }
         }
-        let unknown = free.filter { $0.holds == .unknown }.map(\.id)
+        // A drive whose last look failed is not waited for: it is tried again on its own schedule
+        // (`failedEvery`), and meanwhile an empty drive is proposed — it is the drive to insert into.
+        let unknown = free.filter { $0.holds == .unknown && $0.problem == nil }.map(\.id)
         if !unknown.isEmpty { return .look(drives: unknown) }
-        let open = free.filter { job == nil || !others.contains($0.id) }
+        let open = free.filter { $0.holds != .unknown && (job == nil || !others.contains($0.id)) }
         // A drive already proposed to this job stays its proposal while it is empty.
         if let p = mine, let d = open.first(where: { $0.id == p && $0.holds == .empty }) { return .insert(drive: d.id) }
         if let d = open.first(where: { $0.holds == .empty }) { propose(d.id); return .insert(drive: d.id) }
@@ -244,6 +246,9 @@ public final class TapeDriveScheduler {
             if case .tape(let other) = d.holds { return .replace(drive: d.id, holds: other, canEject: true) }
             return .replace(drive: d.id, holds: nil, canEject: false)   // a blank tape: LTFS cannot eject it (phase B)
         }
+        // Only drives LTFS could not read are left: look at them again.
+        let failing = free.filter { $0.holds == .unknown }.map(\.id)
+        if !failing.isEmpty { return .look(drives: failing) }
         var who: [String: String] = [:]
         for d in drives { who[d.id] = d.usedBy.map { "job \($0)" } ?? d.heldBy?.description ?? (others.contains(d.id) ? "awaited for another new tape" : "?") }
         return .waitForDrive(holders: who)

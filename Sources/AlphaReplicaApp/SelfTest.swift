@@ -427,7 +427,7 @@ enum SelfTest {
         s.tape.simulatedLibrary = tmp.appendingPathComponent("library").path
         s.tape.newTapePrefix = "ARCLTO8_"
         s.tape.padDigits = 3
-        s.tape.exportFolder = tmp.appendingPathComponent("Export").path
+        s.tape.exportFolder = tmp.appendingPathComponent("CockpitExport").path
         let m = OffloadModel(settings: s, persist: false, journal: nil)
         m.reportsFolder = tmp.appendingPathComponent("Reports3")
         let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"))
@@ -444,8 +444,13 @@ enum SelfTest {
         wait(m, seconds: 60) { t.busy == nil && t.log.contains { $0.text.contains("sealed") || $0.level == .error } }
         ok = check(t.tapes.first?.name == "ARCLTO8_001" && t.tapes.first?.fileCount == 3, "tape written, verified and catalogued (3 files)") && ok
         ok = check(t.lastLabel.map { FileManager.default.fileExists(atPath: $0.path) } == true, "tape label PDF written") && ok
-        wait(m, seconds: 5) { FileManager.default.fileExists(atPath: tmp.appendingPathComponent("Export/tapes/ARCLTO8_001.jsonl").path) }
-        ok = check(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("Export/tapes/ARCLTO8_001.jsonl").path), "catalogue exported for Cockpit") && ok
+        // A simulated library has its own catalogue and export: never the folder Cockpit reads.
+        let simExport = FolderTapeDriver.exportURL(library: tmp.appendingPathComponent("library"))
+        wait(m, seconds: 5) { FileManager.default.fileExists(atPath: simExport.appendingPathComponent("tapes/ARCLTO8_001.jsonl").path) }
+        ok = check(FileManager.default.fileExists(atPath: simExport.appendingPathComponent("tapes/ARCLTO8_001.jsonl").path)
+                   && !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("CockpitExport").path)
+                   && !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("tapes.sqlite").path),
+                   "simulated tapes exported to the library's own folder, not the real export or catalogue") && ok
         t.query = "reel1"
         t.search()
         t.selected = Set(t.results.map { "\($0.tape)\u{1}\($0.path)" })
@@ -457,7 +462,7 @@ enum SelfTest {
 
         // The export says when each tape was formatted: the blank tape the session formatted, a tape
         // formatted from the pane, and one erased under another name (whose entries and .jsonl go).
-        let export = tmp.appendingPathComponent("Export")
+        let export = simExport
         func exported() -> [String: [String: Any]] {
             guard let d = try? Data(contentsOf: export.appendingPathComponent("tapes.json")),
                   let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return [:] }

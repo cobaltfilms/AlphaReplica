@@ -10,11 +10,25 @@ import ReplicaReports
 @MainActor
 final class TapeModel: ObservableObject {
     unowned let app: OffloadModel
-    let catalogURL: URL
+    /// The real catalogue (with LTFS drives).
+    let realCatalogURL: URL
     private var openedCatalog: TapeCatalog?
+    /// The catalogue in use: the real one, or with the simulated library the library's own, as
+    /// `replica --simulated` does — a simulated tape never enters the real catalogue or its export.
+    var catalogURL: URL {
+        if let f = driver as? FolderTapeDriver { return FolderTapeDriver.catalogueURL(library: f.library) }
+        return realCatalogURL
+    }
+    /// Where the catalogue is exported: Settings › Tape's folder (Cockpit reads it), or the simulated
+    /// library's own.
+    var exportFolder: URL {
+        if let f = driver as? FolderTapeDriver { return FolderTapeDriver.exportURL(library: f.library) }
+        return URL(fileURLWithPath: settings.exportFolder, isDirectory: true)
+    }
     /// The catalogue, opened again when it could not be at launch (another program migrating or
     /// locking it): opening an up-to-date catalogue only reads it, and waits a second at most.
     var catalog: TapeCatalog? {
+        if let c = openedCatalog, c.url != catalogURL { openedCatalog = nil }
         if openedCatalog == nil { openedCatalog = try? TapeCatalog(url: catalogURL, openTimeout: 1) }
         return openedCatalog
     }
@@ -30,8 +44,11 @@ final class TapeModel: ObservableObject {
     /// What the loaded tape itself says it has room for (its free space less the index reserve),
     /// when it was read; the plan uses it rather than the catalogue, which may not know the tape.
     @Published var loadedTapeFree: UInt64?
-    /// The drives LTFS lists (empty with the simulated library).
+    /// The drives LTFS listed the last time it could (it lists none while a drive is held: the list is
+    /// kept, and a held drive another program uses is added from the process list).
     @Published var drives: [TapeDrive] = []
+    /// Drives held now, by drive: who holds them (shown beside the drive, which stays listed).
+    @Published var drivesHeld: [String: String] = [:]
     /// A tape the drive can format: blank, or an LTFS volume (`loadedTape`).
     @Published var tapeInDrive = false
     @Published var driveStatus = "Not checked"
@@ -59,7 +76,7 @@ final class TapeModel: ObservableObject {
 
     init(app: OffloadModel, catalogURL: URL = TapeCatalog.defaultURL) {
         self.app = app
-        self.catalogURL = catalogURL
+        self.realCatalogURL = catalogURL
         self.driver = Self.makeDriver(app.settings.tape)
         reloadTapes()
         // An earlier catalogue whose paths were just brought to NFC: the export says the same paths.
@@ -88,6 +105,7 @@ final class TapeModel: ObservableObject {
     func driverChanged() {
         driver = Self.makeDriver(settings)
         loadedTape = nil
+        reloadTapes()   // the other catalogue (real or simulated)
         refreshDrive()
     }
 
@@ -144,7 +162,7 @@ final class TapeModel: ObservableObject {
 
     func export() {
         guard let catalog else { return }
-        let folder = URL(fileURLWithPath: settings.exportFolder, isDirectory: true)
+        let folder = exportFolder
         Task.detached(priority: .utility) { _ = try? CatalogExport.exportAll(catalog: catalog, to: folder) }
     }
 
@@ -162,13 +180,21 @@ final class TapeModel: ObservableObject {
             // LTFS lists drives by opening each one: never while another program (Canister) or
             // another AlphaReplica holds one. The held drives are named from the process list.
             let busy = sim ? [:] : LTFSDriver.busyDrives()
-            let list = busy.isEmpty ? ((try? d.drives()) ?? []) : busy.keys.sorted().map { TapeDrive(id: $0, model: "", serial: "") }
+            let listed: [TapeDrive]? = busy.isEmpty ? (try? d.drives()) : nil
+            var held: [String: String] = [:]
+            for (id, b) in busy { held[id] = d.holder(of: id).map(\.description) ?? (b.owner == "AlphaReplica" ? "this AlphaReplica" : b.owner) }
+            let heldNow = held
             // tapeInfo leaves the drive as it found it; nothing is unmounted here (a mount there may
             // be another AlphaReplica process's, writing).
             let tape: Result<TapeInfo?, Error> = Result { try d.tapeInfo(in: drive) }
             await MainActor.run {
                 self.preflight = checks
-                self.drives = list
+                // The last full list stays (LTFS lists nothing while a drive is held); a held drive it
+                // did not list is added, and each held one is marked.
+                var list = listed ?? self.drives
+                for id in busy.keys.sorted() where !list.contains(where: { $0.id == id }) { list.append(TapeDrive(id: id, model: "", serial: "")) }
+                self.drives = list.sorted { (Int($0.id) ?? Int.max, $0.id) < (Int($1.id) ?? Int.max, $1.id) }
+                self.drivesHeld = heldNow
                 switch tape {
                 case .success(let t):
                     self.loadedTape = t?.name; self.loadedTapeFree = t?.usableFree; self.tapeInDrive = true

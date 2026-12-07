@@ -207,6 +207,17 @@ public final class FolderTapeDriver: TapeDriver {
 
     var stateURL: URL { library.appendingPathComponent(".drives.json") }
 
+    /// A simulated library's own catalogue (`LIBRARY/.catalogue/tapes.sqlite`), for the app and
+    /// `replica --simulated` alike: a simulated tape never enters the real catalogue.
+    public static func catalogueURL(library: URL) -> URL {
+        library.appendingPathComponent(".catalogue/tapes.sqlite")
+    }
+    /// And its own export (`LIBRARY/.catalogue/export`): simulated tapes never reach the export a
+    /// planner (Cockpit) reads.
+    public static func exportURL(library: URL) -> URL {
+        library.appendingPathComponent(".catalogue/export", isDirectory: true)
+    }
+
     func readState() -> State {
         (try? JSONDecoder().decode(State.self, from: Data(contentsOf: stateURL))) ?? State()
     }

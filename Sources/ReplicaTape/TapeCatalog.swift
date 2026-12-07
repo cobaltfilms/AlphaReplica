@@ -344,6 +344,9 @@ public final class TapeCatalog {
     /// had when `rows` brings none. The tape becomes AlphaReplica's (`origin` "replica"), its format
     /// date is kept, `updated` is now.
     public func recordIndex(_ name: String, rows: [FileRow], generation: Int?, capacity: UInt64, at date: Date = Date()) throws {
+        // A format of this tape waiting beside the catalogue is older than this index: recorded
+        // first, or it would delete what the index found when applied later.
+        try applyPendingFormats(pendingBatches().filter { $0.batch.format != nil && $0.batch.tape == name })
         let before = Dictionary(try files(onTape: name).map { (Self.key($0.path), $0) }, uniquingKeysWith: { a, _ in a })
         var seen: Set<String> = []
         let merged = rows.compactMap { r -> FileRow? in
@@ -386,8 +389,46 @@ public final class TapeCatalog {
     }
 
     /// Add file rows for a tape, in one transaction (see `AddMode` for rows already there).
+    ///
+    /// A format of one of their tapes still waiting beside the catalogue (`recordFormatSafely`) is
+    /// recorded first: applied later, it would delete these rows. When it still cannot be, the
+    /// rows of that tape wait beside it too, kept after it, so `addPending` adds them after the
+    /// format, in the order they happened.
     public func addFiles(_ rows: [FileRow], mode: AddMode = .replace) throws {
         if let e = addFilesFailure { throw e }
+        var rows = rows
+        let tapes = Set(rows.map(\.tape))
+        let formats = pendingBatches().filter { $0.batch.format != nil && tapes.contains($0.batch.tape) }
+        if !formats.isEmpty {
+            do { try applyPendingFormats(formats) } catch {
+                let waiting = Set(formats.map(\.batch.tape))
+                // Dated after every format waiting, so they are added after it.
+                let after = formats.map(\.batch.created).max().map { max($0.addingTimeInterval(1), Date()) } ?? Date()
+                try keepForLater(rows.filter { waiting.contains($0.tape) }, mode: mode, at: after)
+                rows.removeAll { waiting.contains($0.tape) }
+                if rows.isEmpty { return }
+            }
+        }
+        try insertFiles(rows, mode: mode)
+    }
+
+    /// Records formats kept for later, oldest first, and forgets each once recorded.
+    private func applyPendingFormats(_ batches: [(url: URL, batch: PendingBatch)]) throws {
+        for (u, b) in batches.sorted(by: { $0.batch.created < $1.batch.created }) {
+            guard let f = b.format, FileManager.default.fileExists(atPath: u.path) else { continue }
+            try applyFormat(b.tape, f, created: b.created)
+            try? FileManager.default.removeItem(at: u)
+        }
+    }
+
+    /// A format kept for later, unless the catalogue knows of a later one (recorded meanwhile): an
+    /// older format applied after a newer one would delete the newer tape's rows.
+    private func applyFormat(_ tape: String, _ f: PendingBatch.Format, created: Date) throws {
+        if let known = try self.tape(tape)?.formatted, known >= created { return }
+        try recordFormat(tape, generation: f.generation, capacity: f.capacity, erased: f.erased, at: created)
+    }
+
+    private func insertFiles(_ rows: [FileRow], mode: AddMode) throws {
         let sql: String
         switch mode {
         case .replace: sql = "INSERT OR REPLACE INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)"
@@ -490,7 +531,8 @@ public final class TapeCatalog {
         var added = 0
         for (u, b) in pendingBatches() {
             if let f = b.format {
-                try recordFormat(b.tape, generation: f.generation, capacity: f.capacity, erased: f.erased, at: b.created)
+                guard FileManager.default.fileExists(atPath: u.path) else { continue }   // recorded by an addFiles meanwhile
+                try applyFormat(b.tape, f, created: b.created)
                 try? FileManager.default.removeItem(at: u)
                 continue
             }
@@ -502,7 +544,7 @@ public final class TapeCatalog {
                 let gen = TapeName.generation(b.tape)
                 try upsertTape(b.tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
             }
-            try addFiles(rows, mode: b.mode)
+            try insertFiles(rows, mode: b.mode)
             try? FileManager.default.removeItem(at: u)
             added += rows.count
         }

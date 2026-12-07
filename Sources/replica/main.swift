@@ -850,7 +850,7 @@ func openCatalog(_ a: Args) throws -> TapeCatalog {
 func catalogURL(_ a: Args) -> URL {
     if let c = a.value("--catalog") { return URL(fileURLWithPath: (c as NSString).expandingTildeInPath) }
     if let lib = a.value("--simulated") {
-        return URL(fileURLWithPath: (lib as NSString).expandingTildeInPath, isDirectory: true).appendingPathComponent(".catalogue/tapes.sqlite")
+        return FolderTapeDriver.catalogueURL(library: URL(fileURLWithPath: (lib as NSString).expandingTildeInPath, isDirectory: true))
     }
     return TapeCatalog.defaultURL
 }

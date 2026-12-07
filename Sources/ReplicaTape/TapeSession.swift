@@ -397,8 +397,10 @@ public enum CatalogExport {
     /// `<folder>/tapes/<TAPE>.jsonl` for every tape, then `<folder>/tapes.json` (the list, with each
     /// tape's `formatted` date when known), then `<folder>/erased.json` (tapes AlphaReplica erased
     /// under another name), then the `.jsonl` no tape claims any more (a tape erased or removed) are
-    /// deleted — unless the catalogue lists no tape at all (a new or wrong catalogue must not empty
-    /// an export folder). One export at a time, app and CLI alike (`<folder>/.export.lock`).
+    /// deleted — unless the catalogue lists no tape at all: a new or wrong catalogue must not empty
+    /// an export folder, so it deletes nothing and leaves an existing `tapes.json` and `erased.json`
+    /// as they are (it writes them only where there are none). One export at a time, app and CLI
+    /// alike (`<folder>/.export.lock`).
     public static func exportAll(catalog: TapeCatalog, to folder: URL) throws -> Int {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("tapes", isDirectory: true), withIntermediateDirectories: true)
         let fd = open(folder.appendingPathComponent(".export.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
@@ -416,8 +418,10 @@ public enum CatalogExport {
             try writeJSONL(tape: t.name, catalog: catalog, to: folder.appendingPathComponent("tapes/\(name)"))
         }
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
-        try e.encode(tapes).write(to: folder.appendingPathComponent("tapes.json"), options: .atomic)
-        try e.encode(try catalog.erasedTapes()).write(to: folder.appendingPathComponent("erased.json"), options: .atomic)
+        let list = folder.appendingPathComponent("tapes.json"), erased = folder.appendingPathComponent("erased.json")
+        let fm = FileManager.default
+        if !tapes.isEmpty || !fm.fileExists(atPath: list.path) { try e.encode(tapes).write(to: list, options: .atomic) }
+        if !tapes.isEmpty || !fm.fileExists(atPath: erased.path) { try e.encode(try catalog.erasedTapes()).write(to: erased, options: .atomic) }
         guard !tapes.isEmpty else { return 0 }
         let dir = folder.appendingPathComponent("tapes", isDirectory: true)
         for n in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where n.hasSuffix(".jsonl") && !claimed.contains(n) {
