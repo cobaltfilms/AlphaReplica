@@ -34,9 +34,11 @@ Four rules shape it:
 <folder>/tapes.json              [{name, generation, capacity, used, fileCount, origin, location, updated, formatted}]
 <folder>/tapes/<TAPE>.jsonl      one line per file:
                                  {"tape","path","size","mtime","xxh64","xxh128"}
+<folder>/erased.json             [{name, erased, renamed}]   (from 0.3)
 ```
 
-- `path` is relative to the tape root, `/`-separated.
+- `path` is relative to the tape root, `/`-separated, in Unicode's composed form (NFC, as LTFS
+  stores names; from 0.3).
 - `origin` is `replica` (written by AlphaReplica) or `canister` (imported).
 - `xxh64` is always present for tapes AlphaReplica writes (what Canister-era tools and
   Cockpit's importer read); `xxh128` too. Canister imports carry `xxh64` only.
@@ -64,7 +66,13 @@ What a reader can rely on (precisions of 2026-12-07, after the review of Cockpit
   `tapes.json`. A `.jsonl` that does not match `tapes.json` was read between two writes: read it
   again later.
 - **A `.jsonl` that `tapes.json` does not name is stale** (a tape erased or removed from the
-  catalogue): ignore it. From 0.3 the export deletes them.
+  catalogue): ignore it. From 0.3 the export deletes them — except when the catalogue lists no tape
+  at all (a new or wrong catalogue must not empty an export folder).
+- **`erased.json`** (from 0.3, review of 2026-12-07): the tapes AlphaReplica erased and formatted
+  under another name, which no longer exist: `name`, `erased` (ISO 8601 UTC, to the second) and
+  `renamed` (the name the cartridge bears now). A reader drops its own catalogue of such a tape
+  (one erased under its own name keeps its name: its `formatted` changes instead). A tape formatted
+  again later under an erased name leaves the list. AlphaReplica's Canister import also skips it.
 - **`xxh64`**: 16 lowercase hexadecimal digits, the canonical (big-endian) form: what `xxhsum`
   prints and what ASC MHL's `xxh64` element holds. **`xxh128`**: 32 lowercase hexadecimal digits,
   same convention. Both are present for every file AlphaReplica wrote. A file that was on the
@@ -88,7 +96,9 @@ What a reader can rely on (precisions of 2026-12-07, after the review of Cockpit
 - **A tape AlphaReplica appends to is described whole** (from 0.3): before writing on a non-blank
   tape it has no catalogue for, AlphaReplica reads the tape's file list from its LTFS index
   (names, sizes, dates; no data is read, so no hash) into its catalogue. Its `.jsonl` then lists
-  what was there before as well as what it wrote.
+  what was there before as well as what it wrote. Every file is listed, hidden ones included, except
+  the tape's own index (`AlphaReplica/<TAPE>.jsonl`); a list that cannot be read whole (a folder
+  that cannot be read, the mount gone) stops the session before anything is written.
 - `capacity` is the native capacity of the tape's generation in bytes (0 when unknown),
   `generation` may be null, `location` is free text.
 
@@ -391,7 +401,9 @@ Items are what version 1 called a composition's items, with the same rules:
   waits for the operator's click (§ 3).
 - `pathOnTape` is optional (defaults to the folder name). It is a plain relative path:
   folder names separated by `/`, no leading `/`, no empty, `.` or `..` component, no
-  control character. It is checked again when the tape is mounted and must stay inside it.
+  control character, and not `AlphaReplica` itself (whatever the case: AlphaReplica keeps the tape's
+  own index there; `AlphaReplica/something` is fine). It is checked again when the tape is mounted
+  and must stay inside it, through no link that leads outside or nowhere.
 - One invalid item refuses the whole job (result `refused`, with each problem).
 - An item is never split across tapes.
 
@@ -421,7 +433,15 @@ Tapes:
 - Before anything is written on a tape, the items meant for it are compared with its real free
   space, read from the mounted tape. Too big: nothing is written on that tape (`no_space`).
 - A non-blank tape AlphaReplica has no catalogue for (written by another tool) has its file list
-  read from its LTFS index first, so the export (§ 1) goes on describing the whole tape.
+  read from its LTFS index first, so the export (§ 1) goes on describing the whole tape. When that
+  list cannot be read whole, nothing is written (`failed`).
+- **The tape is checked while it is written**: before each item, before each item is sealed and
+  about every second while writing, the tape must still be mounted, for writing, and be the volume
+  named. When it is not (unmounted, ejected, another tape), the session stops: nothing more is
+  written, every item not sealed by then fails with the reason, and the tape's own index is not
+  written.
+- Formatting a blank tape reads the drive again right before `mkltfs`, under the drive's lock:
+  a tape that is no longer blank is not formatted.
 - `spread`: each tape's batch starts as soon as its tape is in a free drive, and they need not
   start together. With one free drive the batches follow one another.
 - `duplicate`: the job starts only when **both** tapes are loaded, are the ones named and have
@@ -624,9 +644,15 @@ What AlphaReplica does:
 1. `mounting`: the tape is mounted **read-only** and its name read.
 2. `indexing`: every file of the volume is listed from the mount — path, size, modification
    date — which reads only the LTFS index, no file (a few minutes for a full tape). Hidden files
-   and AlphaReplica's own `AlphaReplica/` folder are left out; links are neither followed nor listed.
+   are listed (a session archives them); only the tape's own index, `AlphaReplica/<TAPE>.jsonl`, is
+   left out (an item is never written at `AlphaReplica/` itself, § 5). Links are neither followed
+   nor listed. **A list is whole or it is not used**: a folder or file that cannot be read, or the
+   mount going away (checked before and after the listing and the hashing), fails the job and
+   records nothing.
 3. `hashing` (with `hash: true`): every file is read, in the order it lies on the tape, for its
-   `xxh64` and `xxh128`. A full LTO-8 tape (12 TB at the drive's 300 MB/s or so) takes some
+   `xxh64` and `xxh128`. A file that cannot be read is passed over (it stays listed, without new
+   hashes) and named in the result's `unreadable`; the others are read. A full LTO-8 tape (12 TB
+   at the drive's 300 MB/s or so) takes some
    11 hours: a planner should say so before offering it.
 4. The tape is recorded as **indexed by AlphaReplica**: its catalogue becomes exactly the files
    listed (a file the catalogue had that is no longer on the tape leaves it), `origin` is
@@ -646,11 +672,13 @@ Result:
 ```json
 { "claim": "…", "seq": 9, "final": true, "state": "done",
   "tape": "ARCLTO8_090", "drive": "1",
-  "files": 18234, "bytes": 11402331234567, "hashed": 0 }
+  "files": 18234, "bytes": 11402331234567, "hashed": 0,
+  "unreadable": [ { "path": "Film/b.mov", "why": "Input/output error" } ] }
 ```
 
 `files` and `bytes` are what the tape holds now (the `.jsonl` of the export lists them), `hashed`
-the files this job read. `state`: `done`, `failed`, `cancelled` (with what was recorded), or
+the files this job read, `unreadable` (absent when empty) the files it could not read. `state`:
+`done`, `failed`, `cancelled` (with what was recorded), or
 `refused` with the codes above.
 
 ## 8. When the planner cannot be reached
@@ -690,14 +718,20 @@ drive runs one job at a time.
 
 For each tape a job needs, in this order:
 
-1. The tape is **already in an available drive**: it is used there.
+1. The tape is **already in an available drive**: it is used there. Available drives whose content
+   is not known yet are looked at before going further (the tape may be in one of them).
 2. An available drive is **empty**: `waiting_for_tape`, `action: "insert"`, with that drive.
 3. An available drive **holds another tape**: `action: "replace"`, with `holds` and `canEject`.
    AlphaReplica does not eject it on its own; the planner may offer an eject job (§ 7).
 4. No drive is available: `waiting_for_drive`, with who holds each one.
 
 - The drive in the message is a **proposal**: a named tape is found in whichever available drive
-  it is put. Only a blank tape awaited under a new name is tied to its drive (§ 5).
+  it is put. Only a blank tape awaited under a new name is tied to its drive (§ 5): two jobs
+  awaiting new tapes are proposed different drives, and a blank tape is the job's that was
+  proposed its drive.
+- A drive a job gives back is looked at again (the job may have formatted, erased or ejected its
+  tape); a drive another program let go is looked at at once; a drive whose look failed (LTFS could
+  not read it) is tried again once a minute, or when asked.
 - **The tape decides what runs.** When two jobs wait, the drive goes to the one whose tape turns
   up; jobs for the same tape run in the order they were created, and the tape stays mounted
   between two restores.
@@ -708,7 +742,9 @@ For each tape a job needs, in this order:
   the operator presses Check in AlphaReplica, and every 5 minutes.
 - **Before any use the tape is identified again**: what a drive was last seen holding is never
   trusted to write or restore.
-- A drive another program holds is never opened, not even to read a name.
+- A drive another program holds is never opened, not even to read a name: an `ltfs` mount, and
+  from 0.3 an `mkltfs` or `ltfsck` at work, seen in the process list. Who holds each drive is asked
+  again at every look, without opening any. AlphaReplica unmounts only a tape it mounted itself.
 
 ## 11. Security
 
@@ -785,7 +821,9 @@ Compositions ready to be written.
 - `tape` is optional: without it AlphaReplica plans (fills the loaded tape, then new ones).
 - `pathOnTape` is optional (defaults to the folder name). It is a plain relative path:
   folder names separated by `/`, no leading `/`, no empty, `.` or `..` component, no
-  control character. It is checked again when the tape is mounted and must stay inside it.
+  control character, and not `AlphaReplica` itself (whatever the case: AlphaReplica keeps the tape's
+  own index there; `AlphaReplica/something` is fine). It is checked again when the tape is mounted
+  and must stay inside it, through no link that leads outside or nowhere.
 - One invalid item refuses the whole composition; the operator sees each item's
   source folder and tape path before writing.
 - An item is never split across tapes.
@@ -824,7 +862,8 @@ planner and AlphaReplica need not be updated the same day.
 - Catalogue export (§ 1): implemented (`CatalogExport`); Cockpit imports it since 2026-12-07.
   The precisions marked "from 0.3" (`formatted`, `origin`, `updated` at a session's end, stale
   `.jsonl` deleted, a tape described whole before an append) are implemented on `main` since
-  2026-12-07 (`SPEC.md` § 3.8, step 1) and ship with 0.3.
+  2026-12-07 (`SPEC.md` § 3.8, step 1) and ship with 0.3; `erased.json`, NFC paths and the
+  whole-or-nothing listing since the review of the same day.
 - Version 1 (§ 12): implemented on both sides (`ReplicaTape/CockpitBridge.swift`; Cockpit's two
   routes), in use since 2026-12-04.
 - Version 2 (§ 2 to § 11): **designed, to do** on both sides (the `index` kind, § 7b, added

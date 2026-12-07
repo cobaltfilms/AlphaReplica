@@ -560,6 +560,43 @@ production tape without Paul.
      a job waits is found, in whichever drive; two driver instances cannot take one drive.
    - Archive Mac: `replica tapes --json --loaded` with a tape in each drive, and with the other
      LTFS program holding one.
+   **Review of steps 1–3** (2026-12-07, "not ready for the archive Mac"; fixed the same day, simulated —
+   the LTFS parts below are unchecked on real drives):
+   - Tape safety. Formatting reads the tape again under the drive's claim and formats only the
+     volume the operator confirmed (`TapeFormatting.format(…, confirmed:)`; the pane passes the name
+     typed, `replica tape format` its `--erase`); a cartridge swapped since is left alone. `unmount`
+     is refused unless this driver holds the drive, and `refreshDrive` no longer unmounts.
+     `TapeDriver.verifyMount` (LTFS: statfs says an `ltfs` mount at the mount point, writable when
+     asked, volume name the tape's; this driver holds the drive): a session checks it before each
+     item, before each seal and about every second while writing (`MountWatch` in the engine's
+     `beforeChunk`), and stops with `Result.stopped` — nothing more written, no tape index into a
+     bare mount point. `--simulated` uses `LIBRARY/.catalogue/tapes.sqlite`, and the simulated
+     format never removes a folder other than the erased tape's. `TapeIndexer` lists every file
+     (hidden ones too) except `AlphaReplica/<TAPE>.jsonl`, throws on any unreadable folder or file
+     and when the mount goes (checked before and after), and nothing is recorded then — the read
+     before an append too, which then stops the session; `TapePath` reserves `AlphaReplica` itself
+     and refuses a link that leads nowhere. A restore mounts read-only; LTFS never hands out a
+     writable mount as read-only (refused while this driver writes, else mounted again), and the
+     simulated read-only mount takes the write permission off the tape's folders.
+   - Scheduler and locks. Every look first asks who holds each unused drive (no drive opened); a
+     drive let go is looked at at once; unknown drives are looked at before an `insert`; a failed
+     look is retried every `failedEvery` (60 s) unless asked; blank-tape jobs get distinct proposed
+     drives (`decide(for:)`, `proposals`) and a blank is the job's proposed there; `giveBack` makes
+     the drive unknown unless told what it holds. A claim waits 0.25 s for a lock someone only
+     looks at (`holder`'s shared lock), a released lock file is emptied, and a remount keeps the
+     claims as they are (`unmountClaimed`). `busyDrives` also sees `mkltfs` and `ltfsck`; the app
+     no longer runs `ltfs -o device_list` while a drive is held.
+   - Catalogue. Rows kept for later are batches with tape, time and mode (index rows replayed
+     `keepKnown`); a format or removal drops the tape's earlier batches; a format the catalogue
+     cannot record after three tries waits as a batch, and if that fails too the error says the old
+     entries are still listed. An erased tape leaves a record (`erased` table, `erased.json`), so a
+     Canister import does not bring it back; Canister's catalogue day is compared with the format's
+     day (on the same day, with the folder's time). Paths are kept in NFC; `formatted` to the
+     second; an export from an empty catalogue deletes nothing; opening an up-to-date catalogue
+     only reads it (`openTimeout`), and the app opens it again later when it could not at launch
+     and adds kept rows in the background. One unreadable file no longer stops an index's hashing
+     (`Result.unreadable`), and the start blocks are read once.
+   - Tests: `TapeSafetyTests` (30, the reviewer's probes among them).
 4. **One session per drive in the app.** `TapeModel.swift` (sessions, progress and log per
    drive; `refreshDrive` leaves a drive in use alone; `settings.drive` becomes the drive proposed
    first), `FullSpeedHold.swift` (one hold shared by the sessions), `TapeWorkspace.swift` and
