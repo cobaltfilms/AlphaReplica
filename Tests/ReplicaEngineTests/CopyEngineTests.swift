@@ -116,6 +116,68 @@ final class CopyEngineTests: XCTestCase {
         let o = try JSONDecoder().decode(CopyOptions.self, from: Data(old.utf8))
         XCTAssertEqual(o.readAheadBytes, 0)
         XCTAssertTrue(o.flushEachFile)
+        XCTAssertEqual(o.prefetchFiles, 0, "files are read one after the other unless asked")
+    }
+
+    /// Tape from a share: the next files read ahead, several at once, within a small memory budget
+    /// (so the workers wait on it), the big file streamed as before. Same bytes, same hashes, sealed.
+    func testFilesReadAheadGiveIdenticalSealedCopies() throws {
+        let many = card.appendingPathComponent("XDROOT/Frames")
+        try fm.createDirectory(at: many, withIntermediateDirectories: true)
+        for i in 0..<60 {
+            try randomData(20_000 + i * 9_973, seed: UInt64(100 + i)).write(to: many.appendingPathComponent(String(format: "F%04d.dpx", i)))
+        }
+        var o = options()
+        o.readAheadBytes = 4 * o.bufferSize
+        o.flushEachFile = false
+        o.prefetchFiles = 3
+        o.prefetchBytes = 1_500_000            // a few files at a time
+        o.prefetchMaxFile = 1_100_000          // the 2 MB clip is read by the copy itself
+        let spec = CopyJobSpec(source: card, destinations: [dest("TAPE"), dest("NAS")], options: o)
+        let r = try CopyEngine(journal: try journal()).run(spec)
+        XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
+        XCTAssertEqual(r.fileCount, 65)
+        for d in r.destinations {
+            XCTAssertEqual(d.filesVerified, 65)
+            try assertIdentical(card, d.url)
+            XCTAssertTrue(try MHLVerifier.verify(root: d.url).isClean)
+        }
+        for p in ["XDROOT/Frames/F0007.dpx", "XDROOT/Frames/F0059.dpx", "XDROOT/Clip/A012C003.MXF"] {
+            XCTAssertEqual(r.sourceHashes[p]?[.md5], HashAlgorithm.md5.digest(of: try Data(contentsOf: card.appendingPathComponent(p))), p)
+        }
+    }
+
+    /// The read-ahead itself: files taken in order, some skipped (dropped, never handed out late), one
+    /// that changed size since the scan left to the copy (nil), the budget never exceeded for long.
+    func testFilePrefetcherHandsOutWholeFilesAndLetsTheCopyReadTheRest() throws {
+        let dir = root.appendingPathComponent("prefetch")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var files: [(path: String, size: UInt64)] = []
+        var contents: [String: Data] = [:]
+        for i in 0..<40 {
+            let d = randomData(1_000 + i * 3_001, seed: UInt64(500 + i))
+            let p = String(format: "f%02d.bin", i)
+            try d.write(to: dir.appendingPathComponent(p))
+            files.append((p, UInt64(d.count))); contents[p] = d
+        }
+        files.append(("big.bin", 10_000_000))         // over maxFile: never read ahead
+        files[30].size += 5                            // f30 changed size since the scan
+        let reads = SourceReads(options: CopyOptions(), hooks: CopyTestHooks())
+        let pre = FilePrefetcher(root: dir, files: files, reads: reads, workers: 4, budget: 200_000, maxFile: 1_000_000, chunk: 1 << 20)
+        defer { pre.stop() }
+        var handed = 0
+        for (i, f) in files.enumerated() where i % 3 != 1 {
+            Thread.sleep(forTimeInterval: 0.01)        // a copy writing the previous file meanwhile
+            let got = pre.take(f.path)
+            if got != nil { handed += 1 }
+            if f.path == "big.bin" || i == 30 { XCTAssertNil(got, f.path); continue }
+            // A file may come back nil only if the workers never reached it; then the copy reads it.
+            if let l = got {
+                XCTAssertEqual(Data(bytes: l.ptr, count: l.count), contents[f.path], f.path)
+            }
+        }
+        XCTAssertGreaterThan(handed, 15, "the workers read ahead of the copy")
+        XCTAssertNil(pre.take("f01.bin"), "a file passed by is never handed out later")
     }
 
     /// A write-protected card with locked clips (the exFAT read-only attribute shows as `uchg` on

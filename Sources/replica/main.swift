@@ -621,7 +621,11 @@ func main() -> Int32 {
             var opt = CopyOptions()
             if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
             opt.incremental = true
-            let units = folders.map { TapeSession.Unit(name: $0.lastPathComponent, source: $0, pathOnTape: $0.lastPathComponent, bytes: folderBytes($0)) }
+            // A link to a folder (a share's folder linked from elsewhere) is archived under the link's name.
+            let units = folders.map { f -> TapeSession.Unit in
+                let src = f.resolvingSymlinksInPath()
+                return TapeSession.Unit(name: f.lastPathComponent, source: src, pathOnTape: f.lastPathComponent, bytes: folderBytes(src))
+            }
             var progress = TapeSessionProgress(tape: tape, items: units.map { .init(name: $0.name, bytes: $0.bytes) })
             let lock = NSLock()
             var lastLine = Date()

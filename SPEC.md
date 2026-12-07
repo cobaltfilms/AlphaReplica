@@ -285,6 +285,20 @@ cross-vendor LTFS 2.4.8.2 and macFUSE, so there are no new kexts.
     the middle of the read-back). A power cut costs at most 30 minutes of writing, redone on resume;
   - reading back runs at the drive's speed (290–300 MB/s).
   The same 80 GB session, written, read back and sealed: 20 min 15 s before, 13 min 46 s after.
+- **Speed from a share** (2026-12-07, the archive's NAS over 10 GbE, a folder of 4,430 camera files
+  of about 30 MB): the share answers each file after a round trip, so files read one after the
+  other came at 277 MB/s (one big file: 800 MB/s), and the tape was written at 155–160 MB/s.
+  - the next files are read ahead, four at once, while the current one is written
+    (`FilePrefetcher`, up to 1 GB in memory, files up to 256 MB; bigger ones stream as before):
+    the share then gives 715 MB/s and the tape is written at its own speed, 248 MB/s, most of the time;
+  - the pieces of every file read again from the source once the write is done (the spot check)
+    are read four files at once too: 25 s instead of 100 s for 5,926 files, about
+    5 minutes saved for a film of 26,000 (the drive stands still meanwhile). From a card, one file
+    after the other as before.
+  The same 95 GB folder, written, read back and sealed: written at 130 MB/s on average before
+  (155–160 while the data flowed), 173 MB/s after (248 while it flowed); 22 min 30 s before, 18 min after.
+  What remains is the drive's: it slows down for about a minute now and then (LTFS waits on it), and
+  the session's first minute (mount, scan of the share, positioning at the end of the data).
 - **Spanning:** the planner never splits a *unit* (a film, a shoot day, a card folder;
   the user picks the unit) across tapes. Cockpit's knapsack rule (`archivage.ts`)
   becomes the default planner. Tape requests are shown before the session starts.

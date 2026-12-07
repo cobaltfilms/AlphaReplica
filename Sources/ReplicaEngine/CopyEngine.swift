@@ -196,6 +196,15 @@ public final class CopyEngine {
         // Spot check: per file, the hashes of a few windows as first read (window offset → hash).
         let window = Self.spotWindow(bufferSize: opt.bufferSize)
         var spotFirst: [String: [UInt64: String]] = [:]
+        // Files read ahead, several at once, while the current one is written (tape from a share).
+        // Only those the copy is expected to read: not what an earlier run already copied.
+        let prefetch = opt.prefetchFiles > 0
+            ? FilePrefetcher(root: spec.source,
+                             files: scan.files.filter { already[$0.path] == nil }.map { ($0.path, $0.size) },
+                             reads: reads, workers: opt.prefetchFiles, budget: opt.prefetchBytes,
+                             maxFile: opt.prefetchMaxFile, chunk: opt.bufferSize)
+            : nil
+        defer { prefetch?.stop() }
 
         do {
             for file in scan.files {
@@ -259,6 +268,7 @@ public final class CopyEngine {
                     var firstReads: [UInt64: String] = [:]
                     let hashes = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: write,
                                               options: opt, buffers: ring, flush: opt.flushEachFile, reads: reads,
+                                              preloaded: prefetch?.take(file.path),
                                               spot: (plan, window, { firstReads[$0] = $1 }),
                                               onBytes: { read, wrote in
                                                   progress.sourceBytesRead += UInt64(read)
@@ -344,42 +354,64 @@ public final class CopyEngine {
         }
         if !spotFirst.isEmpty {
             onEvent(.phase(.rereadingSource))
-            for file in scan.files {
-                guard let first = spotFirst[file.path] else { continue }
-                if isCancelled { try? journal?.setState(spec.id, .interrupted); throw CopyError.cancelled }
-                let fd: Int32
-                do { fd = try FileIO.openRead(spec.source.appendingPathComponent(file.path).path) } catch {
-                    if reads.disconnected(error) {
-                        try? journal?.setState(spec.id, .interrupted)
-                        throw CopyError.sourceRead(path: file.path, detail: "the source was disconnected (\(error))")
+            // Several files at once when the copy read several at once (a share: one round trip per
+            // file), else one after the other as a card prefers. Each file's outcome is applied in order.
+            struct Spot { var checks = 0; var mismatches: [(off: UInt64, n: Int)] = []; var changed = false
+                          var openFailed = false; var gone: String?; var cancelled = false }
+            let toCheck = scan.files.filter { spotFirst[$0.path] != nil }
+            let nextFile = Locked(0)
+            let outcomes = Locked([Int: Spot]())
+            let stop = Locked(false)
+            DispatchQueue.concurrentPerform(iterations: max(1, min(opt.prefetchFiles, toCheck.count))) { _ in
+                let buf = UnsafeMutableRawPointer.allocate(byteCount: window, alignment: 16384)
+                defer { buf.deallocate() }
+                while true {
+                    let i = nextFile.with { v -> Int in defer { v += 1 }; return v }
+                    guard i < toCheck.count else { return }
+                    let file = toCheck[i]
+                    var o = Spot()
+                    defer { outcomes.with { $0[i] = o } }
+                    if isCancelled || stop.get { o.cancelled = true; continue }
+                    let fd: Int32
+                    do { fd = try FileIO.openRead(spec.source.appendingPathComponent(file.path).path) } catch {
+                        if reads.disconnected(error) { o.gone = "the source was disconnected (\(error))"; stop.with { $0 = true } }
+                        else { o.openFailed = true }
+                        continue
                     }
-                    reads.health.with { $0.failedReads.append(.init(path: file.path, offset: 0, detail: "could not be opened again")) }
-                    continue
-                }
-                defer { close(fd) }
-                for (off, hash) in first.sorted(by: { $0.key < $1.key }) {
-                    let len = Int(min(UInt64(window), file.size - off))
-                    let got: Int
-                    do { got = try reads.read(fd, path: file.path, ring[0], len, off) } catch {
-                        if reads.disconnected(error) {
-                            try? journal?.setState(spec.id, .interrupted)
-                            throw CopyError.sourceRead(path: file.path, detail: "\(error)")
+                    defer { close(fd) }
+                    for (off, hash) in spotFirst[file.path]!.sorted(by: { $0.key < $1.key }) {
+                        let len = Int(min(UInt64(window), file.size - off))
+                        let got: Int
+                        do { got = try reads.read(fd, path: file.path, buf, len, off) } catch {
+                            if reads.disconnected(error) { o.gone = "\(error)"; stop.with { $0 = true }; break }
+                            if changedSinceScan(file) { o.changed = true; break }
+                            continue
                         }
-                        if changedSinceScan(file) { changedWhileCopied(file); break }
-                        continue
-                    }
-                    guard got == len else {
-                        if changedSinceScan(file) { changedWhileCopied(file); break }
-                        continue
-                    }
-                    let n = got
-                    let again = Self.windowHash(UnsafeRawBufferPointer(start: ring[0], count: n))
-                    if again != hash && changedSinceScan(file) { changedWhileCopied(file); break }
-                    reads.health.with { h in
-                        h.spotChecks += 1
-                        if again != hash { h.spotMismatches.append(.init(path: file.path, offset: off, detail: "\(n) bytes read differently")) }
+                        guard got == len else {
+                            if changedSinceScan(file) { o.changed = true; break }
+                            continue
+                        }
+                        let again = Self.windowHash(UnsafeRawBufferPointer(start: buf, count: got))
+                        if again != hash && changedSinceScan(file) { o.changed = true; break }
+                        o.checks += 1
+                        if again != hash { o.mismatches.append((off, got)) }
                     }
                 }
+            }
+            let done = outcomes.get
+            for (i, file) in toCheck.enumerated() {
+                guard let o = done[i] else { continue }
+                if let why = o.gone {
+                    try? journal?.setState(spec.id, .interrupted)
+                    throw CopyError.sourceRead(path: file.path, detail: why)
+                }
+                if o.cancelled { try? journal?.setState(spec.id, .interrupted); throw CopyError.cancelled }
+                if o.openFailed { reads.health.with { $0.failedReads.append(.init(path: file.path, offset: 0, detail: "could not be opened again")) } }
+                reads.health.with { h in
+                    h.spotChecks += o.checks
+                    for m in o.mismatches { h.spotMismatches.append(.init(path: file.path, offset: m.off, detail: "\(m.n) bytes read differently")) }
+                }
+                if o.changed { changedWhileCopied(file) }
             }
         }
         if opt.rereadSource || reads.health.get.verdict != .good {
@@ -595,16 +627,27 @@ public final class CopyEngine {
     /// Resumes a `.replica-partial` left by an interrupted run when every target has one.
     private func copyFile(_ file: SourceFile, from source: URL, to destinations: [URL], writeTo: [Int],
                           options opt: CopyOptions, buffers bufs: [UnsafeMutableRawPointer], flush: Bool,
-                          reads: SourceReads,
+                          reads: SourceReads, preloaded: FilePrefetcher.Loaded? = nil,
                           spot: (plan: [UInt64], window: Int, record: (UInt64, String) -> Void),
                           onBytes: (Int, [Int]) -> Void,
                           veto: (Int, [HashAlgorithm: String]) -> String?,
                           onDestFailure: (Int, FileFailure.Kind, String) -> Void) throws -> [HashAlgorithm: String] {
         let srcURL = source.appendingPathComponent(file.path)
+        // Read ahead already (whole, in memory): the source is not opened again.
         let src: Int32
-        do { src = try FileIO.openRead(srcURL.path) }
-        catch { throw CopyError.sourceRead(path: file.path, detail: "\(error)") }
-        defer { close(src) }
+        if preloaded != nil { src = -1 } else {
+            do { src = try FileIO.openRead(srcURL.path) }
+            catch { throw CopyError.sourceRead(path: file.path, detail: "\(error)") }
+        }
+        defer { if src >= 0 { close(src) } }
+        /// A chunk of the source at `offset`: from memory when read ahead, else read into `buf`.
+        func chunkAt(_ offset: UInt64, _ count: Int, into buf: UnsafeMutableRawPointer) throws -> (UnsafeMutableRawPointer, Int) {
+            if let l = preloaded {
+                let at = Int(min(offset, UInt64(l.count)))
+                return (l.ptr + at, min(count, l.count - at))
+            }
+            return (buf, try reads.read(src, path: file.path, buf, count, offset))
+        }
 
         let partial: [Int: URL] = Dictionary(uniqueKeysWithValues: writeTo.map {
             ($0, destinations[$0].appendingPathComponent(file.path + ".replica-partial"))
@@ -653,12 +696,12 @@ public final class CopyEngine {
         // Re-hash the part already on the destinations (read only).
         while offset < resumeAt {
             let want = Int(min(UInt64(opt.bufferSize), resumeAt - offset))
-            let n: Int
-            do { n = try reads.read(src, path: file.path, bufs[0], want, offset) }
+            let base: UnsafeMutableRawPointer, n: Int
+            do { (base, n) = try chunkAt(offset, want, into: bufs[0]) }
             catch { throw CopyError.sourceRead(path: file.path, detail: "\(error)") }
             if n == 0 { break }
-            sample(bufs[0], n, at: offset)
-            hasher.update(UnsafeRawBufferPointer(start: bufs[0], count: n))
+            sample(base, n, at: offset)
+            hasher.update(UnsafeRawBufferPointer(start: base, count: n))
             offset += UInt64(n)
             onBytes(n, [])
         }
@@ -667,17 +710,17 @@ public final class CopyEngine {
             if isCancelled { drain(); throw CopyError.cancelled }
             inFlight[idx]?.wait()
             inFlight[idx] = nil
-            let n: Int
+            let base: UnsafeMutableRawPointer, n: Int
             do {
                 try hooks.beforeChunk?(file.path, offset)
-                n = try reads.read(src, path: file.path, bufs[idx], opt.bufferSize, offset)
+                (base, n) = try chunkAt(offset, opt.bufferSize, into: bufs[idx])
             } catch {
                 drain()
                 throw CopyError.sourceRead(path: file.path, detail: "\(error)")
             }
             if n == 0 { break }
-            sample(bufs[idx], n, at: offset)
-            let chunk = UnsafeRawBufferPointer(start: bufs[idx], count: n)
+            sample(base, n, at: offset)
+            let chunk = UnsafeRawBufferPointer(start: base, count: n)
             let g = DispatchGroup()
             hasher.updateInOrder(chunk, group: g)
             let at = offset

@@ -33,6 +33,13 @@ public struct CopyOptions: Codable, Sendable, Equatable {
     /// drive while nothing is read, at every file; instead the files are flushed together once the
     /// copy is done, before read-back (so read-back reads the medium, not a cache).
     public var flushEachFile = true
+    /// How many files are read at once ahead of the one being copied (0: none, one after the other).
+    /// A network share answers each file after a round trip: a folder of mid-size files then comes
+    /// far slower than the share can give (see `FilePrefetcher`). On for tape.
+    public var prefetchFiles = 0
+    /// Memory for the files read ahead, and the largest file read that way (bigger ones stream).
+    public var prefetchBytes = 1 << 30
+    public var prefetchMaxFile = 256 << 20
     public var extraIgnorePatterns: [String] = []
     /// Watch-folder / shuttle mode: a file already sealed on a destination (same size and
     /// date in that destination's MHL) keeps its recorded hash; it is neither re-read nor
@@ -61,6 +68,9 @@ public struct CopyOptions: Codable, Sendable, Equatable {
         bufferSize = try c.decodeIfPresent(Int.self, forKey: .bufferSize) ?? b.bufferSize
         readAheadBytes = try c.decodeIfPresent(Int.self, forKey: .readAheadBytes) ?? b.readAheadBytes
         flushEachFile = try c.decodeIfPresent(Bool.self, forKey: .flushEachFile) ?? b.flushEachFile
+        prefetchFiles = try c.decodeIfPresent(Int.self, forKey: .prefetchFiles) ?? b.prefetchFiles
+        prefetchBytes = try c.decodeIfPresent(Int.self, forKey: .prefetchBytes) ?? b.prefetchBytes
+        prefetchMaxFile = try c.decodeIfPresent(Int.self, forKey: .prefetchMaxFile) ?? b.prefetchMaxFile
         extraIgnorePatterns = try c.decodeIfPresent([String].self, forKey: .extraIgnorePatterns) ?? b.extraIgnorePatterns
         incremental = try c.decodeIfPresent(Bool.self, forKey: .incremental) ?? b.incremental
         healAttempts = try c.decodeIfPresent(Int.self, forKey: .healAttempts) ?? b.healAttempts

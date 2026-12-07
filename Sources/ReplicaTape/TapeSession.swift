@@ -99,6 +99,8 @@ public final class TapeSession {
         // not after each one (each flush drains the drive while nothing is read).
         opts.readAheadBytes = max(opts.readAheadBytes, 512 << 20)
         opts.flushEachFile = false
+        // A folder of mid-size files on a share comes one round trip per file: read four ahead at once.
+        opts.prefetchFiles = max(opts.prefetchFiles, 4)
         if !opts.algorithms.contains(.xxh64) { opts.algorithms.append(.xxh64) }   // what Cockpit and Canister catalogues read
         var result = Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
 
