@@ -18,12 +18,16 @@ public struct DriveHolder: Equatable, Sendable, Codable {
 
 /// One lock file per drive (`flock`), so two AlphaReplica processes — or two drivers in one — never
 /// use a drive at once. The lock goes with the process: a crash frees the drive. A driver claims
-/// a drive for a whole session and for each look at it; claims nest (counted).
+/// a drive for a whole session and for each look at it; claims nest (counted). An exclusive claim
+/// (an eject) is taken only when this driver holds no claim on the drive, atomically, and while it
+/// lasts only its own thread may nest claims: a session of the same driver cannot slip in.
 final class DriveLocks {
     let folder: URL
     private let lock = NSLock()
     private var fds: [String: Int32] = [:]
     private var counts: [String: Int] = [:]
+    /// The thread that holds an exclusive claim on a drive.
+    private var exclusive: [String: pthread_t] = [:]
 
     init(folder: URL) { self.folder = folder }
 
@@ -35,10 +39,22 @@ final class DriveLocks {
     /// drive (`holder`) takes it shared for an instant, which must not make a claim fail.
     static let claimPatience: TimeInterval = 0.25
 
-    /// Takes the drive (or counts one more claim when this driver already has it).
-    func claim(_ drive: String) throws {
+    /// Why an exclusive claim, or a claim beside one, is refused: this driver already uses the drive.
+    struct HeldHere: Error, CustomStringConvertible {
+        var drive: String
+        var description: String { "Drive \(drive) is in use by this AlphaReplica." }
+    }
+
+    /// Takes the drive (or counts one more claim when this driver already has it). `exclusive`: only
+    /// when this driver holds no claim on it (else `HeldHere`), checked and taken in one step.
+    func claim(_ drive: String, exclusive wanted: Bool = false) throws {
         lock.lock(); defer { lock.unlock() }
-        if let n = counts[drive], n > 0 { counts[drive] = n + 1; return }
+        if let n = counts[drive], n > 0 {
+            if wanted { throw HeldHere(drive: drive) }
+            if let owner = exclusive[drive], pthread_equal(owner, pthread_self()) == 0 { throw HeldHere(drive: drive) }
+            counts[drive] = n + 1
+            return
+        }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let fd = open(url(drive).path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw TapeError("Cannot open the lock of drive \(drive): \(String(cString: strerror(errno)))") }
@@ -56,6 +72,7 @@ final class DriveLocks {
         _ = me.withCString { pwrite(fd, $0, strlen($0), 0) }
         fds[drive] = fd
         counts[drive] = 1
+        if wanted { exclusive[drive] = pthread_self() }
     }
 
     func release(_ drive: String) {
@@ -63,6 +80,7 @@ final class DriveLocks {
         guard let n = counts[drive], n > 0 else { return }
         if n > 1 { counts[drive] = n - 1; return }
         counts[drive] = 0
+        exclusive[drive] = nil
         // Emptied first: the file never names a holder that has gone.
         if let fd = fds.removeValue(forKey: drive) { ftruncate(fd, 0); flock(fd, LOCK_UN); close(fd) }
     }
@@ -188,10 +206,13 @@ public final class TapeDriveScheduler {
     /// Look again at the next chance: Check pressed, the planner's `recheck`, an eject by AlphaReplica.
     public func lookSoon(_ id: String) { update(id) { $0.lookSoon = true } }
 
-    public func take(_ id: String, for job: String) throws {
+    /// Takes the drive for `job`. A drive another job uses is refused, unless that use is one of
+    /// `handingOver` (the app's read-only "mount" to browse a tape: the job unmounts it first, under
+    /// its own claim of the drive, `TapeDriver.takeOverBrowseMount`).
+    public func take(_ id: String, for job: String, handingOver: Set<String> = []) throws {
         lock.lock(); defer { lock.unlock() }
         guard let i = drives.firstIndex(where: { $0.id == id }) else { throw TapeError("There is no drive \(id).") }
-        if let other = drives[i].usedBy, other != job { throw TapeError("Drive \(id) runs another job (\(other)).") }
+        if let other = drives[i].usedBy, other != job, !handingOver.contains(other) { throw TapeError("Drive \(id) runs another job (\(other)).") }
         if let h = drives[i].heldBy { throw TapeError("Drive \(id) is in use by \(h.description).") }
         drives[i].usedBy = job
     }

@@ -361,14 +361,22 @@ public enum TapeRestore {
     }
 
     /// `paths` are relative to the tape root (files or folders). They land under `destination` with the same structure.
+    /// `eject`: the tape comes out once unmounted, from the one read-only mount of the restore (LTFS's
+    /// eject option), not from a mount of its own afterwards; whether it did is for the caller to
+    /// look (`TapeEject.look`), even when this throws once mounted. `identified`: the caller read
+    /// the tape's name from the drive seconds ago, so it is not read again before the restore's mount
+    /// (that mount checks it: a different volume is not read, though with `eject` it comes out).
     public static func restore(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
-                               destination: URL, onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
+                               destination: URL, eject: Bool = false, identified: Bool = false,
+                               onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
         try driver.claim(drive: drive)
         defer { driver.release(drive: drive) }
-        let loaded = try driver.loadedTape(in: drive)
-        guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
+        if !identified {
+            let loaded = try driver.loadedTape(in: drive)
+            guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
+        }
         // Read-only: a restore never writes to the tape.
-        let root = try driver.mount(drive: drive, readOnly: true)
+        let root = try driver.mount(drive: drive, readOnly: true, ejectAtUnmount: eject)
         var result: Result
         do { result = try restoreMounted(root: root, paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog, destination: destination, onEvent: onEvent) }
         catch { try? driver.unmount(drive: drive); throw error }

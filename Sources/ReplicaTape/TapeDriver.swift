@@ -43,10 +43,20 @@ public protocol TapeDriver: AnyObject {
     /// What the copy engine should do on these drives besides writing (a simulated drive's speed or
     /// failure); nil for a real drive.
     func copyHooks(for drives: [String]) -> CopyTestHooks?
+    /// Takes the drive only when this driver holds no claim on it (checked and taken at once), and
+    /// keeps any other thread of this driver from nesting a claim meanwhile: what an eject needs.
+    /// Throws when the drive is in use here or elsewhere.
+    func claimExclusively(drive: String) throws
     /// Takes the tape out of `drive`. Only an idle drive: refused while anything mounts or claims it
     /// (this AlphaReplica included: unmount first), and never a drive another program holds. With
-    /// `tape`, only when the drive holds that volume. A driver that cannot eject throws.
-    func eject(drive: String, tape: String?) throws
+    /// `tape`, only when the drive holds that volume; `identified`: the caller has just read that
+    /// name from the drive (a look seconds ago), so no mount is spent reading it again — LTFS then
+    /// checks the name on its one ejecting mount. A driver that cannot eject throws. Returning is
+    /// not proof the tape came out: `TapeEject.ejectAndLook` looks.
+    func eject(drive: String, tape: String?, identified: Bool) throws
+    /// Mounts as `mount(drive:readOnly:)`; with `ejectAtUnmount`, the tape comes out when it is
+    /// unmounted (LTFS's `eject` option: one mount for a restore and its eject).
+    func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool) throws -> URL
     /// Whether `eject` can take out a blank (or non-LTFS) tape: LTFS ejects only a tape it can mount.
     var canEjectBlank: Bool { get }
 }
@@ -59,12 +69,27 @@ public extension TapeDriver {
     func claim(drive: String) throws {}
     func release(drive: String) {}
     func copyHooks(for drives: [String]) -> CopyTestHooks? { nil }
-    func eject(drive: String, tape: String?) throws { throw TapeError("Ejecting a tape is not available with \(name) yet: use the drive's eject button.") }
+    func claimExclusively(drive: String) throws { try claim(drive: drive) }
+    func eject(drive: String, tape: String?, identified: Bool) throws { throw TapeError("Ejecting a tape is not available with \(name) yet: use the drive's eject button.") }
+    /// The tape named (or any) is identified from the drive first.
+    func eject(drive: String, tape: String?) throws { try eject(drive: drive, tape: tape, identified: false) }
+    func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool) throws -> URL {
+        if ejectAtUnmount { throw TapeError("Ejecting a tape is not available with \(name) yet: use the drive's eject button.") }
+        return try mount(drive: drive, readOnly: readOnly)
+    }
     var canEjectBlank: Bool { false }
     /// Mounted for writing.
     func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
     /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
     func loadedTape(in drive: String) throws -> String? { try tapeInfo(in: drive)?.name }
+    /// A job takes a drive this driver mounted read-only to browse: the drive is claimed for the job
+    /// first, then the browse mount is unmounted under that claim, so no other AlphaReplica process
+    /// takes the drive between that unmount and the job's own mount. Returns with the claim held:
+    /// the caller releases it once the job is over (the job's own claims nest inside it).
+    func takeOverBrowseMount(drive: String) throws {
+        try claim(drive: drive)
+        do { try unmount(drive: drive) } catch { release(drive: drive); throw error }
+    }
     /// The defaults Canister uses (Discovery Channel layout, compression on), on a tape that holds no LTFS volume.
     func format(drive: String, name: String, serial: String) throws {
         try format(drive: drive, TapeFormat(name: name, serial: serial))
@@ -207,6 +232,8 @@ public final class FolderTapeDriver: TapeDriver {
     private var mountHeld: Set<String> = []
     private var mounted: [String: URL] = [:]
     private var mountedReadOnly: [String: Bool] = [:]
+    /// Drives whose tape comes out at unmount (`mount(drive:readOnly:ejectAtUnmount:)`).
+    private var ejectAtUnmount: Set<String> = []
     private var savedModes: [String: [String: mode_t]] = [:]
     /// Every mount, in order, and whether it was read-only (tests check a restore never mounts for writing).
     public private(set) var mountLog: [(drive: String, readOnly: Bool)] = []
@@ -281,6 +308,7 @@ public final class FolderTapeDriver: TapeDriver {
 
     public func holder(of drive: String) -> DriveHolder? { readState().holders[drive] ?? locks.holder(drive) }
     public func claim(drive: String) throws { try check(drive); try locks.claim(drive) }
+    public func claimExclusively(drive: String) throws { try check(drive); try locks.claim(drive, exclusive: true) }
     public func release(drive: String) { locks.release(drive) }
 
     public func tapeInfo(in drive: String) throws -> TapeInfo? {
@@ -332,6 +360,13 @@ public final class FolderTapeDriver: TapeDriver {
         load(name, in: drive)
     }
 
+    /// As LTFS's `eject` option: the drive is emptied when this mount is unmounted.
+    public func mount(drive: String, readOnly: Bool, ejectAtUnmount eject: Bool) throws -> URL {
+        let root = try mount(drive: drive, readOnly: readOnly)
+        if eject { lock.lock(); ejectAtUnmount.insert(drive); lock.unlock() }
+        return root
+    }
+
     /// As LTFS's `-o ro`: a read-only mount refuses writes (its folders lose their write permission
     /// until unmounted), and a drive mounted for writing is not handed out read-only.
     public func mount(drive: String, readOnly: Bool) throws -> URL {
@@ -367,7 +402,9 @@ public final class FolderTapeDriver: TapeDriver {
             return
         }
         if let modes { for (path, mode) in modes { chmod(path, mode) } }
-        lock.lock(); mountHeld.remove(drive); mounted[drive] = nil; mountedReadOnly[drive] = nil; savedModes[drive] = nil; lock.unlock()
+        lock.lock(); mountHeld.remove(drive); mounted[drive] = nil; mountedReadOnly[drive] = nil; savedModes[drive] = nil
+        let eject = ejectAtUnmount.remove(drive) != nil; lock.unlock()
+        if eject { changeState { $0.slots[drive] = .empty } }
         if held { release(drive: drive) }
     }
 
@@ -422,12 +459,13 @@ public final class FolderTapeDriver: TapeDriver {
     /// (by this driver too: a session, a look), held by "another program", or empty; with `tape`,
     /// when it holds another one.
     public var canEjectBlank: Bool { true }
-    public func eject(drive: String, tape: String?) throws {
+    public func eject(drive: String, tape: String?, identified: Bool) throws {
         try check(drive)
         lock.lock(); let held = mountHeld.contains(drive); lock.unlock()
         if held { throw TapeError("Drive \(drive) is mounted: unmount it first, then eject.") }
-        if locks.isClaimed(drive) { throw TapeError("Drive \(drive) is in use by this AlphaReplica: nothing was ejected.") }
-        try claim(drive: drive)
+        // Claimed only if nothing of this AlphaReplica's holds it, in one step (a session claiming
+        // the drive in between is refused, not nested).
+        do { try claimExclusively(drive: drive) } catch is DriveLocks.HeldHere { throw TapeError("Drive \(drive) is in use by this AlphaReplica: nothing was ejected.") }
         defer { release(drive: drive) }
         opened(drive)
         switch slot(drive) {
@@ -880,6 +918,7 @@ public final class LTFSDriver: TapeDriver {
     }
 
     public func claim(drive: String) throws { try locks.claim(drive) }
+    public func claimExclusively(drive: String) throws { try locks.claim(drive, exclusive: true) }
     public func release(drive: String) { locks.release(drive) }
 
     /// LTFS, mkltfs, macFUSE, then every drive: one another program holds is only named (from the
@@ -1167,7 +1206,10 @@ public final class LTFSDriver: TapeDriver {
         throw TapeError("Drive \(drive) is being mounted, or unmounted, by an ltfs (pid \(b.pid)) that this AlphaReplica is not waiting for: try again in a minute.")
     }
 
-    public func mount(drive: String, readOnly: Bool) throws -> URL { try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: false) }
+    public func mount(drive: String, readOnly: Bool) throws -> URL { try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: false, timeout: 600) }
+    public func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool) throws -> URL {
+        try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: ejectAtUnmount, timeout: 600)
+    }
 
     /// Starts `ltfs -f` (it stays running while the tape is mounted) and waits until the mount
     /// point is an LTFS volume, ltfs gives up, or `timeout` passes. A mount already in place is
@@ -1176,7 +1218,7 @@ public final class LTFSDriver: TapeDriver {
     /// read-only one is mounted again for writing. The drive is claimed until `unmount`.
     /// `ejectAtUnmount`: LTFS's `eject` option, the cartridge comes out once unmounted (to confirm on
     /// the archive Mac's drives, SPEC § 3.8 step 0).
-    public func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool, timeout: TimeInterval = 600) throws -> URL {
+    public func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool, timeout: TimeInterval) throws -> URL {
         try refuseIfBusy(drive)
         stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
         if held, readOnly, state(mountPoint(drive)) == false {
@@ -1361,29 +1403,36 @@ public final class LTFSDriver: TapeDriver {
 
     /// LTFS ejects through its `eject` mount option (docs/bridge.md § 7): the tape is mounted
     /// read-only with it, then unmounted, and comes out. Only an idle drive: no mount of anybody's,
-    /// no claim of this AlphaReplica's, no other program on it. A blank or non-LTFS tape cannot be
-    /// mounted, so it is not ejected (the drive's button does it). With `tape`, the volume is read
-    /// first (a read-only mount) and only that one is ejected. Not yet tried on the archive Mac's
-    /// drives (SPEC § 3.8 step 0).
+    /// no claim of this AlphaReplica's (taken exclusively: nothing of this process slips in), no
+    /// other program on it. A blank or non-LTFS tape cannot be mounted, so it is not ejected (the
+    /// drive's button does it). With `tape`: unless `identified` (the caller read that name from the
+    /// drive seconds ago), the volume is read first (a read-only mount) and only that one is
+    /// ejected — two mounts; `identified`, one mount, the name checked on it (a different volume is
+    /// still ejected: LTFS's option acts at unmount, so the error says so). Each mount may let LTFS
+    /// write an index (§ 10). Not yet tried on the archive Mac's drives (SPEC § 3.8 step 0).
     public var canEjectBlank: Bool { false }
-    public func eject(drive: String, tape: String?) throws {
+    public func eject(drive: String, tape: String?, identified: Bool) throws {
         try refuseIfBusy(drive)
-        if locks.isClaimed(drive) { throw TapeError("Drive \(drive) is in use by this AlphaReplica: nothing was ejected.") }
         stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
         if held { throw TapeError("Drive \(drive) is mounted: unmount it first (LTFS writes its index), then eject.") }
-        if let why = mountSign(drive) { throw TapeError("Drive \(drive) is not idle (\(why)): nothing was ejected.") }
-        try claim(drive: drive)
+        do { try claimExclusively(drive: drive) } catch is DriveLocks.HeldHere { throw TapeError("Drive \(drive) is in use by this AlphaReplica: nothing was ejected.") }
         defer { release(drive: drive) }
-        if let tape {
+        if let why = mountSign(drive) { throw TapeError("Drive \(drive) is not idle (\(why)): nothing was ejected.") }
+        if let tape, !identified {
             let info = try tapeInfo(in: drive)
             guard let name = info?.name else { throw TapeError("Drive \(drive) holds a blank or non-LTFS tape, not \(tape): LTFS cannot eject it; use the drive's button.") }
             guard name == tape else { throw TapeError("Drive \(drive) holds \(name), not \(tape): nothing was ejected.") }
         }
-        do { _ = try mount(drive: drive, readOnly: true, ejectAtUnmount: true) } catch let e as TapeError {
+        let mp: URL
+        do { mp = try mount(drive: drive, readOnly: true, ejectAtUnmount: true) } catch let e as TapeError {
             if e.description.contains(Self.notPartitioned) { throw TapeError("Drive \(drive) holds a blank or non-LTFS tape: LTFS cannot eject it; use the drive's button.") }
             if e.description.contains(Self.noMedium) { throw TapeError.noTape(drive) }
             throw e
         }
+        let found = Self.volumeName(mp)
         try unmount(drive: drive)
+        if let tape, identified, found != tape {
+            throw TapeError("Drive \(drive) held \(found ?? "an unnamed volume"), not \(tape): LTFS ejected it all the same (its eject option acts at unmount).")
+        }
     }
 }

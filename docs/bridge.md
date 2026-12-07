@@ -616,7 +616,10 @@ The planner then reads the new catalogue from the export (§ 1) as usual.
 5. **Verifying**: every restored file is read back from the destination and compared with what
    was read from the tape; one that differs is copied again once.
 6. When every file of the job is verified, an ASC MHL generation listing them is written in
-   `<destination>/<folder>/ascmhl/`. The tape is unmounted (ejected when `eject` is true).
+   `<destination>/<folder>/ascmhl/`. The tape is unmounted (ejected when `eject` is true: the
+   restore's own read-only mount carries LTFS's eject option, so the tape comes out at that
+   unmount — one mount for the restore and its eject, not a mount of its own afterwards; the drive
+   is then looked at to say whether it came out).
 
 ### Result
 
@@ -656,6 +659,12 @@ at that moment: no AlphaReplica job uses the drive, no other program has it moun
 in it is the one named. Result `done`, or `refused` with `code` `in_use`, `busy`, `other_tape`,
 `empty`, `blank` or `unsupported`. It goes through LTFS (the tape is mounted read-only with LTFS's
 eject option, then unmounted: about a minute), so a blank or non-LTFS tape is ejected by hand.
+The name is read from the tape first (one more read-only mount) unless AlphaReplica's own look
+named it under two minutes ago; on the ejecting mount the name is checked again (LTFS's option
+acts at unmount, so a different volume found there comes out all the same, and the result says so).
+**`done` only when the drive is looked at afterwards and answers empty** (an empty drive answers
+without a mount); a tape still in it is `failed`, with the tape named in `message` (precision of
+2026-12-07, after the review of the two-drive code: an eject returning is not a tape out).
 A planner should give an eject a short `expires`. A planner offers an eject only when both hold:
 the agent's last `sync` is under 120 s old (the age a restore asks for too, § 6), and that `sync`
 reports the drive `idle` with that tape in it.
@@ -796,6 +805,12 @@ For each tape a job needs, in this order:
   AlphaReplica unmounts only a tape it mounted itself, or a mount an AlphaReplica left behind when
   it quit or crashed (its `ltfs` then belongs to launchd); never an `ltfs` another living process
   started.
+
+**Each mount may write.** Every mount of a tape, read-only or not, is a chance for LTFS to write an
+index (below), and takes the drive tens of seconds: AlphaReplica mounts no more than it must. A
+restore that ejects mounts once (LTFS's eject option on its read-only mount); an eject mounts once
+when a look named the tape under two minutes ago (else once more to read the name); reading a
+name is one mount; finding a drive empty is none.
 
 **What "read-only" means here.** Restores (§ 6), indexes (§ 7b), ejects (§ 7) and the look that
 reads a tape's name mount it with LTFS's `-o ro`: AlphaReplica writes no file on it. LTFS itself

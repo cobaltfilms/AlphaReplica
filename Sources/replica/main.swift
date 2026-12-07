@@ -685,16 +685,18 @@ func main() -> Int32 {
             return 0
 
         case "tape" where a.positional.first == "eject":
-            // Only an unmounted tape in a drive nobody uses (LTFS: an `-o ro -o eject` mount, then unmount).
+            // Only an unmounted tape in a drive nobody uses (LTFS: an `-o ro -o eject` mount, then unmount;
+            // with --tape, a read-only mount reads its name first).
             let drive = a.value("--drive") ?? "0"
             let d = try tapeDriver(a)
             if let h = d.holder(of: drive) {
                 print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
-            try d.eject(drive: drive, tape: a.value("--tape"))
-            print("✓ drive \(t(drive)): \(t(a.value("--tape") ?? "the tape")) ejected")
-            return 0
+            // The drive is looked at after: « ejected » only when it answers empty.
+            let outcome = try TapeEject.ejectAndLook(driver: d, drive: drive, tape: a.value("--tape"))
+            print("\(outcome == .ejected ? "✓" : "✗") \(t(outcome.words(drive: drive, tape: a.value("--tape"))))")
+            return outcome == .ejected ? 0 : 1
 
         case "tape" where a.positional.first == "write" && a.flags.contains("--duplicate"):
             // `--tape A --drive 0 --tape B --drive 1 --duplicate`: the same folders on both tapes at once.
