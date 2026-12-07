@@ -35,13 +35,17 @@ extension TapeSession {
             return first.sealedUnits.filter { u in results.allSatisfy { $0.sealedUnits.contains(u) } }
         }
         public var isComplete: Bool { results.allSatisfy(\.isComplete) }
+        /// Every item sealed on both tapes, nothing left unresolved on either.
+        public var isClean: Bool { results.allSatisfy(\.isClean) }
     }
 
     /// Writes `units` on both `targets` at once. Throws, with nothing written on either tape, when a
-    /// drive cannot be taken, a tape is not the one named (or blank without `formatIfBlank`), or a
-    /// tape lacks room for every item.
+    /// drive cannot be taken, a tape is not the one named (or blank without `formatIfBlank`), a
+    /// tape lacks room for every item (a blank one: its generation's nominal room, before any format),
+    /// or the tapes are of two generations (unless `mixedGenerations`). A blank tape formatted before
+    /// a later refusal is named in the error.
     public func writeDuplicate(units: [Unit], targets: [Target], generation: Int?, options: CopyOptions,
-                               allowedSourceRoots: [String] = [],
+                               allowedSourceRoots: [String] = [], mixedGenerations: Bool = false,
                                onEvent: @escaping (Event) -> Void = { _ in }) throws -> DuplicateResult {
         guard targets.count == 2 else { throw TapeError("A duplicate writes two tapes, one per drive (\(targets.count) given).") }
         guard Set(targets.map(\.drive)).count == 2 else { throw TapeError("A duplicate needs two different drives.") }
@@ -78,6 +82,19 @@ extension TapeSession {
         // Identified, both, before anything is written or formatted: the right tape (or a blank one
         // that may be formatted), room for everything.
         let needed = units.reduce(UInt64(0)) { $0 + $1.bytes }
+        // Each tape's generation: the one given, else its name's. Two generations in one duplicate
+        // only when asked (`mixedGenerations`): the second copy of an archive is expected to be the
+        // first one's twin.
+        let gens = targets.map { generation ?? TapeName.generation($0.tape) }
+        if !mixedGenerations, let a = gens[0], let b = gens[1], a != b {
+            throw TapeError("\(targets[0].tape) is LTO-\(a) and \(targets[1].tape) LTO-\(b): a duplicate writes two tapes of one generation. Nothing was written on either tape.")
+        }
+        /// Room is counted whole: LTFS never gives room back, so what an earlier, stopped attempt left
+        /// on a tape is not counted off what the items need (a file already there at full size is not
+        /// written again, so the count errs on the safe side).
+        func noRoom(_ tape: String, _ free: UInt64, _ when: String) -> TapeError {
+            TapeError("\(tape) has \(ByteCount.format(free)) left\(when), the items need \(ByteCount.format(needed)) (counted whole: what an earlier, stopped attempt left on a tape still takes its room). Nothing was written on either tape.")
+        }
         var blank = [Bool](repeating: false, count: n)
         for (i, t) in targets.enumerated() {
             onEvent(.status("Checking the tape in drive \(t.drive)"))
@@ -89,34 +106,50 @@ extension TapeSession {
             }
             // The name comes from the tape itself; it is only compared, never used as a path.
             guard name == t.tape else { throw TapeError("Drive \(t.drive) holds \(name), not \(t.tape). Insert \(t.tape). Nothing was written on either tape.") }
-            if let free = info?.usableFree, needed > free {
-                throw TapeError("\(t.tape) has \(ByteCount.format(free)) left, the items need \(ByteCount.format(needed)). Nothing was written on either tape.")
+            if let free = info?.usableFree, needed > free { throw noRoom(t.tape, free, "") }
+        }
+        // A blank tape's room is known only once it is formatted: the items are checked against its
+        // generation's nominal room first, so a plan that cannot fit formats nothing.
+        for (i, t) in targets.enumerated() where blank[i] {
+            if let g = gens[i], LTOGeneration.capacity[g] != nil, needed > LTOGeneration.usable(g) {
+                throw TapeError("The items need \(ByteCount.format(needed)), more than a new LTO-\(g) tape holds (\(ByteCount.format(LTOGeneration.usable(g)))). Nothing was formatted or written.")
             }
         }
-        let gen = generation ?? TapeName.generation(targets[0].tape)
         var formatWarnings: [[String]] = Array(repeating: [], count: n)
+        var formatted: [String] = []
+        /// A refusal after a format says which tapes it formatted: they are new, empty LTFS volumes now.
+        func withFormatted(_ error: Error) -> Error {
+            formatted.isEmpty ? error : TapeError("\(error) \(formatted.joined(separator: " and ")) \(formatted.count == 1 ? "was" : "were") formatted (empty, in the catalogue).")
+        }
         for (i, t) in targets.enumerated() where blank[i] {
             onEvent(.status("Formatting \(t.tape) in drive \(t.drive)"))
             // Identified again under the claim: formatted only if it is still blank.
-            formatWarnings[i] = try TapeFormatting.format(TapeFormat(name: t.tape, serial: Self.serial(for: t.tape)), drive: t.drive, driver: driver,
-                                                          catalog: catalog, generation: gen, confirmed: nil)
+            do {
+                formatWarnings[i] = try TapeFormatting.format(TapeFormat(name: t.tape, serial: Self.serial(for: t.tape)), drive: t.drive, driver: driver,
+                                                              catalog: catalog, generation: gens[i], confirmed: nil)
+            } catch { throw withFormatted(error) }
+            formatted.append(t.tape)
             if let free = try driver.tapeInfo(in: t.drive)?.usableFree, needed > free {
-                throw TapeError("\(t.tape) has \(ByteCount.format(free)) once formatted, the items need \(ByteCount.format(needed)). Nothing was written on either tape.")
+                throw withFormatted(noRoom(t.tape, free, " once formatted"))
             }
         }
         for (i, t) in targets.enumerated() {
-            try catalog.upsertTape(t.tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
+            try catalog.upsertTape(t.tape, generation: gens[i], capacity: gens[i].flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
             results[i].warnings += formatWarnings[i]
         }
         if let added = try? catalog.addPending(), added > 0 { onEvent(.status("\(added) files sealed in an earlier session added to the catalogue")) }
 
-        // Both mounted for writing; each unmounted at the end (on an early throw, here).
+        // Both mounted for writing; each unmounted at the end (on an early throw, here: only the
+        // drives this session mounted — a mount that was refused may be another process's).
         var roots: [URL] = []
+        var mounted: [String] = []
         var unmounted = false
-        defer { if !unmounted { for t in targets { try? driver.unmount(drive: t.drive) } } }
+        defer { if !unmounted { for d in mounted { try? driver.unmount(drive: d) } } }
         for t in targets {
             onEvent(.status("Mounting \(t.tape) in drive \(t.drive)"))
-            roots.append(try driver.mount(drive: t.drive))
+            do { roots.append(try driver.mount(drive: t.drive)) }
+            catch { throw withFormatted(error) }
+            mounted.append(t.drive)
         }
         let tries = max(1, mountTries), pause = mountRetryPause
         func retried(_ check: () throws -> Void) throws {
@@ -151,7 +184,14 @@ extension TapeSession {
             }
             if alive == 0, let f = watches.compactMap(\.failure).first { throw f }
         }
-        hooks.destinationGate = { i in stoppedBox.reason(i) ?? watches[i].failure.map { "\($0)" } }
+        // The gate asks the watch too (at an item's first ask, then at most once a second): the
+        // read-back pass reads no source chunk, so without it a tape that left during the read-back
+        // would be seen only after the engine wrote its seal (on LTFS: into the bare mount point).
+        hooks.destinationGate = { i in
+            if let why = stoppedBox.reason(i) { return why }
+            if (try? watches[i].check()) == nil { return watches[i].failure.map { "\($0)" } ?? "the tape's mount check failed" }
+            return nil
+        }
 
         /// Before an item or a seal on tape `i`: a failed watch stops it (never asked again), else the full check.
         func checkBeforeNext(_ i: Int) {
@@ -206,7 +246,7 @@ extension TapeSession {
         if hold?.start() == true { onEvent(.status("Keeping the Mac at full speed while writing")) }
 
         for u in units {
-            if cancelled { failedEverywhere(u, "stopped"); continue }
+            if cancelled { failedEverywhere(u, Self.stoppedWhy); continue }
             for i in 0..<n { checkBeforeNext(i) }
             for i in 0..<n { if let why = stoppedBox.reason(i) { failed(u, on: i, why) } }
             var dests: [URL] = []
@@ -240,7 +280,9 @@ extension TapeSession {
             } catch {
                 // Every tape left (the watches) or the source failed: the item fails where it was written.
                 for i in on {
-                    if let f = watches[i].failure { stop(i, "\(f)"); failed(u, on: i, "\(f)") } else { failed(u, on: i, "\(error)") }
+                    if let f = watches[i].failure { stop(i, "\(f)"); failed(u, on: i, "\(f)") }
+                    else if case CopyError.cancelled = error { failed(u, on: i, Self.stoppedWhy) }
+                    else { failed(u, on: i, "\(error)") }
                 }
             }
         }
@@ -256,7 +298,7 @@ extension TapeSession {
         }
 
         for w in written {
-            if cancelled { for i in w.on { failed(w.unit, on: i, "stopped") }; continue }
+            if cancelled { for i in w.on { failed(w.unit, on: i, Self.stoppedWhy) }; continue }
             for i in w.on { checkBeforeNext(i) }
             var on = w.on
             for i in w.on { if let why = stoppedBox.reason(i) { failed(w.unit, on: i, why); on.remove(i) } }
@@ -292,14 +334,16 @@ extension TapeSession {
                             try catalog.keepForLater(rows)
                             results[i].warnings.append("\(w.unit.name) is sealed on \(targets[i].tape), but the catalogue could not take its files now (\(error)); they are kept and added at the next session or export.")
                         } catch let kept {
-                            results[i].warnings.append("\(w.unit.name) is sealed on \(targets[i].tape), but its files are not in the catalogue (\(error); \(kept)). The tape's own index lists them.")
+                            results[i].addUnresolved("\(w.unit.name) is sealed on \(targets[i].tape), but its files are not in the catalogue (\(error); \(kept)). The tape's own index lists them.")
                         }
                     }
                     results[i].sealedUnits.append(w.unit.name)
                 }
             } catch {
                 for i in on {
-                    if let f = watches[i].failure { stop(i, "\(f)"); failed(w.unit, on: i, "\(f)") } else { failed(w.unit, on: i, "\(error)") }
+                    if let f = watches[i].failure { stop(i, "\(f)"); failed(w.unit, on: i, "\(f)") }
+                    else if case CopyError.cancelled = error { failed(w.unit, on: i, Self.stoppedWhy) }
+                    else { failed(w.unit, on: i, "\(error)") }
                 }
             }
         }
@@ -319,8 +363,8 @@ extension TapeSession {
         for (i, t) in targets.enumerated() {
             onEvent(.status("Unmounting \(t.tape): LTFS writes its index"))
             do { try driver.unmount(drive: t.drive) }
-            catch { results[i].warnings.append("\(t.tape) could not be unmounted from drive \(t.drive) (\(error)). It stays mounted; unmount it before taking the tape out, or LTFS's last index is not on it.") }
-            if results[i].stopped != nil, let problem = driver.bareMountPointProblem(drive: t.drive) { results[i].warnings.append(problem) }
+            catch { results[i].addUnresolved("\(t.tape) could not be unmounted from drive \(t.drive) (\(error)). It stays mounted; unmount it before taking the tape out, or LTFS's last index is not on it.") }
+            if results[i].stopped != nil, let problem = driver.bareMountPointProblem(drive: t.drive) { results[i].addUnresolved(problem) }
         }
         return DuplicateResult(results: results, drives: targets.map(\.drive))
     }

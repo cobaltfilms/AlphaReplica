@@ -31,10 +31,19 @@ public final class TapeSession {
         public var copyResults: [CopyResult]
         /// Sealed on tape, but something to know (rows kept to be catalogued later…).
         public var warnings: [String] = []
+        /// The warnings (also in `warnings`) that mean something is not as the rest of the result
+        /// says: the tape could not be unmounted (LTFS's last index is not on it), bytes a stop left
+        /// on the Mac's own disk, sealed files that are in no catalogue and kept nowhere. A CLI run
+        /// with any of them exits non-zero.
+        public var unresolved: [String] = []
         /// Why the session stopped before its end (the tape was no longer mounted…): every item not
         /// sealed by then is in `failedUnits`.
         public var stopped: String?
         public var isComplete: Bool { failedUnits.isEmpty }
+        /// Every item sealed and nothing left unresolved.
+        public var isClean: Bool { isComplete && unresolved.isEmpty }
+        /// A warning that leaves something not as reported (see `unresolved`).
+        mutating func addUnresolved(_ text: String) { warnings.append(text); unresolved.append(text) }
     }
 
     public enum Event: Sendable {
@@ -281,7 +290,7 @@ public final class TapeSession {
                             try catalog.keepForLater(rows)
                             result.warnings.append("\(u.name) is sealed on \(tape), but the catalogue could not take its files now (\(error)); they are kept and added at the next session or export.")
                         } catch let kept {
-                            result.warnings.append("\(u.name) is sealed on \(tape), but its files are not in the catalogue (\(error); \(kept)). The tape's own index lists them.")
+                            result.addUnresolved("\(u.name) is sealed on \(tape), but its files are not in the catalogue (\(error); \(kept)). The tape's own index lists them.")
                         }
                     }
                     result.sealedUnits.append(u.name)
@@ -309,17 +318,14 @@ public final class TapeSession {
         onEvent(.status("Unmounting \(tape): LTFS writes its index"))
         unmounted = true
         do { try driver.unmount(drive: drive) }
-        catch { result.warnings.append("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out, or LTFS's last index is not on it.") }
+        catch { result.addUnresolved("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out, or LTFS's last index is not on it.") }
         // A stop may have left bytes in the bare mount point, on the Mac's own disk: said, never deleted.
-        if result.stopped != nil, let problem = driver.bareMountPointProblem(drive: drive) { result.warnings.append(problem) }
+        if result.stopped != nil, let problem = driver.bareMountPointProblem(drive: drive) { result.addUnresolved(problem) }
         return result
     }
 
     /// LTFS volume serial: 6 characters. Digits of the tape number, padded with the label's letters.
-    static func serial(for tape: String) -> String {
-        let alnum = tape.uppercased().filter { $0.isLetter || $0.isNumber }
-        return String(alnum.suffix(6)).padding(toLength: 6, withPad: "0", startingAt: 0)
-    }
+    static func serial(for tape: String) -> String { TapeFormat.serial(forName: tape) }
 }
 
 /// Checks the mount at most once a second (the driver's quick check: on LTFS two `stat`s and an

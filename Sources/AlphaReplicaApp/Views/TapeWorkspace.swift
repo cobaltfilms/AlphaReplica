@@ -1024,7 +1024,9 @@ struct FormatTapeSheet: View {
     var drive: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
-    @State private var serial = TapeFormat.defaultSerial()
+    @State private var serial = ""
+    /// The operator typed a serial: it no longer follows the name.
+    @State private var serialEdited = false
     @State private var discovery = true
     @State private var netflix = false
     @State private var confirm = ""
@@ -1049,11 +1051,12 @@ struct FormatTapeSheet: View {
                 .font(Theme.ui(11.5)).foregroundStyle(erasing == nil ? Theme.t2 : Theme.warn).fixedSize(horizontal: false, vertical: true)
             Form {
                 TextField("Name", text: $name, prompt: Text("Tape name"))
-                TextField("Serial", text: $serial)
-                    .onChange(of: serial) { _, new in
-                        let clean = String(new.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(6))
-                        if clean != new { serial = clean }
-                    }
+                    .onChange(of: name) { _, new in if !serialEdited { serial = TapeFormat.serial(forName: new) } }
+                // From the name unless typed: two tapes formatted the same day get different serials.
+                TextField("Serial", text: Binding(get: { serial }, set: { new in
+                    serial = String(new.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(6))
+                    serialEdited = true
+                }))
                 Toggle("Discovery Channel compatibility", isOn: $discovery)
                 Toggle("Netflix compatibility (no hardware compression)", isOn: $netflix)
                 if let e = erasing { TextField("Confirm", text: $confirm, prompt: Text("Type \(e)")) }

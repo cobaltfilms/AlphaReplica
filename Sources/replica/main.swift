@@ -90,15 +90,20 @@ USAGE
       With --tape A --drive N --tape B --drive M --duplicate: the same folders on both tapes at once
       (read once, written to both, each read back and sealed on its own; a film counts as archived
       once sealed on both). Both tapes are identified and checked for room before a byte is written.
+      --tape or --drive given twice without --duplicate is refused. Exits 1 when an item is not sealed,
+      and also when a tape could not be unmounted, a stop left bytes on the Mac's disk, or sealed files
+      could be kept in no catalogue (the warnings, printed per tape, say which).
 
   replica tape eject [--drive N] [--tape NAME]
       Take the tape out of drive N: only an unmounted tape in a drive nobody uses (and, with --tape,
-      only that volume). LTFS ejects through its own eject option, so a blank tape cannot be ejected.
+      only that volume, read from the tape first). LTFS ejects through its own eject option, so a blank
+      tape cannot be ejected. The drive is looked at afterwards: "ejected" only when it is empty (exit 0);
+      a tape still in it exits 1.
 
   replica tape format --name NAME [--drive N] [--serial XXXXXX] [--no-compression] [--no-discovery] [--erase CURRENT] [--catalog PATH]
       Format the tape in drive N (default 0) as AlphaReplica's TAPE pane does: LTFS, Discovery layout
       (metadata.xml in the index partition) unless --no-discovery, compression on unless
-      --no-compression, serial = today (yyMMdd) unless given. A tape that already holds an LTFS volume
+      --no-compression, serial from the name (its last six letters and digits) unless given. A tape that already holds an LTFS volume
       is destroyed only with --erase and that volume's exact name, read again from the tape right before
       formatting (a cartridge swapped meanwhile is left alone). Never opens a drive another program holds.
       The catalogue records the tape and its format date (tapes.json's "formatted"); an erased tape's
@@ -652,7 +657,7 @@ func main() -> Int32 {
                 print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
-            let format = TapeFormat(name: name, serial: a.value("--serial") ?? TapeFormat.defaultSerial(),
+            let format = TapeFormat(name: name, serial: a.value("--serial") ?? TapeFormat.serial(forName: name),
                                     discovery: !a.flags.contains("--no-discovery"), netflix: a.flags.contains("--no-compression"))
             if let why = format.problems.first { throw UsageError(why) }
             // The volume to destroy is the one named after --erase, checked against the tape itself
@@ -717,27 +722,55 @@ func main() -> Int32 {
             }
             defer { stops.cancel() }
             let lock = NSLock()
+            // Progress per tape, every 10 s, as the single write prints it.
+            var progress = tapes.map { TapeSessionProgress(tape: $0, items: units.map { .init(name: $0.name, bytes: $0.bytes) }) }
+            var lastLine = Date()
             let r = try session.writeDuplicate(units: units, targets: [.init(tape: tapes[0], drive: drives[0]), .init(tape: tapes[1], drive: drives[1])],
                                                generation: nil, options: opt) { e in
                 lock.lock(); defer { lock.unlock() }
                 switch e {
                 case .status(let line): print(t(line))
+                case .unit(let name, .progress(let p)):
+                    for i in progress.indices {
+                        var q = p
+                        q.destinationBytes = [p.destinationBytes.count > i ? p.destinationBytes[i] : 0]
+                        progress[i].update(item: name, q)
+                    }
+                    guard Date().timeIntervalSince(lastLine) >= 10 else { return }
+                    lastLine = Date()
+                    let parts = progress.map { pr in
+                        String(format: "%@ %3.0f %% %.0f MB/s", t(pr.tape), pr.fraction * 100, (pr.rate ?? 0) / 1e6)
+                    }
+                    print("  \(progress[0].isReadingBack ? "read back" : "written  ")  " + parts.joined(separator: "  ·  "))
                 case .unit(let name, .warning(let w)): print("! \(t(name)): \(t(w))")
                 default: break
                 }
             }
+            for (i, pr) in progress.enumerated() {
+                for pass in [false, true] {
+                    guard let st = pr.stats(readingBack: pass) else { continue }
+                    print(String(format: "%@ %@: %.0f MB/s on average, peak %.0f, standing still %.0f s", t(tapes[i]), pass ? "read back" : "written", st.average / 1e6, st.peak / 1e6, st.stalled))
+                }
+            }
             for (i, res) in r.results.enumerated() {
                 for u in res.sealedUnits { print("✓ \(t(u)) sealed on \(t(tapes[i]))") }
+                for w in res.warnings { print("! \(t(tapes[i])): \(t(w))") }
                 for f in res.failedUnits { print("✗ \(t(f.unit)) not archived on \(t(tapes[i])): \(t(f.why))") }
                 if let why = res.stopped { print("✗ \(t(tapes[i])): stopped: \(t(why))") }
             }
             print("\(r.sealedOnAll.count) of \(units.count) archived on both tapes")
-            return r.isComplete ? 0 : 1
+            // Non-zero too when something is not as reported: a tape left mounted, bytes on the Mac's
+            // disk, sealed files in no catalogue (`Result.unresolved`).
+            return r.isClean ? 0 : 1
 
         case "tape":
             guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write, format or eject") }
             let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
             guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
+            // Two tapes or two drives without --duplicate would write only the last one named.
+            if (a.options["--tape"]?.count ?? 0) > 1 || (a.options["--drive"]?.count ?? 0) > 1 {
+                throw UsageError("tape write takes one --tape and one --drive; to write two tapes at once add --duplicate")
+            }
             let drive = a.value("--drive") ?? "0"
             setlinebuf(stdout)   // a session lasts hours: each line shows as it is printed, in a file or a pipe too
             // A drive another program has mounted (Canister on the archive Mac), or another AlphaReplica
@@ -792,7 +825,7 @@ func main() -> Int32 {
             for w in r.warnings { print("! \(t(w))") }
             if let why = r.stopped { print("✗ stopped: \(t(why))") }
             for f in r.failedUnits { print("✗ \(t(f.unit)): \(t(f.why))") }
-            return r.isComplete ? 0 : 1
+            return r.isClean ? 0 : 1
 
         case "drive":
             let hw = TapeHardware.inventory()

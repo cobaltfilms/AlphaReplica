@@ -121,22 +121,27 @@ public enum TapePlanner {
     }
 
     /// An assignment of items to tapes made elsewhere (a planner): checked, never changed. Each item
-    /// on exactly one of `tapes`, no tape or item unknown, each tape's items within its free space.
-    /// The problems, in words; none when it can be written as it is.
-    public static func checkSpread(_ assignment: [String: [String]], units: [Unit], tapes: [Tape]) -> [String] {
+    /// on exactly one of `tapes`, no tape or item unknown, each tape's items within its free space —
+    /// sizes rounded up to `step`, as `spread` and `fill` count them, so an assignment is held to the
+    /// same margin as AlphaReplica's own plan. The problems, in words; none when it can be written as it is.
+    public static func checkSpread(_ assignment: [String: [String]], units: [Unit], tapes: [Tape], step: UInt64 = 10_000_000_000) -> [String] {
+        let rounded = { (b: UInt64) -> UInt64 in step > 0 ? (b + step - 1) / step * step : b }
         var problems: [String] = []
         let byID = Dictionary(units.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var seen: [String: String] = [:]
         for (tape, ids) in assignment.sorted(by: { $0.key < $1.key }) {
             guard let t = tapes.first(where: { $0.name == tape }) else { problems.append("\(tape) is not one of the tapes of this write"); continue }
-            var bytes: UInt64 = 0
+            var bytes: UInt64 = 0, counted: UInt64 = 0
             for id in ids {
                 guard let u = byID[id] else { problems.append("\(id) on \(tape) is not an item of this write"); continue }
                 if let other = seen[id] { problems.append("\(id) is on both \(other) and \(tape)"); continue }
                 seen[id] = tape
                 bytes += u.bytes
+                counted += rounded(u.bytes)
             }
-            if bytes > t.free { problems.append("\(tape) has room for \(t.free) bytes, its items need \(bytes)") }
+            if counted > t.free {
+                problems.append("\(tape) has room for \(t.free) bytes, its items need \(bytes)\(counted != bytes ? " (\(counted) counted with the planning margin: each item rounded up to \(step) bytes)" : "")")
+            }
         }
         for u in units where seen[u.id] == nil { problems.append("\(u.id) is on no tape") }
         return problems

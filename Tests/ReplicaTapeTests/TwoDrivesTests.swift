@@ -304,7 +304,34 @@ final class DuplicateSessionTests: XCTestCase {
         XCTAssertEqual(d.slot("0"), .tape("ARCLTO8_118"), "never ejected after a write")
     }
 
-    func testAFailingDriveLeavesTheOtherSealedAndNothingOfItsTapeCatalogued() throws {
+    /// A tape that leaves its drive mid-write (its mount checks fail): the watch sees it, the gate
+    /// drops that tape for the rest of the job, the other is finished, read back and sealed.
+    func testATapeThatLeavesIsDroppedAndTheOtherSealedWithNothingOfItCatalogued() throws {
+        let (d, cat, units) = try setUpLibrary()
+        d.simulate(drive: "0", bytesPerSecond: 150_000)   // about 2 s for the 300 KB: the per-second watch runs
+        let left = ReviewBox(false)
+        let r = try TapeSession(driver: d, catalog: cat).writeDuplicate(units: units, targets: targets, generation: 8, options: options) { e in
+            if !left.value, case .unit(_, .progress(let p)) = e, p.destinationBytes.count > 1, p.destinationBytes[1] > 60_000 {
+                left.value = true
+                d.unload("1")   // the cartridge is out: drive 1's mount checks fail from now on
+            }
+        }
+        XCTAssertTrue(left.value)
+        XCTAssertEqual(r.results[0].sealedUnits, ["Projet Exemple", "Court métrage"], "drive 0 goes on and seals")
+        XCTAssertNil(r.results[0].stopped)
+        XCTAssertTrue(r.results[1].sealedUnits.isEmpty)
+        XCTAssertNotNil(r.results[1].stopped, "the tape that left stops its side of the session")
+        XCTAssertEqual(Set(r.results[1].failedUnits.map(\.unit)), ["Projet Exemple", "Court métrage"])
+        XCTAssertEqual(r.sealedOnAll, [], "a film counts once sealed on both")
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_118").count, 5)
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_119").count, 0, "nothing of the tape that left in the catalogue")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: d.library.appendingPathComponent("ARCLTO8_119/ProjetExemple/ascmhl").path), "no seal on it")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: d.library.appendingPathComponent("ARCLTO8_119/CourtMetrage").path), "the next film is not started on it")
+    }
+
+    /// A drive whose writes fail (its files lose their bytes) while its mount checks pass: the gate
+    /// stays open, read-back decides; the other tape is sealed, nothing of the failing one catalogued.
+    func testWriteErrorsOnOneTapeLeaveTheOtherSealedAndNothingOfItsTapeCatalogued() throws {
         let (d, cat, units) = try setUpLibrary()
         d.simulate(drive: "1", failAfterBytes: 100_000)
         let r = try TapeSession(driver: d, catalog: cat).writeDuplicate(units: units, targets: targets, generation: 8, options: options)
@@ -326,15 +353,21 @@ final class DuplicateSessionTests: XCTestCase {
         XCTAssertEqual(try cat.files(onTape: "ARCLTO8_050").count, 0)
     }
 
-    func testATapeTooSmallMeansNothingIsWrittenOnEither() throws {
+    /// The named tape is too small: refused before the blank tape beside it is formatted, nothing written.
+    /// (Two blank tapes, the second too small once formatted: `DuplicateReviewTests`.)
+    func testATapeTooSmallMeansNothingIsWrittenOrFormatted() throws {
         let (d, cat, units) = try setUpLibrary()
+        try d.format(drive: "1", name: "ARCLTO8_119", serial: "000119")
         d.capacity = { $0 == "ARCLTO8_119" ? 200_000 : 12_000_000_000_000 }
         XCTAssertThrowsError(try TapeSession(driver: d, catalog: cat).writeDuplicate(units: units, targets: targets, generation: 8, options: options)) {
             XCTAssertTrue("\($0)".contains("ARCLTO8_119"), "\($0)")
+            XCTAssertTrue("\($0)".contains("Nothing was written on either tape"), "\($0)")
         }
-        XCTAssertTrue(((try? FileManager.default.contentsOfDirectory(atPath: d.library.appendingPathComponent("ARCLTO8_118").path)) ?? [])
-            .allSatisfy { !$0.hasPrefix("ProjetExemple") && !$0.hasPrefix("CourtMetrage") }, "nothing written on the other tape")
-        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_118").count, 0)
+        XCTAssertEqual(d.slot("0"), .blank, "the blank tape was not formatted")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: d.library.appendingPathComponent("ARCLTO8_118").path))
+        XCTAssertNil(try cat.tape("ARCLTO8_118"), "nor recorded")
+        XCTAssertTrue(((try? FileManager.default.contentsOfDirectory(atPath: d.library.appendingPathComponent("ARCLTO8_119").path)) ?? [])
+            .allSatisfy { !$0.hasPrefix("ProjetExemple") && !$0.hasPrefix("CourtMetrage") }, "nothing written on the small tape")
         XCTAssertEqual(try cat.files(onTape: "ARCLTO8_119").count, 0)
     }
 

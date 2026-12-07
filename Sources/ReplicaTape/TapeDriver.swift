@@ -89,6 +89,13 @@ public struct TapeFormat: Equatable, Sendable {
         self.name = name; self.serial = serial; self.discovery = discovery; self.netflix = netflix; self.erase = erase
     }
 
+    /// AlphaReplica's default serial: from the tape's name (its last six letters and digits, padded
+    /// with 0), so two tapes formatted the same day get different serials, as a session's do.
+    public static func serial(forName name: String) -> String {
+        let alnum = name.uppercased().unicodeScalars.filter { ("A"..."Z").contains($0) || ("0"..."9").contains($0) }.map(Character.init)
+        return String(String(alnum).suffix(6)).padding(toLength: 6, withPad: "0", startingAt: 0)
+    }
+
     /// Canister's default serial: today's date, yyMMdd.
     public static func defaultSerial(_ date: Date = Date()) -> String {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyMMdd"
