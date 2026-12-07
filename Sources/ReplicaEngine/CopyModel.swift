@@ -273,5 +273,9 @@ public struct CopyTestHooks {
     /// chunk is written there, before it is read back, healed or sealed. Once it answers a reason the
     /// destination is dropped for the rest of the job (failed with that reason) and the others go on.
     public var destinationGate: ((_ destination: Int) -> String?)?
+    /// Asked once per destination right before its seal (the MHL) is written, after everything was
+    /// read back: a reason fails that destination, which is then not sealed. The last check that the
+    /// destination is still where it was written (a tape that left during the read-back's last second).
+    public var beforeSeal: ((_ destination: Int) -> String?)?
     public init() {}
 }

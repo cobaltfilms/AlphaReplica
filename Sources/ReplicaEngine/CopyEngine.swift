@@ -607,6 +607,10 @@ public final class CopyEngine {
             var state = DestinationResult.State.failed
             var mhl: URL?
             // Sealed means every file verified and nothing failed: one failure or conflict and there is no seal and no MHL.
+            if !deadDest[d] && failures[d].isEmpty, opt.verification == .readBack, let why = hooks.beforeSeal?(d) {
+                deadDest[d] = true
+                fail(d, FileFailure(path: "", kind: .io, detail: why))
+            }
             if !deadDest[d] && failures[d].isEmpty {
                 if opt.verification == .readBack {
                     do {

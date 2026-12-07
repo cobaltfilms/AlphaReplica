@@ -150,6 +150,14 @@ public final class TapeSession {
         let watch = MountWatch { try retried { try self.driver.verifyMountQuickly(drive: drive, root: root, tape: tape) } }
         let previous = hooks.beforeChunk
         hooks.beforeChunk = { path, offset in try previous?(path, offset); try watch.check() }
+        // Right before an item's seal: one fresh full check (the watch runs once a second at most and
+        // the read-back reads no source chunk, so it cannot cover the read-back's last second). A
+        // failure fails the seal, and the session stops on it below.
+        let sealCheck = SealCheck()
+        hooks.beforeSeal = { _ in
+            if let f = watch.failure { sealCheck.failed(f); return "\(f)" }
+            do { try stillMounted(); return nil } catch { sealCheck.failed(error); return "\(error)" }
+        }
 
         // A tape that holds files the catalogue does not know (written by Canister, by another Mac, or
         // catalogued in a file since lost): its file list is read from the LTFS index first, so the
@@ -277,6 +285,7 @@ public final class TapeSession {
                                         modified: (try? dest.appendingPathComponent(path).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                                         xxh64: h[.xxh64], xxh128: h[.xxh128])
                 }
+                if let f = sealCheck.failure { stop(f) }
                 // What was read back came from this tape only if it is still mounted.
                 if r.isSealed { checkBeforeNext() }
                 if let why = result.stopped {
@@ -326,6 +335,14 @@ public final class TapeSession {
 
     /// LTFS volume serial: 6 characters. Digits of the tape number, padded with the label's letters.
     static func serial(for tape: String) -> String { TapeFormat.serial(forName: tape) }
+}
+
+/// The check made right before a seal failed: why (read after the engine's run).
+final class SealCheck: @unchecked Sendable {
+    private let lock = NSLock()
+    private var first: Error?
+    var failure: Error? { lock.lock(); defer { lock.unlock() }; return first }
+    func failed(_ e: Error) { lock.lock(); if first == nil { first = e }; lock.unlock() }
 }
 
 /// Checks the mount at most once a second (the driver's quick check: on LTFS two `stat`s and an

@@ -100,3 +100,70 @@ final class HandoverVerificationTests: ReviewCase {
         XCTAssertNil(fake.drv.holder(of: "1"))
     }
 }
+
+final class SealCheckVerificationTests: ReviewCase {
+    /// W1. Single `write`: the tape leaves at the start of the second item's read-back. The read-back
+    /// reads no source chunk (the watch is never asked), so the engine used to write that item's seal
+    /// on whatever was mounted there; a fresh full check right before the seal now refuses it.
+    func testW1_NoSealAfterTheTapeLeftDuringTheReadBack() throws {
+        let d = MisbehavingDriver(try twoTapes())
+        let cat = try catalogue()
+        let units = [try unit("FilmOne", files: 2, size: 100_000), try unit("FilmTwo", files: 6, size: 200_000)]
+        let r = try session(d, cat).write(units: units, to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options) { e in
+            if case .status(let t) = e, t.hasPrefix("Reading back FilmTwo") { d.gone.mutate { $0.insert("0") } }
+        }
+        XCTAssertEqual(r.sealedUnits, ["FilmOne"])
+        XCTAssertNotNil(r.stopped)
+        XCTAssertEqual(r.failedUnits.first?.why, r.stopped)
+        XCTAssertFalse(exists("ARCLTO8_201/FilmTwo/ascmhl"), "no seal written after the tape left")
+        XCTAssertTrue(exists("ARCLTO8_201/FilmOne/ascmhl"))
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_201").count, 2)
+    }
+
+    /// W2. The same in the middle of the read-back of a single item.
+    func testW2_NoSealWhenTheTapeLeavesMidReadBack() throws {
+        let d = MisbehavingDriver(try twoTapes())
+        let cat = try catalogue()
+        let r = try session(d, cat).write(units: [try unit("FilmOne", files: 6, size: 300_000)], to: "ARCLTO8_201", drive: "0", generation: 8,
+                                          formatIfBlank: false, options: options) { e in
+            if case .unit(_, .progress(let p)) = e, p.phase == .verifying, p.filesDone >= 2 { d.gone.mutate { $0.insert("0") } }
+        }
+        XCTAssertTrue(r.sealedUnits.isEmpty)
+        XCTAssertNotNil(r.stopped)
+        XCTAssertFalse(exists("ARCLTO8_201/FilmOne/ascmhl"))
+    }
+
+    /// W3 (finding F). Duplicate: tape B leaves during the read-back. No seal on B, A sealed, and B's
+    /// item fails with the watch's own reason (it used to be the engine's ": io — …").
+    func testW3_ADuplicateTapeThatLeavesDuringTheReadBackStopsWithItsReason() throws {
+        let d = MisbehavingDriver(try twoTapes())
+        let cat = try catalogue()
+        let r = try session(d, cat).writeDuplicate(units: [try unit("FilmOne", files: 6, size: 300_000)], targets: targets, generation: 8, options: options) { e in
+            if case .unit(_, .progress(let p)) = e, p.phase == .verifying, p.filesDone >= 2 { d.gone.mutate { $0.insert("1") } }
+        }
+        XCTAssertEqual(r.results[0].sealedUnits, ["FilmOne"])
+        XCTAssertEqual(r.results[1].sealedUnits, [])
+        XCTAssertNotNil(r.results[1].stopped)
+        let why = try XCTUnwrap(r.results[1].failedUnits.first?.why)
+        XCTAssertFalse(why.hasPrefix(":"), why)
+        XCTAssertFalse(why.contains("io —"), why)
+        XCTAssertTrue(why.contains("not mounted there any more"), why)
+        XCTAssertFalse(exists("ARCLTO8_202/FilmOne/ascmhl"))
+    }
+
+    /// The check before a seal is the full one: a tape that leaves right before the seal (after the
+    /// last read) is caught though the watch saw nothing.
+    func testTheLastCheckIsRightBeforeTheSeal() throws {
+        let d = MisbehavingDriver(try twoTapes())
+        var seals = 0
+        let cat = try catalogue()
+        let r = try session(d, cat).write(units: [try unit("FilmOne", files: 2)], to: "ARCLTO8_201", drive: "0", generation: 8,
+                                          formatIfBlank: false, options: options) { e in
+            // The second pass's: the read-back is over, its seal is next.
+            if case .unit(_, .phase(.sealing)) = e { seals += 1; if seals == 2 { d.gone.mutate { $0.insert("0") } } }
+        }
+        XCTAssertTrue(r.sealedUnits.isEmpty)
+        XCTAssertNotNil(r.stopped)
+        XCTAssertFalse(exists("ARCLTO8_201/FilmOne/ascmhl"))
+    }
+}

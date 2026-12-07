@@ -192,6 +192,13 @@ extension TapeSession {
             if (try? watches[i].check()) == nil { return watches[i].failure.map { "\($0)" } ?? "the tape's mount check failed" }
             return nil
         }
+        // Right before each seal on tape `i`: one fresh full check (the watch cannot cover the
+        // read-back's last second); a failure stops that tape, and the other is sealed.
+        hooks.beforeSeal = { i in
+            if let why = stoppedBox.reason(i) { return why }
+            if let f = watches[i].failure { stop(i, "\(f)"); return "\(f)" }
+            do { try checks[i](); return nil } catch { stop(i, "\(error)"); return "\(error)" }
+        }
 
         /// Before an item or a seal on tape `i`: a failed watch stops it (never asked again), else the full check.
         func checkBeforeNext(_ i: Int) {
@@ -314,6 +321,9 @@ extension TapeSession {
             do {
                 let r = try engine.run(w.spec) { onEvent(.unit(w.unit.name, $0)) }
                 for i in on {
+                    // A watch that failed during the read-back (the gate saw it): the tape stops,
+                    // with the watch's own reason rather than the engine's "io —" failure.
+                    if let f = watches[i].failure { stop(i, "\(f)") }
                     let dest = w.dests[i]
                     if (r.destinations[i].state == .sealed) { checkBeforeNext(i) }
                     if let why = stoppedBox.reason(i) { failed(w.unit, on: i, why); continue }
