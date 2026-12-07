@@ -23,7 +23,14 @@ copy certificate and a picture report. GPL-3.0.
   Netflix options, as Canister), catalogue,
   Canister import, planner (films never split), LTFS write with read-back, restore verified
   against the catalogue, case-insert labels, catalogue export, Cockpit bridge (AlphaReplica
-  side; Cockpit endpoints still to write, see docs/bridge.md).
+  side; Cockpit endpoints still to write, see docs/bridge.md). Since 2026-12-07 TAPE is laid
+  out like OFFLOAD: films and Cockpit's compositions on the left (TO ARCHIVE · FIND & RESTORE),
+  one job per drive in the middle (lanes, seal, speed chart on request, log), a card per drive
+  on the right (Mount read-only · Unmount · Eject · Label · Check / Format / Erase) and the
+  CATALOGUE; both drives write at once: *One drive*, *Spread* (whole films split across the
+  tapes) or *Duplicate* (every film on two tapes, archived once sealed on both). A restore waits
+  for its tape and ejects it after; a write never ejects. Tape settings, maintenance (firmware,
+  macFUSE, LTFS) and the Canister import are in Preferences › Tape.
 - **M5 picture report** — done: ffprobe/ffmpeg or AVFoundation for ProRes, H.264, HEVC,
   DNx, XAVC/MXF…; RAW through separate programs (never linked, GPL-safe), see
   [docs/plugins.md](docs/plugins.md): REDline adapter (R3D), ARRI Reference Tool adapter
@@ -59,6 +66,10 @@ scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (loca
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data (--pane 1: project settings)
 .build/debug/AlphaReplica --snapshot-settings out.png --tab tape [--height 760]   # one tab of Settings (⌘,)
+.build/debug/AlphaReplica --snapshot out.png --tape [--tape-demo spread|duplicate|restore] [--writing] [--pane 1] [--left 1]
+                                                  # TAPE: two drives at work; --pane 1 CATALOGUE, --left 1 FIND & RESTORE
+.build/debug/AlphaReplica --snapshot-tape-states out.png   # one drive card per state (free, mounted, writing, asked, held…)
+.build/debug/AlphaReplica --snapshot-tape-drive out.png [--erase]   # DRIVES and the Format / Erase sheet
 ```
 
 Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2). rclone 1.76.0 (MIT) is
@@ -82,6 +93,8 @@ replica tapes [--loaded]                                        # LTFS drives, w
 replica tape format --name ARCLTO8_118 --drive 1                # LTFS format, recorded in the catalogue with its date
 replica tapes --simulated ~/SimLibrary --drives 2 --loaded      # the tape commands on a simulated library (no drive; its own catalogue)
 replica tape write /Volumes/RAID/PEX --tape TAPE_001 --drive 0   # archive to the loaded tape: write, read back, seal; prints both speeds
+replica tape write /Volumes/RAID/PEX --tape TAPE_002 --drive 0 --tape TAPE_003 --drive 1 --duplicate   # the same folders on two tapes at once
+replica tape eject --drive 1 [--tape TAPE_003]                  # only an unmounted tape in an idle drive (LTFS: its eject option)
 replica catalog import-canister "<Canister data folder>" --pad 3
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export

@@ -683,13 +683,38 @@ production tape without Paul.
      tape unmounted cleanly), and quits at once on a second one. The app says again « unmounted a
      tape an earlier AlphaReplica left mounted » (`TapeInfo.unmountedLeftover`).
    - Tests: `TapeFinalReviewTests` (16; the reviewer's probes M1–M5, K1–K2 and T1 among them).
-4. **One session per drive in the app.** `TapeModel.swift` (sessions, progress and log per
+4. **One session per drive in the app.** — **done 2026-12-07** (simulated; the archive Mac check
+   remains), with the TAPE workspace Paul approved that day (see *TAPE workspace* below).
+   `TapeModel` keeps a `DriveInfo` per drive (what it holds, who holds it, this app's mount and
+   activity) and a `TapeJob` per write, duplicate or restore (phase, progress per tape, sealed and
+   failed items per tape); every job takes its drives from `TapeDriveScheduler` and gives them back.
+   `checkDrives` leaves a drive in use (a job, a mount) alone, names a held one without opening it,
+   and reads the others. A job whose tape is not in yet waits (« Insert ARCLTO8_118 in drive 1 »)
+   and starts when a look finds it (the scheduler's timing; at once with the simulated library).
+   `settings.drive` is the drive *One drive* writes with and the one proposed first. The updater
+   waits while any job, mount or drive action runs (`busy`). Approximation: each session takes its
+   own `FullSpeedHold` (two GPU loops during a spread) instead of one shared hold.
+   The plan was: `TapeModel.swift` (sessions, progress and log per
    drive; `refreshDrive` leaves a drive in use alone; `settings.drive` becomes the drive proposed
    first), `FullSpeedHold.swift` (one hold shared by the sessions), `TapeWorkspace.swift` and
    `SessionChart.swift` (a card per drive: tape, job, bar, speed), `Snapshot.swift`,
    `SelfTest.swift` (two simulated drives writing two tapes at once). The updater waits for every
    drive. Archive Mac: two single writes at once from the app.
-5. **Duplicate: one read, two tapes.**
+5. **Duplicate: one read, two tapes.** — **done 2026-12-07** (simulated), with one difference:
+   the duplicate is `TapeSession.writeDuplicate(units:targets:…)` in `TapeDuplicate.swift`, beside
+   `write`, not `write` taking several targets — `write` and its checks were under review that day
+   and were left untouched; `writeDuplicate` repeats them per tape (identity and room on both before
+   a byte is written or a blank formatted, `verifyMount` retried, a `MountWatch` per tape, the index
+   synced per tape before the read-back, catalogue and on-tape index per tape) and the two should
+   become one call once the review has landed. A tape that fails is dropped through the engine's new
+   `CopyTestHooks.destinationGate` (the gate closes a destination for the rest of the job; the other
+   is read back and sealed). The app counts a film archived only when sealed on both tapes (it then
+   leaves the list; the seal line and the notification say « on both »). CLI `replica tape write …
+   --tape A --drive 0 --tape B --drive 1 --duplicate`. Tests: `DuplicateSessionTests` (both sealed
+   with the same hashes; drive 1 failing: A sealed, nothing of B catalogued; a wrong tape or a tape
+   too small: nothing written on either; the same drive or tape twice refused),
+   `DestinationGateTests`. Not done: the « source opened once per file » engine-hook test (the
+   session builds its own hooks).
    - `TapeSession.swift`: `write` takes several targets (tape and drive); every target mounted
      and checked (right tape, room for everything) before a byte is written; one copy job with
      one destination per tape for the write pass and for the read-back; the LTFS index, the tape's
@@ -710,6 +735,15 @@ production tape without Paul.
    never changed), `TapeModel` (one session per tape, started as its tape arrives), CLI
    `--spread`. Tests: planner cases; two simulated sessions in parallel, one tape arriving late;
    a result per tape. Archive Mac: only if step 0 showed a gain.
+   — **done 2026-12-07 in the planner and the app** (simulated): `TapePlanner.spread` (biggest
+   first to the tape with the fewest bytes planned that still has room, sizes rounded up as
+   `fill`, the operator's order kept within a tape, what fits nowhere left for later) and
+   `checkSpread` (an outside assignment checked, never changed); `duplicate` (the best fill of the
+   smaller tape, on both). The app plans the free drives' tapes (a named tape's real free space;
+   a blank or empty drive gets the next new name, consecutive across the drives) and starts one
+   session per drive, each as its tape arrives. Tests: `SpreadDuplicatePlannerTests`; the
+   self-test writes two films on two drives at once. Not done: the CLI `--spread`, and a test of
+   one tape arriving late (the waiting path is exercised by the restore that waits).
 7. **Restore from a request.**
    - New `TapeRestore.swift` (out of `TapeSession.swift`): restores from a list of files with
      sizes and hashes, without the catalogue; read-only mount; only the files listed (no walk of
@@ -768,9 +802,45 @@ production tape without Paul.
    - Archive Mac: against a test Cockpit first, then production: a write confirmed in
      AlphaReplica, a restore with nobody at the keyboard.
 9. **Eject, and seeing a tape arrive.** Eject jobs through LTFS's option if step 0 confirmed it.
+   Started 2026-12-07 for the TAPE workspace: `TapeDriver.eject(drive:tape:)` and `canEjectBlank`.
+   Every driver refuses a drive that is mounted (« unmount it first »), claimed by a session or
+   held by another program, and, with a name, a drive holding another tape. `FolderTapeDriver`
+   empties the slot; `LTFSDriver` mounts read-only with `-o eject` and unmounts (docs/bridge.md § 7)
+   — **not yet tried on a real drive** (step 0), and a blank tape cannot be ejected that way (the
+   card says to use the drive's button). Drivers without eject throw « not available yet ».
+   `replica tape eject --drive N [--tape NAME]`. Tests: `EjectTests`, `LTFSEjectTests` (the
+   arguments; a held or claimed drive refused before ltfs runs).
    Later, a small SCSI helper (TEST UNIT READY, READ ATTRIBUTE for the volume name, UNLOAD,
    through IOKit) would see a tape arrive and read its name without mounting it, and eject a
    blank tape; it belongs with phase B.
+
+**TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
+- Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),
+  the films as cards, each with the drive(s) and tape(s) its job or the plan gives it, a drop zone,
+  the PLAN (tapes, drive, size, what waits for later). FIND & RESTORE: search, select, *Restore…*.
+- Middle, SESSIONS: One drive · Spread · Duplicate (kept in `settings.tape.writeMode`), one job per
+  drive with a lane per film (WRITE / READ-BACK / WRITTEN / QUEUED / SEALED / FAILED, MB/s, bytes),
+  phase and time left in the header, the seal line (VERIFIED / NOT SEALED, Label), *Show speed
+  chart* per job, the planned sessions as QUEUED rows, a restore's « waiting for the tape » banner
+  (Cancel), and the LOG.
+- Right, DRIVES · CATALOGUE: a card per drive (`DriveCard`, a pure mapping, tested in
+  `DriveCardTests`): the tape, its origin and format date, a capacity bar with the planned part,
+  free of total, a state line with a dot (free · not mounted · mounted read-only · mounted
+  read-write / writing / verifying · unmounting, LTFS writes its index · asked for a tape · held by
+  another program or session · blank · could not be read), and Mount (read-only; Show in Finder)
+  or Unmount, Eject (only unmounted and idle; the reason on hover otherwise), Label (or Stop while
+  a session writes, Cancel while a job waits), ⋯ (Check the drive, Format…, Erase… — the
+  confirmed-name sheet — and, simulated, load a tape). NEXT lists the tapes still to insert;
+  *Check both drives*, *Format a tape…*. CATALOGUE: the tapes and the export.
+- Top bar: drives, LTFS / SIMULATED, the mode; a LED per drive and « N TAPES NEEDED »; Stop and
+  Start. Status bar: drives and busy ones, bytes planned, catalogue tapes, last export.
+- Preferences › Tape: the settings, *First drive*, the simulated library's drive count, the
+  Canister import (only there) and *Maintenance* (drives macOS sees, firmware, macFUSE, LTFS, ITDT).
+- After a restore the tape is ejected; never after a write (Paul's decision 4).
+- Not in this step: the bridge v2 client (step 8; a restore job already carries `requestedBy`
+  for it) and LTO as a destination in OFFLOAD / COPY.
+- Snapshots: `--snapshot out.png --tape --tape-demo spread|duplicate|restore`,
+  `--snapshot-tape-states out.png`, `--snapshot-tape-drive out.png [--erase]`.
 
 ## 4. Milestones
 
