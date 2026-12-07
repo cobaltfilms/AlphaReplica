@@ -108,6 +108,9 @@ final class FailingCardTests: XCTestCase {
     func testTheDecember2026CardIsCaughtAndNoFileFromItIsSealed() throws {
         let area = 1 << 20
         func mix(_ a: UInt64) -> UInt64 { var x = a &* 0x9E3779B97F4A7C15; x ^= x >> 31; x = x &* 0xBF58476D1CE4E5B9; return x ^ (x >> 29) }
+        // The same weak areas on every run (`hashValue` is seeded anew in each process: some runs drew
+        // a card whose wrong reads all missed, which the copy then rightly sealed).
+        func stable(_ s: String) -> UInt64 { s.utf8.reduce(0xcbf29ce484222325 as UInt64) { ($0 ^ UInt64($1)) &* 0x100000001b3 } }
         let reads = Locked(UInt64(0))
         let e = engine { h in
             h.sourceReadData = { path, offset, bytes in
@@ -115,7 +118,7 @@ final class FailingCardTests: XCTestCase {
                 var start = 0
                 while start < bytes.count {
                     let at = Int(offset) + start
-                    let key = mix(UInt64(truncatingIfNeeded: path.hashValue) &+ UInt64(at / area))
+                    let key = mix(stable(path) &+ UInt64(at / area))
                     let len = min(area - at % area, bytes.count - start)
                     if key % 100 < 28 && mix(key &+ n) % 100 < 61 {           // weak area, wrong this time
                         let page = Int(mix(key &+ n &+ 1) % UInt64(max(1, len >> 14))) << 14
