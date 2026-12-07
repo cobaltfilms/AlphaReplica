@@ -102,10 +102,12 @@ What a reader can rely on (precisions of 2026-12-07, after the review of Cockpit
   tape it has no catalogue for, AlphaReplica reads the tape's file list from its LTFS index
   (names, sizes, dates; no data is read, so no hash) into its catalogue. Its `.jsonl` then lists
   what was there before as well as what it wrote. Every file is listed, hidden ones included, except
-  the tape's own index (`AlphaReplica/<TAPE>.jsonl`); a list that cannot be read whole (a folder
-  that cannot be read, the mount gone) stops the session before anything is written.
+  the tape's own index (`AlphaReplica/<TAPE>.jsonl`) and a `<name>.replica-partial` (a file a
+  stopped write had not finished: not a file of the tape, the next write of its item replaces it);
+  a list that cannot be read whole (a folder that cannot be read, the mount gone) stops the
+  session before anything is written.
 - `capacity` is the native capacity of the tape's generation in bytes (0 when unknown),
-  `generation` may be null, `location` is free text.
+  `generation` is omitted when unknown (never null, § 2), `location` is free text.
 
 How Cockpit takes a tape's catalogue in (Paul, 2026-12-07) — it is **never refused**:
 
@@ -130,8 +132,10 @@ describing each tape whole.
   are bytes, as JSON integers. Unknown keys are ignored on both sides; an unknown `phase` or
   `code` is treated as "running" / "failed for another reason".
 - **Omitted, never null.** An optional key is either omitted or carries a value of its type;
-  AlphaReplica never sends `null`. A planner reads `null`, a negative number or a fraction where a
-  count is expected as absent (it may round a fraction instead), and never refuses a body for it.
+  AlphaReplica never sends `null` (nor writes it in the export, § 1). A planner reads `null`, a
+  negative number or a fraction where a count is expected as absent (it may round a fraction
+  instead), and never refuses a body for it. AlphaReplica likewise reads a planner's `null` as
+  absent (§ 6's `"next": null` ends the list).
 - AlphaReplica follows no redirect on these calls (a 3xx is an error: a login page in front of
   the planner must not receive the token).
 - An error answer is `{ "error": "<code>", "message": "<for a human>" }`.
@@ -191,6 +195,8 @@ may also accept, so both sides stay compatible).
   another reason (a person closed a silent job, the planner lost it) is listed `unknown`.
   `not_yours`: the job is held under another claim, or not held by this claim at all (still
   queued, or never claimed by it); AlphaReplica drops it, and claims it again if it still wants it.
+  Not `not_yours`: a job back in `queued` whose last claim is the one reporting it (its lease ran
+  out before it started) is given back to that claim (§ 3).
   For every reason AlphaReplica stops the job if it runs (as § 9 says for a cancellation), drops
   it, and still sends its final result once, which the planner may answer 410 and keep in its log.
 - **`recheck`** — one counter per agent, sent in that agent's `sync` answer. When somebody says
@@ -382,7 +388,8 @@ The answer:
   with the claim.
 - `stop`: jobs AlphaReplica reported and must give up: `cancelled` (§ 9), `not_yours` (held under
   another claim, or not held by this claim at all: still queued, or never claimed by it —
-  AlphaReplica drops it and claims it again if it still wants it), `unknown`.
+  AlphaReplica drops it and claims it again if it still wants it; a queued job whose last claim is
+  the reporting one is given back to it instead, § 3), `unknown`.
 - `recheck`: a number the planner raises when somebody says "the tape is in". When it changes,
   AlphaReplica looks at its idle drives again at once (§ 10).
 - A 200 answer acknowledges everything the request carried (states and notes) and renews the
@@ -649,8 +656,9 @@ at that moment: no AlphaReplica job uses the drive, no other program has it moun
 in it is the one named. Result `done`, or `refused` with `code` `in_use`, `busy`, `other_tape`,
 `empty`, `blank` or `unsupported`. It goes through LTFS (the tape is mounted read-only with LTFS's
 eject option, then unmounted: about a minute), so a blank or non-LTFS tape is ejected by hand.
-A planner should give an eject a short `expires`. A planner offers an eject only when the agent's
-last `sync` is under 120 s old and reports that drive `idle` with that tape, as for a restore (§ 6).
+A planner should give an eject a short `expires`. A planner offers an eject only when both hold:
+the agent's last `sync` is under 120 s old (the age a restore asks for too, § 6), and that `sync`
+reports the drive `idle` with that tape in it.
 
 ## 7b. Index jobs
 
@@ -666,9 +674,9 @@ whose catalogue was lost, one that comes back from elsewhere — without writing
 - `drive` (required): a drive AlphaReplica listed, as a string, the `id` of `sync`'s `drives`
   (`"1"`). `tape` (optional): the name expected; the job is refused (`other_tape`) when the tape
   in the drive is another one. Like every job it carries `author` and `created`.
-- A planner offers an index only when the agent's last `sync` is under 120 s old and reports that
-  drive `idle` with that tape (not blank), as for a restore (§ 6); AlphaReplica checks again in
-  any case. `hash` (default false): read
+- A planner offers an index only when both hold: the agent's last `sync` is under 120 s old (the
+  age a restore asks for too, § 6), and that `sync` reports the drive `idle` with that tape in it
+  (not blank). AlphaReplica checks again in any case. `hash` (default false): read
   every file as well. `eject` (default false): eject the tape once indexed (LTFS's eject option, § 7).
 - AlphaReplica **claims it only when that drive is available** (§ 10: no AlphaReplica job uses it,
   no other program has it mounted); until then it stays queued. It is looked at again when it
@@ -682,8 +690,9 @@ What AlphaReplica does:
    write; a write-protected tape is indexed the same way).
 2. `indexing`: every file of the volume is listed from the mount — path, size, modification
    date — which reads only the LTFS index, no file (a few minutes for a full tape). Hidden files
-   are listed (a session archives them); only the tape's own index, `AlphaReplica/<TAPE>.jsonl`, is
-   left out (an item is never written at `AlphaReplica/` itself, § 5). Links are neither followed
+   are listed (a session archives them); only the tape's own index, `AlphaReplica/<TAPE>.jsonl`
+   (an item is never written at `AlphaReplica/` itself, § 5), and a `<name>.replica-partial` a
+   stopped write left (§ 1) are left out. Links are neither followed
    nor listed. **A list is whole or it is not used**: a folder or file that cannot be read, or the
    mount going away (checked before and after the listing and the hashing), fails the job and
    records nothing.

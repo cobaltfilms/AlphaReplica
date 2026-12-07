@@ -577,7 +577,8 @@ production tape without Paul.
      `beforeChunk`; since the second review a cheaper check, below), and stops with `Result.stopped` — nothing more written, no tape index into a
      bare mount point. `--simulated` uses `LIBRARY/.catalogue/tapes.sqlite`, and the simulated
      format never removes a folder other than the erased tape's. `TapeIndexer` lists every file
-     (hidden ones too) except `AlphaReplica/<TAPE>.jsonl`, throws on any unreadable folder or file
+     (hidden ones too) except `AlphaReplica/<TAPE>.jsonl` and a stopped write's `*.replica-partial`
+     (not a file of the tape: catalogued, it named a file gone once the item was written again), throws on any unreadable folder or file
      and when the mount goes (checked before and after), and nothing is recorded then — the read
      before an append too, which then stops the session; `TapePath` reserves `AlphaReplica` itself
      and refuses a link that leads nowhere. A restore mounts read-only; LTFS never hands out a
@@ -660,8 +661,8 @@ production tape without Paul.
    - Rows 0.2.8 still adds decomposed (F3; decided: robust, no rule for the operator). Schema 3:
      two plain SQL triggers note every row added or renamed with a path that is not plain ASCII in
      `nfc_pending` — 0.2.8 runs them without knowing —, and AlphaReplica forgets, inside each of
-     its own write transactions, what they noted of its own (NFC) rows. `hasPathsToMerge` is one
-     indexed read at each opening; `mergeDecomposedPaths` looks only at the rows noted (every
+     its own write transactions, what they noted of its own (NFC) rows. `hasPathsToMerge` reads
+     one row (`nfc_pending … LIMIT 1`) at each opening; `mergeDecomposedPaths` looks only at the rows noted (every
      non-ASCII row once, after an upgrade from schema 2 or earlier), takes the copy first when a row
      will change — the first at `.before-nfc`, kept for good, later ones at `.before-nfc-latest` —,
      and merges a thousand rows per transaction. Opening no longer merges: the app does it in the
@@ -669,8 +670,11 @@ production tape without Paul.
      the next opening.
      *Living with 0.2.8.* 0.2.8 sets no busy timeout: while 0.3 writes, its writes fail at once (a
      session's item then reported failed though sealed on tape; an index job, or the next session's
-     read of the tape's LTFS index, catalogues it). 0.3 waits up to 30 s for 0.2.8, and holds the
-     write lock briefly (a thousand rows at a time). **0.2.8 records neither `formatted` nor
+     read of the tape's LTFS index, catalogues it). 0.3 waits up to 30 s for 0.2.8. A merge holds
+     the write lock a thousand rows at a time and pauses between (as long as the transaction took,
+     10–100 ms): a 0.2.8 write that comes in a pause gets in, one that comes during a transaction is
+     refused — a merge of 600,000 rows refused most of 0.2.8's writes for 25 s before the pause; the
+     CLI says so before merging 10,000 rows or more. **0.2.8 records neither `formatted` nor
      `erased`**: a tape 0.2.8 formats keeps the format date 0.3 last recorded (or none), and a tape
      it erases under another name leaves no `erased` record (a Canister import may bring it back).
    - The app (F4). The catalogue is opened off the main thread (`openCatalogue`, status « Opening
@@ -679,8 +683,11 @@ production tape without Paul.
      an action that needs the catalogue says so and opens it again (`catalogueFor`); a format is
      refused without it, as the CLI's.
    - Links and stops (F5). The mount point itself is looked at with `lstat`: a link is refused,
-     never followed. `replica tape write` stops on SIGINT or SIGTERM as Stop does in the app (the
-     tape unmounted cleanly), and quits at once on a second one. The app says again « unmounted a
+     never followed. `replica tape write` stops on SIGINT, SIGTERM or SIGHUP (an SSH session that
+     dropped) as Stop does in the app (the tape unmounted cleanly), and quits at once on a second
+     INT or TERM (a HUP never: a dropped session sends two); SIGPIPE is ignored meanwhile. A stopped
+     item says « Run the session again » (`TapeSession.stoppedWhy`), not the copy engine's « resume
+     the job ». The app says again « unmounted a
      tape an earlier AlphaReplica left mounted » (`TapeInfo.unmountedLeftover`).
    - Tests: `TapeFinalReviewTests` (16; the reviewer's probes M1–M5, K1–K2 and T1 among them).
 4. **One session per drive in the app.** `TapeModel.swift` (sessions, progress and log per
