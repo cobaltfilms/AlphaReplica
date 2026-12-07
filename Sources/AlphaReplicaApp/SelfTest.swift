@@ -5,6 +5,7 @@ import ReplicaEngine
 import ReplicaMedia
 import ReplicaCloud
 import ReplicaTape
+import SQLite3
 
 /// `AlphaReplica --selftest`: drives the real model end to end — source,
 /// destinations, Start, queue, engine, certificate, history — on a generated
@@ -430,7 +431,27 @@ enum SelfTest {
         s.tape.exportFolder = tmp.appendingPathComponent("CockpitExport").path
         let m = OffloadModel(settings: s, persist: false, journal: nil)
         m.reportsFolder = tmp.appendingPathComponent("Reports3")
+        // The library's catalogue as an AlphaReplica 0.2.8 beside this one leaves it: rows added with
+        // their paths decomposed (one file also catalogued composed). The app opens it in the
+        // background and merges them there.
+        let libCatalogue = FolderTapeDriver.catalogueURL(library: tmp.appendingPathComponent("library"))
+        if let c = try? TapeCatalog(url: libCatalogue) {
+            try? c.upsertTape("VAULT_OLD_01", generation: 7, capacity: 0, origin: "canister")
+            try? c.addFiles([TapeCatalog.FileRow(tape: "VAULT_OLD_01", path: "Sc\u{00E8}ne/a.mov", size: 10, modified: nil, xxh64: nil, xxh128: nil)])
+        }
+        var raw: OpaquePointer?
+        if sqlite3_open(libCatalogue.path, &raw) == SQLITE_OK {
+            sqlite3_exec(raw, "INSERT INTO files VALUES('VAULT_OLD_01', 'Sce' || char(768) || 'ne/a.mov', 10, 1, '00000000000000aa', NULL);"
+                            + "INSERT INTO files VALUES('VAULT_OLD_01', 'Sce' || char(768) || 'ne/b.mov', 20, 1, NULL, NULL);", nil, nil, nil)
+        }
+        sqlite3_close(raw)
         let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"))
+        ok = check(t.catalog == nil && t.catalogueStatus != nil, "the catalogue opens in the background, with a status in the TAPE pane") && ok
+        wait(m, seconds: 20) { t.catalog != nil && t.catalogueStatus == nil }
+        let old = t.tapes.first { $0.name == "VAULT_OLD_01" }
+        ok = check(old?.fileCount == 2 && old?.used == 30 && t.log.contains { $0.text.contains("one Unicode form (2 rows)") }
+                   && FileManager.default.fileExists(atPath: libCatalogue.path + ".before-nfc"),
+                   "rows an older AlphaReplica added decomposed are merged in the background, after a copy of the catalogue") && ok
         let film = tmp.appendingPathComponent("RAID/ProjetExemple")
         try? FileManager.default.createDirectory(at: film.appendingPathComponent("MASTER"), withIntermediateDirectories: true)
         for i in 0..<3 { try? Data(repeating: UInt8(i + 1), count: 400_000).write(to: film.appendingPathComponent("MASTER/reel\(i).mov")) }

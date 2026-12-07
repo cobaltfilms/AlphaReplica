@@ -277,7 +277,7 @@ final class TapeReview2Tests: XCTestCase {
             row("ARCLTO8_410", "Plain/d.mov", size: 4000, modified: t0),
         ])
         let cat = try TapeCatalog(url: url)
-        XCTAssertEqual(cat.migratedPaths, 3)
+        XCTAssertEqual(try cat.mergeDecomposedPaths().rows, 3)
         let rows = try cat.files(onTape: "ARCLTO8_410")
         XCTAssertEqual(rows.map(\.path), ["Plain/d.mov", "\(nfc)/a.mov", "\(nfc)/b.mov", "\(nfc)/c.mov"])
         let a = rows.first { $0.path == "\(nfc)/a.mov" }, b = rows.first { $0.path == "\(nfc)/b.mov" }
@@ -289,9 +289,14 @@ final class TapeReview2Tests: XCTestCase {
         XCTAssertEqual(userVersion(url), TapeCatalog.schemaVersion)
 
         // The copy of the file before: the decomposed rows are in it.
-        XCTAssertTrue(FileManager.default.fileExists(atPath: cat.beforeNFCURL.path))
-        let before = try TapeCatalog(url: cat.beforeNFCURL)   // opening it migrates the copy, fine for a look
-        XCTAssertEqual(before.migratedPaths, 3)
+        XCTAssertTrue(TapeCatalog.isValidCopy(cat.beforeNFCURL, files: 6))
+        var copy: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(cat.beforeNFCURL.path, &copy, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        var st: OpaquePointer?
+        sqlite3_prepare_v2(copy, "SELECT count(*) FROM files WHERE path LIKE '%' || char(768) || '%'", -1, &st, nil)
+        XCTAssertEqual(sqlite3_step(st), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(st, 0), 3)
+        sqlite3_finalize(st); sqlite3_close(copy)
 
         // Opened again: nothing to do, and nothing written (another writer holding the file does not
         // make it wait).
@@ -302,25 +307,37 @@ final class TapeReview2Tests: XCTestCase {
         let start = Date()
         let again = try TapeCatalog(url: url, openTimeout: 0.2)
         XCTAssertLessThan(Date().timeIntervalSince(start), 0.15)
-        XCTAssertEqual(again.migratedPaths, 0)
+        XCTAssertFalse(try again.hasPathsToMerge())
         sqlite3_exec(other, "COMMIT", nil, nil, nil)
     }
 
-    /// The copy taken before the migration is made once: a second old file does not replace it.
+    /// The first copy taken before a merge is kept once it is a valid catalogue; something else at
+    /// its name (not a catalogue) is replaced (final review, F2).
     func testTheCopyBeforeNFCIsMadeOnce() throws {
         let url = try oldCatalogue([row("ARCLTO8_410", "Sce\u{0300}ne/a.mov", size: 1)])
         let copy = URL(fileURLWithPath: url.path + ".before-nfc")
         try Data("earlier copy".utf8).write(to: copy)
         let cat = try TapeCatalog(url: url)
-        XCTAssertEqual(cat.migratedPaths, 1)
-        XCTAssertEqual(try String(contentsOf: copy, encoding: .utf8), "earlier copy")
+        XCTAssertEqual(try cat.mergeDecomposedPaths(), .init(rows: 1, copy: copy))
+        XCTAssertTrue(TapeCatalog.isValidCopy(copy, files: 1), "not a catalogue: replaced")
+        let first = try Data(contentsOf: copy)
+        sql(url, "INSERT INTO files VALUES('ARCLTO8_410', 'Sce' || char(768) || 'ne/b.mov', 1, NULL, NULL, NULL);")
+        XCTAssertEqual(try cat.mergeDecomposedPaths(), .init(rows: 1, copy: cat.latestBeforeNFCURL))
+        XCTAssertEqual(try Data(contentsOf: copy), first, "the first copy is kept")
+    }
+
+    func sql(_ url: URL, _ statement: String) {
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, statement, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
     }
 
     /// A catalogue with nothing decomposed is not copied, and gets the new schema.
     func testNothingDecomposedNoCopy() throws {
         let url = try oldCatalogue([row("ARCLTO8_410", "Plain/a.mov", size: 1)])
         let cat = try TapeCatalog(url: url)
-        XCTAssertEqual(cat.migratedPaths, 0)
+        XCTAssertEqual(try cat.mergeDecomposedPaths().rows, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: cat.beforeNFCURL.path))
         XCTAssertEqual(userVersion(url), TapeCatalog.schemaVersion)
     }

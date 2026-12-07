@@ -117,6 +117,9 @@ public struct TapeInfo: Equatable, Sendable {
     /// Free and total space LTFS reports for the volume, when it does.
     public var free: UInt64?
     public var total: UInt64?
+    /// The tape was mounted by an AlphaReplica that is gone (it quit or crashed with the tape
+    /// mounted): reading it unmounted it. The operator is told.
+    public var unmountedLeftover = false
     public init(name: String, volumeUUID: String? = nil, free: UInt64? = nil, total: UInt64? = nil) {
         self.name = name; self.volumeUUID = volumeUUID; self.free = free; self.total = total
     }
@@ -485,7 +488,12 @@ public final class LTFSDriver: TapeDriver {
     var processList: (() -> String)?
     var parentOf: ((Int32) -> Int32?)?
     var mountStateOverride: ((URL) -> Bool?)?
+    /// Tests: what `lstat` says of a mount point (`deviceState`).
+    var deviceStateOverride: ((URL) -> DeviceState)?
     var umountTool = URL(fileURLWithPath: "/sbin/umount")
+    /// How long an unmount waits for ltfs to write its index and exit before it gives up (and keeps
+    /// the drive).
+    var ltfsExitTimeout: TimeInterval = 600
 
     /// `busy(drive:)` from the real process list, or the tests' one.
     func busyNow(_ drive: String) -> Busy? { Self.busy(drive: drive, processList: processList?()) }
@@ -493,6 +501,67 @@ public final class LTFSDriver: TapeDriver {
     func state(_ mp: URL) -> Bool? {
         if let f = mountStateOverride { return f(mp) }
         return Self.mountState(mp)
+    }
+    /// `deviceState`, or the tests' one.
+    func deviceState(_ mp: URL) -> DeviceState {
+        if let f = deviceStateOverride { return f(mp) }
+        return Self.deviceState(mp)
+    }
+
+    /// What a mount point is, from `lstat` of it and of its parent alone: no statfs, so LTFS is asked
+    /// nothing (it answers statfs with commands to the drive, and a drive that does not answer makes
+    /// statfs fail while the tape is still mounted).
+    public enum DeviceState: Equatable, Sendable {
+        /// Nothing there.
+        case absent
+        /// A plain folder on its parent's volume: nothing is mounted on it.
+        case folder
+        /// Its device is not its parent's: a volume is mounted there.
+        case mounted
+        /// A symbolic link: never followed, nothing is mounted through it.
+        case link
+        /// A file, a pipe…: nothing can be mounted there.
+        case notAFolder
+        /// It cannot be read (a FUSE mount whose daemon does not answer, a permission): taken as mounted.
+        case unreadable(String)
+    }
+
+    static func deviceState(_ mp: URL) -> DeviceState {
+        var st = stat(), parent = stat()
+        guard lstat(mp.path, &st) == 0 else { return errno == ENOENT ? .absent : .unreadable(String(cString: strerror(errno))) }
+        switch st.st_mode & S_IFMT {
+        case S_IFLNK: return .link
+        case S_IFDIR: break
+        default: return .notAFolder
+        }
+        guard lstat(mp.deletingLastPathComponent().path, &parent) == 0 else { return .unreadable(String(cString: strerror(errno))) }
+        return st.st_dev != parent.st_dev ? .mounted : .folder
+    }
+
+    /// Why the drive's mount point may hold a tape now; nil only when every sign says nothing is
+    /// mounted: statfs (an LTFS mount there), the mount root's device (not its parent's, as
+    /// `verifyMountQuickly` checks), a mount root that cannot be read, and the process list (an ltfs
+    /// running for that mount point, mounting or still writing its index). The bare mount point is
+    /// cleaned, and what is in it reported as on the Mac's disk, only when this is nil.
+    func mountSign(_ drive: String) -> String? {
+        let mp = mountPoint(drive)
+        if state(mp) != nil { return "LTFS is mounted there" }
+        switch deviceState(mp) {
+        case .mounted: return "a volume is mounted there (its device is not its folder's), though LTFS does not answer statfs"
+        case .unreadable(let why): return "the mount point cannot be read (\(why))"
+        default: break
+        }
+        if let b = busyNow(drive), b.mountPoint == mp.path { return "an ltfs (pid \(b.pid)) runs for it" }
+        return nil
+    }
+
+    /// Mounted by statfs or by its device: `umount` has something to unmount.
+    func isMounted(_ mp: URL) -> Bool {
+        if state(mp) != nil { return true }
+        switch deviceState(mp) {
+        case .mounted, .unreadable: return true
+        default: return false
+        }
     }
 
     /// For tests: explicit tools and folders.
@@ -902,11 +971,17 @@ public final class LTFSDriver: TapeDriver {
             if e.description.contains(Self.noMedium) { throw TapeError.noTape(drive) }
             throw e
         } }
-        defer { if !wasMounted || leftover { try? unmount(drive: drive) } }
-        guard let name = Self.volumeName(mp) else { return nil }
-        var s = statfs()
-        let space = statfs(mp.path, &s) == 0 ? (free: UInt64(s.f_bavail) * UInt64(s.f_bsize), total: UInt64(s.f_blocks) * UInt64(s.f_bsize)) : nil
-        return TapeInfo(name: name, volumeUUID: Self.attribute(mp, "ltfs.volumeUUID"), free: space?.free, total: space?.total)
+        var info: TapeInfo?
+        if let name = Self.volumeName(mp) {
+            var s = statfs()
+            let space = statfs(mp.path, &s) == 0 ? (free: UInt64(s.f_bavail) * UInt64(s.f_bsize), total: UInt64(s.f_blocks) * UInt64(s.f_bsize)) : nil
+            info = TapeInfo(name: name, volumeUUID: Self.attribute(mp, "ltfs.volumeUUID"), free: space?.free, total: space?.total)
+        }
+        if !wasMounted || leftover {
+            let done = (try? unmount(drive: drive)) != nil
+            if leftover && done { info?.unmountedLeftover = true }
+        }
+        return info
     }
 
     /// LTFS 2.4 messages: "Cannot read volume: medium is not partitioned" (a blank tape), "No medium present".
@@ -925,11 +1000,12 @@ public final class LTFSDriver: TapeDriver {
         return nil
     }
 
-    /// The drive's mount point while nothing is mounted there.
+    /// The drive's mount point while nothing is mounted there. Nothing is looked at, cleaned or
+    /// reported while any sign says a tape may still be mounted (`mountSign`): what is in the folder
+    /// is then the tape's, not the Mac's disk's.
     public func bareMountPointProblem(drive: String) -> String? {
-        let mp = mountPoint(drive)
-        guard state(mp) == nil else { return nil }
-        return Self.clearBareMountPoint(mp)
+        guard mountSign(drive) == nil else { return nil }
+        return Self.clearBareMountPoint(mountPoint(drive))
     }
 
     /// A bare mount point (nothing mounted) should be empty. AlphaReplica's own leftovers — empty
@@ -938,9 +1014,14 @@ public final class LTFSDriver: TapeDriver {
     /// away, or somebody's files: never deleted, described (nil when the folder is empty or absent).
     static func clearBareMountPoint(_ mp: URL) -> String? {
         let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: mp.path, isDirectory: &isDir) else { return nil }
-        guard isDir.boolValue else { return "\(mp.path) is a file, not a folder: AlphaReplica mounts nothing there until it is moved away." }
+        // lstat: a link in the mount point's place is never followed (it may lead to anybody's files).
+        var top = stat()
+        guard lstat(mp.path, &top) == 0 else { return nil }
+        switch top.st_mode & S_IFMT {
+        case S_IFDIR: break
+        case S_IFLNK: return "\(mp.path) is a symbolic link, not a folder: AlphaReplica neither follows it nor mounts anything there until it is replaced by an empty folder. Nothing was deleted."
+        default: return "\(mp.path) is a file, not a folder: AlphaReplica mounts nothing there until it is moved away."
+        }
         var own: [(path: String, isDir: Bool)] = []
         var other: [String] = []
         var otherBytes: UInt64 = 0
@@ -1029,7 +1110,7 @@ public final class LTFSDriver: TapeDriver {
         stateLock.lock(); let heldHere = mountHeld.contains(drive); stateLock.unlock()
         guard !heldHere else { return }
         let lastResort = "Only if no AlphaReplica is using it any more, unmount it in Terminal as a last resort: umount \"\(mp.path)\""
-        guard state(mp) != nil else { return try refuseAnLTFSStillMounting(drive) }
+        guard isMounted(mp) else { return try refuseAnLTFSStillMounting(drive) }
         let (owner, pid) = ownerOfMount(drive)
         switch owner {
         case .leftover: return
@@ -1098,6 +1179,11 @@ public final class LTFSDriver: TapeDriver {
         }
         guard let ltfs else { throw TapeError("LTFS is not installed on this Mac.") }
         try refuseAnLTFSStillMounting(drive)
+        // statfs said nothing is mounted, but the device may (LTFS not answering): never cleaned,
+        // never mounted over.
+        if isMounted(mp) {
+            throw TapeError("Drive \(drive)'s mount point \(mp.path) still holds a mount that LTFS does not answer for: nothing is mounted over it. Unmount it first (or wait for the drive to answer).")
+        }
         // macFUSE mounts over a folder that is not empty and hides what it holds: what a write left on
         // the Mac's disk after a tape went away must be seen first.
         if let problem = Self.clearBareMountPoint(mp) { throw TapeError(problem) }
@@ -1158,7 +1244,7 @@ public final class LTFSDriver: TapeDriver {
     public func unmount(drive: String) throws {
         stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
         guard held || locks.isClaimed(drive) else {
-            guard state(mountPoint(drive)) != nil else { return }
+            guard mountSign(drive) != nil else { return }
             throw TapeError("Drive \(drive) is mounted by \(locks.holder(drive)?.owner ?? "another AlphaReplica process"): not unmounted.")
         }
         try unmountClaimed(drive: drive)
@@ -1169,21 +1255,35 @@ public final class LTFSDriver: TapeDriver {
         }
     }
 
-    /// The unmount itself, the claims left as they are.
+    /// The unmount itself, the claims left as they are. "Mounted" is never decided by statfs alone
+    /// (LTFS answers it with drive commands, and fails it while the tape is still mounted when the
+    /// drive does not answer): a mount root whose device is not its folder's is unmounted too, and
+    /// an ltfs still running for the mount point is waited for. Returns only once nothing is
+    /// mounted and no ltfs runs there; otherwise throws, and the caller keeps the drive.
     private func unmountClaimed(drive: String) throws {
         let mp = mountPoint(drive)
-        guard state(mp) != nil else { return }
-        let p = Process()
-        p.executableURL = umountTool
-        p.arguments = [mp.path]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try p.run(); p.waitUntilExit()
-        guard p.terminationStatus == 0 else {
-            throw TapeError("Drive \(drive) could not be unmounted (a file on the tape may still be open).")
+        if isMounted(mp) {
+            let p = Process()
+            p.executableURL = umountTool
+            p.arguments = [mp.path]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run(); p.waitUntilExit()
+            guard p.terminationStatus == 0 else {
+                throw TapeError("Drive \(drive) could not be unmounted (a file on the tape may still be open).")
+            }
+        } else if busyNow(drive)?.mountPoint != mp.path {
+            return
         }
-        let deadline = Date().addingTimeInterval(600)
-        while let b = busyNow(drive), b.mountPoint == mp.path, Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        // ltfs writes its index on the way out, then exits.
+        let deadline = Date().addingTimeInterval(ltfsExitTimeout)
+        while let b = busyNow(drive), b.mountPoint == mp.path {
+            guard Date() < deadline else {
+                throw TapeError("Drive \(drive): its ltfs (pid \(b.pid)) still runs \(Int(ltfsExitTimeout)) s after the unmount; AlphaReplica keeps the drive until it exits.")
+            }
+            Thread.sleep(forTimeInterval: min(0.5, max(0.01, ltfsExitTimeout / 10)))
+        }
+        if isMounted(mp) { throw TapeError("Drive \(drive) is still mounted at \(mp.path) after the unmount.") }
     }
 
     /// The mount point is still an LTFS mount (statfs: mounted there, from `ltfs`), writable when

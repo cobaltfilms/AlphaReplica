@@ -101,16 +101,16 @@ public final class TapeCatalog {
     /// How long a write waits for another writer (the app and `replica` share the file) before it fails.
     public static let busyTimeout: TimeInterval = 30
 
-    /// The catalogue's schema (`PRAGMA user_version`): 2 since paths are kept in NFC (0.3). A file of
-    /// an earlier version is brought up to date once, when it is opened.
-    static let schemaVersion: Int32 = 2
+    /// The catalogue's schema (`PRAGMA user_version`): 2 since paths are kept in NFC, 3 since rows
+    /// another writer adds are watched (`nfc_pending`). A file of an earlier version gets what it
+    /// lacks when it is opened; its rows are then looked at once by `mergeDecomposedPaths`.
+    static let schemaVersion: Int32 = 3
 
-    /// Rows whose path the opening of this catalogue turned into NFC (0 when there was nothing to do):
-    /// the export should be written again.
-    public private(set) var migratedPaths = 0
-
-    /// The copy of the catalogue taken before its paths were turned into NFC (made once).
+    /// The first copy of the catalogue taken before decomposed paths were merged (kept for good).
     public var beforeNFCURL: URL { URL(fileURLWithPath: url.path + ".before-nfc") }
+    /// The copy taken before a later merge (rows an earlier AlphaReplica added decomposed after the
+    /// first one), replaced at each such merge.
+    public var latestBeforeNFCURL: URL { URL(fileURLWithPath: url.path + ".before-nfc-latest") }
 
     public static var defaultURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AlphaReplica/tapes.sqlite")
@@ -119,9 +119,10 @@ public final class TapeCatalog {
     /// Opens (or creates) the catalogue. The app and `replica` may write to it at the same time:
     /// a writer waits up to `busyTimeout` for the other. Opening a catalogue that is up to date only
     /// reads it, so it never waits for another writer; a new file, or one from an earlier version
-    /// (it gets the tables and columns it lacks), waits up to `openTimeout`. Rows a session could not
-    /// add earlier (`keepForLater`) are added by `addPending`, which sessions, exports and the app at
-    /// launch call — not here.
+    /// (it gets the tables, columns and triggers it lacks — quick, no row is read), waits up to
+    /// `openTimeout`. Paths stored decomposed are merged by `mergeDecomposedPaths`, and rows a
+    /// session could not add earlier (`keepForLater`) by `addPending`: sessions, exports and the app
+    /// call them — not here.
     public init(url: URL = TapeCatalog.defaultURL, busyTimeout: TimeInterval = TapeCatalog.busyTimeout,
                 openTimeout: TimeInterval? = nil) throws {
         self.url = url
@@ -136,13 +137,8 @@ public final class TapeCatalog {
             try query("PRAGMA journal_mode", []) { mode = Self.text($0, 0) ?? "" }
             if mode.lowercased() != "wal" { try exec("PRAGMA journal_mode=WAL;") }
             if try schemaIsOld() {
-                // Paths stored before 0.3 kept whatever form the tool gave (LTFS and Canister's folders
-                // list names decomposed): a copy of the file first, once, when any row will change.
-                let version = try userVersion()
-                if version < 2, try !decomposedRows().isEmpty, !FileManager.default.fileExists(atPath: beforeNFCURL.path) {
-                    try exec("VACUUM INTO '\(beforeNFCURL.path.replacingOccurrences(of: "'", with: "''"))'")
-                }
-                try transaction {
+                try transaction(keepNotes: true) {
+                    let version = try userVersionLocked()
                     try execLocked("""
                     CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
                         origin TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, formatted REAL);
@@ -150,10 +146,15 @@ public final class TapeCatalog {
                         xxh64 TEXT, xxh128 TEXT, PRIMARY KEY(tape, path));
                     CREATE INDEX IF NOT EXISTS files_name ON files(path COLLATE NOCASE);
                     CREATE TABLE IF NOT EXISTS erased(name TEXT PRIMARY KEY, erased REAL NOT NULL, renamed TEXT);
+                    \(Self.watchSQL)
                     """)
                     // Before 0.3 the tapes table had no format date.
                     if !(try columnsLocked("tapes")).contains("formatted") { try execLocked("ALTER TABLE tapes ADD COLUMN formatted REAL") }
-                    if version < 2 { migratedPaths = try migrateToNFCLocked() }
+                    // Before schema 3 nothing watched the rows: each one is looked at once (the mark
+                    // '' / '', a tape name never used).
+                    if version < 3, try existsLocked("SELECT 1 FROM files LIMIT 1") {
+                        try execLocked("INSERT INTO nfc_pending(tape, path) VALUES('', '')")
+                    }
                     try execLocked("PRAGMA user_version = \(Self.schemaVersion)")
                 }
             }
@@ -164,63 +165,198 @@ public final class TapeCatalog {
         sqlite3_busy_timeout(db, Int32(clamping: Int(busyTimeout * 1000)))
     }
 
-    /// Whether the file lacks a table or column this version uses, or is of an earlier schema (read only).
+    /// AlphaReplica 0.2.8 and earlier (the CLI or the app of a Mac not yet updated) still write paths
+    /// as the tool gave them, often decomposed. Plain SQL triggers, which those versions run
+    /// without knowing it, note every row added or renamed with a path that is not plain ASCII
+    /// (ASCII is always NFC) in `nfc_pending`; `mergeDecomposedPaths` looks at those rows only.
+    /// AlphaReplica's own writes are all NFC: what its triggers note within its own transactions is
+    /// forgotten before they commit (`forgetOwnNotesLocked`).
+    static let watchSQL = """
+        CREATE TABLE IF NOT EXISTS nfc_pending(tape TEXT NOT NULL, path TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS files_nfc_insert AFTER INSERT ON files WHEN NEW.path GLOB '*[^ -~]*'
+            BEGIN INSERT INTO nfc_pending(tape, path) VALUES(NEW.tape, NEW.path); END;
+        CREATE TRIGGER IF NOT EXISTS files_nfc_update AFTER UPDATE OF path ON files WHEN NEW.path GLOB '*[^ -~]*'
+            BEGIN INSERT INTO nfc_pending(tape, path) VALUES(NEW.tape, NEW.path); END;
+        """
+
+    /// Whether the file lacks a table, index, trigger or column this version uses, or is of an
+    /// earlier schema (read only).
     private func schemaIsOld() throws -> Bool {
-        var tables: Set<String> = []
-        try query("SELECT name FROM sqlite_master WHERE type IN ('table','index')", []) { if let n = Self.text($0, 0) { tables.insert(n) } }
-        guard tables.isSuperset(of: ["tapes", "files", "files_name", "erased"]) else { return true }
-        guard try userVersion() >= Self.schemaVersion else { return true }
+        var names: Set<String> = []
+        try query("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')", []) { if let n = Self.text($0, 0) { names.insert(n) } }
+        guard names.isSuperset(of: ["tapes", "files", "files_name", "erased", "nfc_pending", "files_nfc_insert", "files_nfc_update"]) else { return true }
         lock.lock(); defer { lock.unlock() }
+        guard try userVersionLocked() >= Self.schemaVersion else { return true }
         return !(try columnsLocked("tapes")).contains("formatted")
     }
 
-    private func userVersion() throws -> Int32 {
-        var v: Int32 = 0
-        try query("PRAGMA user_version", []) { v = sqlite3_column_int($0, 0) }
-        return v
+    private func userVersionLocked() throws -> Int32 {
+        let st = try prepare("PRAGMA user_version", [])
+        defer { sqlite3_finalize(st) }
+        return sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : 0
     }
 
-    /// Rows whose path is not in NFC (read only; none when there is no files table yet).
-    private func decomposedRows() throws -> [FileRow] {
-        var exists = false
-        try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'", []) { _ in exists = true }
-        guard exists else { return [] }
-        var out: [FileRow] = []
-        try query("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files", []) { st in
-            let r = Self.row(st)
-            if !Self.isNFC(r.path) { out.append(r) }
-        }
-        return out
+    private func existsLocked(_ sql: String, _ values: [Value] = []) throws -> Bool {
+        let st = try prepare(sql, values)
+        defer { sqlite3_finalize(st) }
+        return sqlite3_step(st) == SQLITE_ROW
     }
 
-    /// Every path in NFC: a row stored decomposed takes its composed path; where the catalogue holds
-    /// the same file under both, the two become one row (`merged`). Inside the opening's transaction.
-    private func migrateToNFCLocked() throws -> Int {
-        var moved: [FileRow] = []
+    private func int64Locked(_ sql: String, _ values: [Value] = []) throws -> Int64 {
+        let st = try prepare(sql, values)
+        defer { sqlite3_finalize(st) }
+        return sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0
+    }
+
+    /// The last note of `nfc_pending` now (0 when there is none): taken at the start of one of this
+    /// catalogue's write transactions, everything noted after it is this transaction's own.
+    private func lastNoteLocked() throws -> Int64 { try int64Locked("SELECT COALESCE(MAX(rowid), 0) FROM nfc_pending") }
+
+    /// Forgets what the triggers noted of this transaction's own rows (all NFC), before it commits.
+    private func forgetOwnNotesLocked(after mark: Int64) throws {
+        try runLocked("DELETE FROM nfc_pending WHERE rowid > ?", [.int(mark)])
+    }
+
+    // MARK: paths stored decomposed
+
+    /// Whether rows may be stored decomposed — an earlier catalogue not looked at yet, or rows an
+    /// earlier AlphaReplica added since the last merge —, so `mergeDecomposedPaths` has work.
+    /// One indexed read: cheap enough at every opening.
+    public func hasPathsToMerge() throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return try existsLocked("SELECT 1 FROM nfc_pending LIMIT 1")
+    }
+
+    public struct NFCMerge: Equatable, Sendable {
+        /// Rows whose path became NFC (merged with the row of the same file when there was one).
+        public var rows: Int
+        /// The verified copy of the catalogue taken first (nil when no row changed).
+        public var copy: URL?
+    }
+
+    /// Every path the catalogue holds decomposed becomes NFC; where it holds one file under both
+    /// forms, the two become one row (`merged`). Looks at the rows noted in `nfc_pending` only, or
+    /// at every row not plain ASCII once after an upgrade. When a row is about to change, a copy of
+    /// the file is taken first and verified (`copyBeforeMerge`); without it nothing changes. Rows
+    /// are merged a thousand per transaction, so another writer (the CLI, or 0.2.8 which waits for
+    /// nobody) is held up a moment only. Slow on a large catalogue the first time (seconds per
+    /// million rows): the app runs it away from the main thread, on its own connection.
+    @discardableResult
+    public func mergeDecomposedPaths() throws -> NFCMerge {
+        var upTo: Int64 = 0, everything = false
         do {
-            let st = try prepare("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files", [])
+            lock.lock(); defer { lock.unlock() }
+            upTo = try int64Locked("SELECT COALESCE(MAX(rowid), 0) FROM nfc_pending")
+            everything = try existsLocked("SELECT 1 FROM nfc_pending WHERE tape = '' AND path = '' AND rowid <= ?", [.int(upTo)])
+        }
+        guard upTo > 0 else { return NFCMerge(rows: 0, copy: nil) }
+        var candidates: [(tape: String, path: String)] = []
+        var seen: Set<String> = []
+        let sql = everything ? "SELECT tape, path FROM files WHERE path GLOB '*[^ -~]*'"
+                             : "SELECT f.tape, f.path FROM nfc_pending p JOIN files f ON f.tape = p.tape AND f.path = p.path WHERE p.rowid <= ?"
+        try query(sql, everything ? [] : [.int(upTo)]) { st in
+            let tape = Self.text(st, 0) ?? "", path = Self.text(st, 1) ?? ""
+            if !Self.isNFC(path), seen.insert(tape + "\u{0}" + path).inserted { candidates.append((tape, path)) }
+        }
+        var copy: URL?
+        var changed = 0
+        if !candidates.isEmpty {
+            copy = try copyBeforeMerge()
+            var i = 0
+            while i < candidates.count {
+                let chunk = candidates[i..<min(i + 1000, candidates.count)]
+                try transaction {
+                    for c in chunk where try mergeOneLocked(tape: c.tape, path: c.path) { changed += 1 }
+                }
+                i += chunk.count
+            }
+        }
+        // Rows noted meanwhile (after `upTo`) wait for the next merge.
+        try run("DELETE FROM nfc_pending WHERE rowid <= ?", [.int(upTo)])
+        return NFCMerge(rows: changed, copy: copy)
+    }
+
+    /// One row stored decomposed takes its NFC path, merged with the row already there under it.
+    /// The row is read again here: another writer may have changed or removed it since it was noted.
+    private func mergeOneLocked(tape: String, path: String) throws -> Bool {
+        func read(_ p: String) throws -> FileRow? {
+            let st = try prepare("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE tape=? AND path=?", [.text(tape), .text(p)])
             defer { sqlite3_finalize(st) }
-            while sqlite3_step(st) == SQLITE_ROW {
-                let r = Self.row(st)
-                if !Self.isNFC(r.path) { moved.append(r) }
+            return sqlite3_step(st) == SQLITE_ROW ? Self.row(st) : nil
+        }
+        guard var mine = try read(path), !Self.isNFC(mine.path) else { return false }
+        mine.path = Self.key(path)
+        let row = try read(mine.path).map { Self.merged($0, mine) } ?? mine
+        try runLocked("DELETE FROM files WHERE tape=? AND path=?", [.text(tape), .text(path)])
+        try runLocked("INSERT OR REPLACE INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)",
+                      [.text(row.tape), .text(row.path), .int(Int64(clamping: row.size)), row.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
+                       row.xxh64.map { .text($0) } ?? .null, row.xxh128.map { .text($0) } ?? .null])
+        return true
+    }
+
+    /// Before rows are merged, a copy of the catalogue: the first one at `beforeNFCURL`, kept for
+    /// good once it is a valid catalogue; any later one at `latestBeforeNFCURL`. A file already at
+    /// `beforeNFCURL` that is not a valid catalogue (an empty or partial file a copy that was cut
+    /// short left, a link) is replaced.
+    func copyBeforeMerge() throws -> URL {
+        let target = Self.isValidCopy(beforeNFCURL) ? latestBeforeNFCURL : beforeNFCURL
+        try copy(to: target)
+        return target
+    }
+
+    /// `VACUUM INTO` a temporary name beside `target` (a stale one is removed first), checked —
+    /// it opens, `quick_check` says ok, it holds as many files as the catalogue —, flushed to the
+    /// disk, then renamed to `target` in one step: `target` is never a partial copy.
+    func copy(to target: URL) throws {
+        let temp = URL(fileURLWithPath: target.path + ".partial")
+        func removeTemp() throws {
+            for p in [temp.path, temp.path + "-journal", temp.path + "-wal", temp.path + "-shm"] {
+                var st = stat()
+                guard lstat(p, &st) == 0 else { continue }
+                if st.st_mode & S_IFMT == S_IFDIR { throw CatalogError("\(p) is a folder: the catalogue cannot be copied there.") }
+                guard unlink(p) == 0 else { throw CatalogError("\(p) cannot be removed: \(String(cString: strerror(errno)))") }
             }
         }
-        for old in moved {
-            var mine = old
-            mine.path = Self.key(old.path)
-            var there: FileRow?
-            do {
-                let st = try prepare("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE tape=? AND path=?", [.text(old.tape), .text(mine.path)])
-                defer { sqlite3_finalize(st) }
-                if sqlite3_step(st) == SQLITE_ROW { there = Self.row(st) }
+        func files() throws -> Int64 { lock.lock(); defer { lock.unlock() }; return try int64Locked("SELECT count(*) FROM files") }
+        var why = "it could not be checked"
+        for _ in 0..<2 {
+            try removeTemp()
+            let before = try files()
+            try exec("VACUUM INTO '\(temp.path.replacingOccurrences(of: "'", with: "''"))'")
+            let after = try files()
+            guard before == after else { why = "another program wrote to the catalogue meanwhile"; continue }   // tried once more
+            guard Self.isValidCopy(temp, files: before) else { why = "the copy is not a sound catalogue"; break }
+            let fd = open(temp.path, O_RDONLY)
+            if fd >= 0 { _ = fcntl(fd, F_FULLFSYNC); close(fd) }
+            guard rename(temp.path, target.path) == 0 else {
+                why = "it could not be renamed to \(target.lastPathComponent): \(String(cString: strerror(errno)))"; break
             }
-            let row = there.map { Self.merged($0, mine) } ?? mine
-            try runLocked("DELETE FROM files WHERE tape=? AND path=?", [.text(old.tape), .text(old.path)])
-            try runLocked("INSERT OR REPLACE INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)",
-                          [.text(row.tape), .text(row.path), .int(Int64(clamping: row.size)), row.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
-                           row.xxh64.map { .text($0) } ?? .null, row.xxh128.map { .text($0) } ?? .null])
+            let dir = open(target.deletingLastPathComponent().path, O_RDONLY)
+            if dir >= 0 { _ = fsync(dir); close(dir) }
+            return
         }
-        return moved.count
+        try? removeTemp()
+        throw CatalogError("The catalogue was not copied to \(target.path) (\(why)); its paths are not merged, nothing changed.")
+    }
+
+    /// A copy of the catalogue that can be relied on: a plain file (not a link), an SQLite database
+    /// that opens, passes `quick_check`, has the files table — with `files` rows when given.
+    static func isValidCopy(_ url: URL, files: Int64? = nil) -> Bool {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else { return false }
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        // Not SQLITE_OPEN_NOFOLLOW: it refuses a link anywhere in the path (/var is one); the lstat
+        // above refuses the file itself being a link.
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return false }
+        func scalar(_ sql: String) -> String? {
+            var s: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &s, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(s) }
+            return sqlite3_step(s) == SQLITE_ROW ? text(s!, 0) : nil
+        }
+        guard scalar("PRAGMA quick_check") == "ok", let n = scalar("SELECT count(*) FROM files").flatMap({ Int64($0) }) else { return false }
+        return files.map { $0 == n } ?? true
     }
 
     /// One file catalogued twice (two Unicode forms of its path): the row with the most hashes (an
@@ -661,10 +797,17 @@ public final class TapeCatalog {
 
     /// A write transaction taken at once (`BEGIN IMMEDIATE`): another writer — the CLI beside the app —
     /// waits on the busy timeout here, instead of failing half-way when a read turns into a write.
-    private func transaction(_ body: () throws -> Void) throws {
+    /// Every path it writes is NFC: what the triggers note of its rows is forgotten before it
+    /// commits (`watchSQL`), unless `keepNotes` (the upgrade, which notes the whole file on purpose).
+    private func transaction(keepNotes: Bool = false, _ body: () throws -> Void) throws {
         lock.lock(); defer { lock.unlock() }
         try execLocked("BEGIN IMMEDIATE")
-        do { try body(); try execLocked("COMMIT") }
+        do {
+            let mark = keepNotes ? nil : try lastNoteLocked()
+            try body()
+            if let mark { try forgetOwnNotesLocked(after: mark) }
+            try execLocked("COMMIT")
+        }
         catch { try? execLocked("ROLLBACK"); throw error }
     }
 

@@ -25,13 +25,20 @@ final class TapeModel: ObservableObject {
         if let f = driver as? FolderTapeDriver { return FolderTapeDriver.exportURL(library: f.library) }
         return URL(fileURLWithPath: settings.exportFolder, isDirectory: true)
     }
-    /// The catalogue, opened again when it could not be at launch (another program migrating or
-    /// locking it): opening an up-to-date catalogue only reads it, and waits a second at most.
+    /// The catalogue, once `openCatalogue` has opened it (away from the main thread: a catalogue of
+    /// an earlier version is brought up to date first). nil while it opens, or when it could not be
+    /// opened (`catalogueProblem`); an action that needs it says so (`catalogueFor`).
     var catalog: TapeCatalog? {
-        if let c = openedCatalog, c.url != catalogURL { openedCatalog = nil }
-        if openedCatalog == nil { openedCatalog = try? TapeCatalog(url: catalogURL, openTimeout: 1) }
-        return openedCatalog
+        guard let c = openedCatalog, c.url == catalogURL else { return nil }
+        return c
     }
+    /// The catalogue being opened in the background (nil when none is).
+    private var openingCatalogue: URL?
+    /// What the catalogue is doing, shown in the TAPE pane: opening, or updating its paths.
+    @Published var catalogueStatus: String?
+    /// Why the catalogue could not be opened, or its paths could not be updated: shown in the TAPE
+    /// pane (and logged) until it works.
+    @Published var catalogueProblem: String?
     @Published var tapes: [TapeCatalog.Tape] = []
     @Published var query = ""
     @Published var results: [TapeCatalog.FileRow] = []
@@ -74,24 +81,97 @@ final class TapeModel: ObservableObject {
     private var driver: TapeDriver
     private var session: TapeSession?
 
-    init(app: OffloadModel, catalogURL: URL = TapeCatalog.defaultURL) {
+    /// `openCatalogueNow`: opened before `init` returns (snapshots, whose catalogue is new and small);
+    /// otherwise in the background.
+    init(app: OffloadModel, catalogURL: URL = TapeCatalog.defaultURL, openCatalogueNow: Bool = false) {
         self.app = app
         self.realCatalogURL = catalogURL
         self.driver = Self.makeDriver(app.settings.tape)
-        reloadTapes()
-        // An earlier catalogue whose paths were just brought to NFC: the export says the same paths.
-        if let c = catalog, c.migratedPaths > 0 {
-            say("The catalogue's paths are now in one Unicode form (\(c.migratedPaths) rows); the earlier file is kept as \(c.beforeNFCURL.lastPathComponent).")
-            export()
+        if openCatalogueNow {
+            do { openedCatalog = try TapeCatalog(url: self.catalogURL) } catch { catalogueProblem = "\(error)" }
+            reloadTapes()
+        } else {
+            openCatalogue()
         }
-        // Rows a session sealed but could not catalogue are added now, away from the main thread
-        // (the CLI may hold the catalogue for a while).
-        if let c = catalog {
+    }
+
+    /// Opens the catalogue away from the main thread (a catalogue of an earlier version gets its new
+    /// tables first, and another writer may hold it for a while), then, still in the background:
+    /// merges paths stored decomposed (`mergeDecomposedPaths`, on a connection of its own, so the
+    /// pane keeps reading meanwhile; a copy of the file is taken first) and adds rows a session
+    /// sealed but could not catalogue. A failure is shown in the TAPE pane and logged; the next
+    /// action that needs the catalogue tries again.
+    func openCatalogue() {
+        let url = catalogURL
+        if catalog != nil || openingCatalogue == url { return }
+        openingCatalogue = url
+        catalogueStatus = "Opening the tape catalogue…"
+        Task.detached(priority: .userInitiated) {
+            let r = Result { try TapeCatalog(url: url) }
+            let merge = (try? r.get().hasPathsToMerge()) ?? false
+            await MainActor.run { self.catalogueOpened(r, url: url, merge: merge) }
+        }
+    }
+
+    private func catalogueOpened(_ r: Result<TapeCatalog, Error>, url: URL, merge: Bool) {
+        guard openingCatalogue == url else { return }   // the driver changed meanwhile
+        openingCatalogue = nil
+        switch r {
+        case .failure(let e):
+            catalogueStatus = nil
+            catalogueProblem = "The tape catalogue cannot be opened (\(e)): nothing is written, formatted or restored until it can. \(url.path)"
+            say(catalogueProblem!, .error)
+            reloadTapes()
+        case .success(let c):
+            openedCatalog = c
+            catalogueProblem = nil
+            catalogueStatus = nil
+            reloadTapes()
+            if merge { mergeCataloguePaths(url) }
+            // Rows a session sealed but could not catalogue (the CLI may hold the catalogue a while).
             Task.detached(priority: .utility) {
                 let n = (try? c.addPending()) ?? 0
                 if n > 0 { await MainActor.run { self.reloadTapes() } }
             }
         }
+    }
+
+    /// Paths an earlier version stored decomposed — a catalogue of 0.2, or rows AlphaReplica 0.2.8
+    /// added since (on another Mac's CLI, say) — merged into NFC in the background.
+    private func mergeCataloguePaths(_ url: URL) {
+        catalogueStatus = "Updating the tape catalogue…"
+        say("Updating the tape catalogue: paths stored in another Unicode form are merged (a copy of the file is taken first).")
+        Task.detached(priority: .utility) {
+            let r = Result { try TapeCatalog(url: url).mergeDecomposedPaths() }
+            await MainActor.run {
+                guard url == self.catalogURL else { return }
+                self.catalogueStatus = nil
+                switch r {
+                case .success(let m):
+                    if m.rows > 0 {
+                        self.say("The tape catalogue's paths are now in one Unicode form (\(m.rows) rows); the file as it was is kept as \(m.copy?.lastPathComponent ?? "a copy").")
+                        self.reloadTapes()
+                        self.export()   // the export says the same paths
+                    } else {
+                        self.say("The tape catalogue is up to date.")
+                    }
+                case .failure(let e):
+                    self.catalogueProblem = "The tape catalogue's paths could not be updated (\(e)). It is used as it is; they are updated at the next launch."
+                    self.say(self.catalogueProblem!, .warning)
+                }
+            }
+        }
+    }
+
+    /// The catalogue for an action that needs it; nil — said in the log, and opened again — when it
+    /// is still opening or could not be opened.
+    func catalogueFor(_ action: String) -> TapeCatalog? {
+        if let c = catalog { return c }
+        let why = openingCatalogue != nil ? "the tape catalogue is still opening, try again in a moment"
+                                          : "the tape catalogue is not open (\(catalogueProblem ?? "not opened yet"))"
+        say("\(action): \(why). Nothing was done.", .error)
+        openCatalogue()
+        return nil
     }
 
     static func makeDriver(_ s: TapeSettings) -> TapeDriver {
@@ -106,6 +186,7 @@ final class TapeModel: ObservableObject {
         driver = Self.makeDriver(settings)
         loadedTape = nil
         reloadTapes()   // the other catalogue (real or simulated)
+        openCatalogue()
         refreshDrive()
     }
 
@@ -141,7 +222,7 @@ final class TapeModel: ObservableObject {
     }
 
     func importCanister(_ folder: URL) {
-        guard let catalog else { return }
+        guard let catalog = catalogueFor("Canister import") else { return }
         busy = "Importing Canister catalogues…"
         let pad = self.pad
         Task.detached(priority: .userInitiated) {
@@ -161,7 +242,7 @@ final class TapeModel: ObservableObject {
     }
 
     func export() {
-        guard let catalog else { return }
+        guard let catalog = catalogueFor("Export") else { return }
         let folder = exportFolder
         Task.detached(priority: .utility) { _ = try? CatalogExport.exportAll(catalog: catalog, to: folder) }
     }
@@ -184,8 +265,9 @@ final class TapeModel: ObservableObject {
             var held: [String: String] = [:]
             for (id, b) in busy { held[id] = d.holder(of: id).map(\.description) ?? (b.owner == "AlphaReplica" ? "this AlphaReplica" : b.owner) }
             let heldNow = held
-            // tapeInfo leaves the drive as it found it; nothing is unmounted here (a mount there may
-            // be another AlphaReplica process's, writing).
+            // tapeInfo leaves a mount of this app's, or one another living process (an AlphaReplica
+            // writing) started, as it is; it unmounts a mount an AlphaReplica that quit or crashed
+            // left (said in the log).
             let tape: Result<TapeInfo?, Error> = Result { try d.tapeInfo(in: drive) }
             await MainActor.run {
                 self.preflight = checks
@@ -195,6 +277,9 @@ final class TapeModel: ObservableObject {
                 for id in busy.keys.sorted() where !list.contains(where: { $0.id == id }) { list.append(TapeDrive(id: id, model: "", serial: "")) }
                 self.drives = list.sorted { (Int($0.id) ?? Int.max, $0.id) < (Int($1.id) ?? Int.max, $1.id) }
                 self.drivesHeld = heldNow
+                if case .success(let t?) = tape, t.unmountedLeftover {
+                    self.say("Drive \(drive): unmounted a tape an earlier AlphaReplica left mounted.", .warning)
+                }
                 switch tape {
                 case .success(let t):
                     self.loadedTape = t?.name; self.loadedTapeFree = t?.usableFree; self.tapeInDrive = true
@@ -219,7 +304,13 @@ final class TapeModel: ObservableObject {
     /// are dropped: its files are gone.
     func format(_ f: TapeFormat, confirmed: String?, done: @escaping (Error?) -> Void) {
         guard busy == nil, session == nil else { return }
-        let d = driver, drive = settings.drive, gen = settings.generation, catalog = catalog
+        // Never formatted without the catalogue: it must forget what the tape held and record its
+        // format date (the CLI stops the same way).
+        guard let catalog = catalogueFor(confirmed.map { "Erasing \($0)" } ?? "Formatting \(f.name)") else {
+            done(TapeError("The tape catalogue is not open: nothing was formatted."))
+            return
+        }
+        let d = driver, drive = settings.drive, gen = settings.generation
         busy = confirmed.map { "Erasing \($0)" } ?? "Formatting \(f.name)"
         say(confirmed.map { "Erasing \($0) in drive \(drive) as \(f.name)…" } ?? "Formatting the tape in drive \(drive) as \(f.name)…")
         Task.detached(priority: .userInitiated) {
@@ -362,7 +453,7 @@ final class TapeModel: ObservableObject {
     // MARK: Session
 
     func write() {
-        guard let a = writableNow, let catalog, session == nil else { return }
+        guard let a = writableNow, session == nil, let catalog = catalogueFor("Writing \(writableNow?.tape ?? "")") else { return }
         let chosen = units.filter { a.units.contains($0.name) }
         let s = TapeSession(driver: driver, catalog: catalog)
         s.holdFullSpeed = settings.fullSpeed
@@ -458,7 +549,7 @@ final class TapeModel: ObservableObject {
     // MARK: Restore
 
     func restoreSelected(to destination: URL) {
-        guard let catalog else { return }
+        guard let catalog = catalogueFor("Restore") else { return }
         let rows = results.filter { selected.contains("\($0.tape)\u{1}\($0.path)") }
         let byTape = Dictionary(grouping: rows, by: \.tape)
         guard byTape.count == 1, let (tape, files) = byTape.first else {

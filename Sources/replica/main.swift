@@ -699,6 +699,15 @@ func main() -> Int32 {
             var lastLine = Date()
             let session = TapeSession(driver: driver, catalog: catalog)
             session.holdFullSpeed = !a.flags.contains("--no-full-speed")
+            // Ctrl-C or a TERM (a logout, launchd, kill) stops the session as Stop does in the app:
+            // nothing more is written, and the tape is unmounted cleanly, LTFS writing its last index.
+            // A second one quits at once: the tape then stays mounted (the next look at the drive
+            // unmounts it).
+            let stops = SignalStops { first in
+                stderr("\n\(first): stopping — the item being written is not sealed; \(t(tape)) is unmounted cleanly once the drive is free (LTFS writes its index). Press Ctrl-C again to quit at once, leaving the tape mounted.")
+                session.cancel()
+            }
+            defer { stops.cancel() }
             let r = try session
                 .write(units: units, to: tape, drive: drive, generation: nil, formatIfBlank: false, options: opt) { e in
                     lock.lock(); defer { lock.unlock() }
@@ -836,11 +845,52 @@ func main() -> Int32 {
     }
 }
 
-/// The catalogue, said when opening it brought an earlier file's paths to NFC (once, 0.3).
+/// SIGINT and SIGTERM, caught while a tape session runs: the first calls `stop` (on a background
+/// queue), the next quits at once (status 130, or 143 for a TERM).
+final class SignalStops {
+    private let sources: [DispatchSourceSignal]
+    private let lock = NSLock()
+    private var count = 0
+    init(stop: @escaping (String) -> Void) {
+        var list: [DispatchSourceSignal] = []
+        let box = Box()
+        for (sig, name) in [(SIGINT, "Interrupted"), (SIGTERM, "Terminated")] {
+            signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+            src.setEventHandler { box.owner?.received(sig, name, stop) }
+            src.resume()
+            list.append(src)
+        }
+        sources = list
+        box.owner = self
+    }
+    private final class Box { weak var owner: SignalStops? }
+    private func received(_ sig: Int32, _ name: String, _ stop: (String) -> Void) {
+        lock.lock(); count += 1; let n = count; lock.unlock()
+        if n == 1 { stop(name); return }
+        stderr("\nQuitting now; the tape stays mounted.")
+        exit(128 + sig)
+    }
+    func cancel() {
+        for s in sources { s.cancel() }
+        signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL)
+    }
+}
+
+/// The catalogue. Paths an earlier version stored decomposed (a catalogue of 0.2, or rows 0.2.8
+/// added since) are merged into NFC first, after a verified copy of the file; a merge that cannot
+/// run is said, and the catalogue is used as it is.
 func openCatalog(_ a: Args) throws -> TapeCatalog {
     let c = try TapeCatalog(url: catalogURL(a))
-    if c.migratedPaths > 0 {
-        stderr("replica: \(c.migratedPaths) catalogue paths were stored decomposed and are now in Unicode NFC (one row per file); the file as it was is kept at \(t(c.beforeNFCURL.path)). Write the export again (replica catalog export) so readers see the same paths.")
+    if (try? c.hasPathsToMerge()) == true {
+        do {
+            let m = try c.mergeDecomposedPaths()
+            if m.rows > 0 {
+                stderr("replica: \(m.rows) catalogue paths were stored decomposed and are now in Unicode NFC (one row per file); the file as it was is kept at \(t(m.copy?.path ?? "")). Write the export again (replica catalog export) so readers see the same paths.")
+            }
+        } catch {
+            stderr("replica: the catalogue's decomposed paths could not be merged now (\(t("\(error)"))); it is used as it is, and they are merged at a later opening.")
+        }
     }
     return c
 }

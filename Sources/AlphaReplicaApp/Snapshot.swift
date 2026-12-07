@@ -165,7 +165,7 @@ enum Snapshot {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-drive-\(UUID().uuidString)", isDirectory: true)
         m.settings.tape.driver = "ltfs"
         m.settings.tape.drive = "1"
-        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"))
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
         t.drives = [TapeDrive(id: "0", model: "QUANTUM ULTRIUM-HH8", serial: "10WT000001"), TapeDrive(id: "1", model: "QUANTUM ULTRIUM-HH8", serial: "10WT000002")]
         t.loadedTape = erase ? "ARCLTO8_117" : nil
         t.tapeInDrive = true
@@ -349,7 +349,7 @@ enum Snapshot {
         m.settings.tape.newTapePrefix = "ARCLTO8_"
         m.settings.tape.padDigits = 3
         m.settings.tape.cockpitURL = "https://cockpit.example.org"
-        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"))
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
         if let c = t.catalog {
             let TB: UInt64 = 1_000_000_000_000
             for (name, used, origin) in [("ARCLTO8_115", 11 * TB + TB / 3, "canister"), ("ARCLTO8_116", 11 * TB + TB / 10, "canister"),

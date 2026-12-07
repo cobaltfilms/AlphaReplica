@@ -25,7 +25,27 @@ struct CataloguePane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PaneHeader(tabs: ["Tapes", "Find & restore"], selected: $tab, note: "\(tape.tapes.count) in catalogue")
+            PaneHeader(tabs: ["Tapes", "Find & restore"], selected: $tab, note: tape.catalogueStatus ?? "\(tape.tapes.count) in catalogue")
+            if let status = tape.catalogueStatus {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(status).font(Theme.ui(11.5)).foregroundStyle(Theme.t2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+            }
+            if let problem = tape.catalogueProblem {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.error)
+                    Text(problem).font(Theme.ui(11.5)).foregroundStyle(Theme.t1).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if tape.catalog == nil {
+                        Button("Try again") { tape.openCatalogue() }.buttonStyle(ConsoleButtonStyle(small: true))
+                    }
+                }
+                .padding(12).background(Theme.error.opacity(0.10))
+            }
             if tab == 0 { tapesList } else { finder }
         }
         .background(Theme.b2)
