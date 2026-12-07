@@ -87,6 +87,13 @@ USAGE
       Never opens a drive another program holds. --no-full-speed leaves the Mac in its idle power
       state while writing (to compare: an Apple-silicon Mac feeds a Thunderbolt SAS adapter faster
       while its GPU works, so a tiny GPU task runs during the write).
+      With --tape A --drive N --tape B --drive M --duplicate: the same folders on both tapes at once
+      (read once, written to both, each read back and sealed on its own; a film counts as archived
+      once sealed on both). Both tapes are identified and checked for room before a byte is written.
+
+  replica tape eject [--drive N] [--tape NAME]
+      Take the tape out of drive N: only an unmounted tape in a drive nobody uses (and, with --tape,
+      only that volume). LTFS ejects through its own eject option, so a blank tape cannot be ejected.
 
   replica tape format --name NAME [--drive N] [--serial XXXXXX] [--no-compression] [--no-discovery] [--erase CURRENT] [--catalog PATH]
       Format the tape in drive N (default 0) as AlphaReplica's TAPE pane does: LTFS, Discovery layout
@@ -672,8 +679,63 @@ func main() -> Int32 {
             print("  recorded in the catalogue (\(t(catalog.url.path)))")
             return 0
 
+        case "tape" where a.positional.first == "eject":
+            // Only an unmounted tape in a drive nobody uses (LTFS: an `-o ro -o eject` mount, then unmount).
+            let drive = a.value("--drive") ?? "0"
+            let d = try tapeDriver(a)
+            if let h = d.holder(of: drive) {
+                print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
+                return 1
+            }
+            try d.eject(drive: drive, tape: a.value("--tape"))
+            print("✓ drive \(t(drive)): \(t(a.value("--tape") ?? "the tape")) ejected")
+            return 0
+
+        case "tape" where a.positional.first == "write" && a.flags.contains("--duplicate"):
+            // `--tape A --drive 0 --tape B --drive 1 --duplicate`: the same folders on both tapes at once.
+            let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
+            let tapes = a.options["--tape"] ?? [], drives = a.options["--drive"] ?? []
+            guard !folders.isEmpty, tapes.count == 2, drives.count == 2 else {
+                throw UsageError("tape write --duplicate needs --tape A --drive N --tape B --drive M and at least one folder")
+            }
+            setlinebuf(stdout)
+            let driver = try tapeDriver(a)
+            for d in drives { if let h = driver.holder(of: d) { print("✗ drive \(t(d)) is in use by \(t(h.description)); nothing was done"); return 1 } }
+            let catalog = try openCatalog(a)
+            var opt = CopyOptions()
+            if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
+            opt.incremental = true
+            let units = folders.map { f -> TapeSession.Unit in
+                let src = f.resolvingSymlinksInPath()
+                return TapeSession.Unit(name: f.lastPathComponent, source: src, pathOnTape: f.lastPathComponent, bytes: folderBytes(src))
+            }
+            let session = TapeSession(driver: driver, catalog: catalog)
+            session.holdFullSpeed = !a.flags.contains("--no-full-speed")
+            let stops = SignalStops { first in
+                stderr("\n\(first): stopping — the item being written is not sealed; both tapes are unmounted cleanly. Press Ctrl-C again to quit at once.")
+                session.cancel()
+            }
+            defer { stops.cancel() }
+            let lock = NSLock()
+            let r = try session.writeDuplicate(units: units, targets: [.init(tape: tapes[0], drive: drives[0]), .init(tape: tapes[1], drive: drives[1])],
+                                               generation: nil, options: opt) { e in
+                lock.lock(); defer { lock.unlock() }
+                switch e {
+                case .status(let line): print(t(line))
+                case .unit(let name, .warning(let w)): print("! \(t(name)): \(t(w))")
+                default: break
+                }
+            }
+            for (i, res) in r.results.enumerated() {
+                for u in res.sealedUnits { print("✓ \(t(u)) sealed on \(t(tapes[i]))") }
+                for f in res.failedUnits { print("✗ \(t(f.unit)) not archived on \(t(tapes[i])): \(t(f.why))") }
+                if let why = res.stopped { print("✗ \(t(tapes[i])): stopped: \(t(why))") }
+            }
+            print("\(r.sealedOnAll.count) of \(units.count) archived on both tapes")
+            return r.isComplete ? 0 : 1
+
         case "tape":
-            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write or format") }
+            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write, format or eject") }
             let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
             guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
             let drive = a.value("--drive") ?? "0"

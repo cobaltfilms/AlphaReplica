@@ -89,4 +89,67 @@ public enum TapePlanner {
         }
         return Plan(assignments: out, tooBig: tooBig + remaining.map(\.id))
     }
+
+    // MARK: Two drives (SPEC § 3.8 steps 5–6)
+
+    /// *Spread*: the items split across `tapes` (one per drive), balanced by bytes so the drives
+    /// finish together — not the first tape filled first —, each within its tape's free space, an
+    /// item never split. Biggest first, each to the tape with the fewest bytes planned that still has
+    /// room (sizes rounded up to `step`, as `fill`). What fits on no tape is `tooBig`: left for a
+    /// later session. Every tape gets an assignment, empty or not, in the order given.
+    public static func spread(units: [Unit], tapes: [Tape], step: UInt64 = 10_000_000_000) -> Plan {
+        let rounded = { (b: UInt64) -> UInt64 in step > 0 ? (b + step - 1) / step * step : b }
+        var planned = [UInt64](repeating: 0, count: tapes.count)
+        var room = tapes.map(\.free)
+        var chosen = [[String]](repeating: [], count: tapes.count)
+        var left: [String] = []
+        let order = units.enumerated().sorted { ($0.element.bytes, -$0.offset) > ($1.element.bytes, -$1.offset) }
+        for (_, u) in order {
+            let need = rounded(u.bytes)
+            let fits = tapes.indices.filter { room[$0] >= need && u.bytes > 0 }
+            guard let t = fits.min(by: { (planned[$0], $0) < (planned[$1], $1) }) else { left.append(u.id); continue }
+            chosen[t].append(u.id)
+            planned[t] += u.bytes
+            room[t] -= need
+        }
+        // Within a tape, the items in the order the operator gave them.
+        let position = Dictionary(units.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { a, _ in a })
+        let out = tapes.indices.map { i in
+            Assignment(tape: tapes[i].name, units: chosen[i].sorted { position[$0]! < position[$1]! }, bytes: planned[i], isNew: tapes[i].isNew)
+        }
+        return Plan(assignments: out, tooBig: left.sorted { position[$0]! < position[$1]! })
+    }
+
+    /// An assignment of items to tapes made elsewhere (a planner): checked, never changed. Each item
+    /// on exactly one of `tapes`, no tape or item unknown, each tape's items within its free space.
+    /// The problems, in words; none when it can be written as it is.
+    public static func checkSpread(_ assignment: [String: [String]], units: [Unit], tapes: [Tape]) -> [String] {
+        var problems: [String] = []
+        let byID = Dictionary(units.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen: [String: String] = [:]
+        for (tape, ids) in assignment.sorted(by: { $0.key < $1.key }) {
+            guard let t = tapes.first(where: { $0.name == tape }) else { problems.append("\(tape) is not one of the tapes of this write"); continue }
+            var bytes: UInt64 = 0
+            for id in ids {
+                guard let u = byID[id] else { problems.append("\(id) on \(tape) is not an item of this write"); continue }
+                if let other = seen[id] { problems.append("\(id) is on both \(other) and \(tape)"); continue }
+                seen[id] = tape
+                bytes += u.bytes
+            }
+            if bytes > t.free { problems.append("\(tape) has room for \(t.free) bytes, its items need \(bytes)") }
+        }
+        for u in units where seen[u.id] == nil { problems.append("\(u.id) is on no tape") }
+        return problems
+    }
+
+    /// *Duplicate*: every item on both tapes. What fits on the tape with less room (the best fill, as
+    /// `fill`) goes on both; the rest is `tooBig`, left for the next pair of tapes.
+    public static func duplicate(units: [Unit], tapes: [Tape], step: UInt64 = 10_000_000_000) -> Plan {
+        guard tapes.count == 2 else { return Plan(assignments: [], tooBig: units.map(\.id)) }
+        let room = min(tapes[0].free, tapes[1].free)
+        let ids = fill(units, room: room, step: step)
+        let bytes = units.filter { ids.contains($0.id) }.reduce(0) { $0 + $1.bytes }
+        return Plan(assignments: tapes.map { Assignment(tape: $0.name, units: ids, bytes: bytes, isNew: $0.isNew) },
+                    tooBig: units.map(\.id).filter { !ids.contains($0) })
+    }
 }
