@@ -7,7 +7,7 @@ restores and catalogues.
 This document holds two versions of the contract:
 
 - **Version 1** — compositions (§ 12): what AlphaReplica 0.2.x speaks today.
-- **Version 2** — a job queue (write on one or two drives, restore, eject), state reports and
+- **Version 2** — a job queue (write on one or two drives, restore, index, eject), state reports and
   progress (§ 2 to § 11). **Designed 2026-12-07, not implemented yet** on either side. The
   product decisions and the implementation plan are in `SPEC.md` § 3.8.
 
@@ -74,13 +74,16 @@ What a reader can rely on (precisions of 2026-12-07, after the review of Cockpit
 - **`updated`** is set when the tape is formatted or imported and when a write session on it
   **begins**, not when the session's files are added (they are added once sealed, item by item).
   To decide whether a tape changed, compare `updated`, `fileCount` and `used` together. From 0.3
-  it is also set when a session ends.
+  it is also set when a session ends and when an index job (§ 7b) records the tape.
 - **`formatted`** (optional, from 0.3; Paul, 2026-12-07): when AlphaReplica last formatted or
-  erased that tape, ISO 8601. Absent when it does not know: a tape formatted by another tool, or
-  before 0.3. Everything the tape held before that date is gone, so a catalogue of it older than
-  `formatted` describes files that no longer exist.
+  erased that tape, ISO 8601 in UTC with `Z`, to the second (`2026-12-07T18:14:19Z`). Absent when
+  it does not know: a tape formatted by another tool, or before 0.3. Everything the tape held
+  before that date is gone, so a catalogue of it older than `formatted` describes files that no
+  longer exist. **The value is stable**: every export gives the same one until the tape is formatted
+  or erased again (an index job, § 7b, keeps it). A reader compares it with the last value it saw
+  for that tape — a change means the tape was formatted since — never with its own clock.
 - **`origin`** of a tape first imported from Canister becomes `replica` as soon as AlphaReplica
-  writes to it (from 0.3; before, it stayed `canister` and a reader that skips `canister` tapes
+  writes to it or indexes it (§ 7b) (from 0.3; before, it stayed `canister` and a reader that skips `canister` tapes
   missed what was appended).
 - **A tape AlphaReplica appends to is described whole** (from 0.3): before writing on a non-blank
   tape it has no catalogue for, AlphaReplica reads the tape's file list from its LTFS index
@@ -149,8 +152,8 @@ change it: cancel it and create another).
 ```
 
 - `id`: 1 to 64 characters among `A–Z a–z 0–9 - _`, unique for ever at that planner.
-- `kind`: `write` (§ 5), `restore` (§ 6) or `eject` (§ 7). A kind AlphaReplica does not know is
-  never claimed.
+- `kind`: `write` (§ 5), `restore` (§ 6), `eject` (§ 7) or `index` (§ 7b). A kind AlphaReplica
+  does not know is never claimed.
 - `name`, `author`: shown to the operator, as plain text.
 - `expires` (optional date): the planner drops the job from the queue after it, and AlphaReplica
   does not start it past it.
@@ -200,7 +203,8 @@ queued ───────────────▶ held ──────�
   to decide: every tape named and, in `spread`, every item assigned to its tape; it also requires
   a non-empty *Archive only from* list (§ 11). The check that the loaded tape is the one named
   stays in every case.
-- **An eject starts on its own** (§ 7).
+- **An eject starts on its own** (§ 7), and so does **an index** (§ 7b): it only reads the tape,
+  through a read-only mount, and writes nothing but AlphaReplica's catalogue and its export.
 - The operator can always stop a job in AlphaReplica, decline a write (result `refused`, code
   `declined_by_operator`), and switch *Accept jobs from Cockpit* off (AlphaReplica then reports
   `"accepting": false` and claims nothing).
@@ -283,6 +287,7 @@ again (§ 10).
 | `mounting`, `formatting` | the tape is identified and mounted; a blank one is formatted first |
 | `writing`, `reading_back` | a write: every item written, then everything read back from the tape |
 | `restoring`, `verifying` | a restore: read from the tape and checked against the expected hashes, then read back from the destination |
+| `indexing`, `hashing` | an index (§ 7b): the file list read from the tape (`filesDone` counts the files listed), then, with `hash`, every file read (`bytesDone` / `bytesTotal`, `filesDone` / `filesTotal`) |
 | `sealing` | MHL, tape index, catalogue |
 | `done`, `partial`, `failed`, `cancelled`, `refused` | over: the result (§ 5 to § 7) says the rest |
 
@@ -533,6 +538,56 @@ in it is the one named. Result `done`, or `refused` with `code` `in_use`, `busy`
 eject option, then unmounted: about a minute), so a blank or non-LTFS tape is ejected by hand.
 A planner should give an eject a short `expires`.
 
+## 7b. Index jobs
+
+Added 2026-12-07 (Paul): to bring a tape whole into the catalogues — a tape Canister wrote, one
+whose catalogue was lost, one that comes back from elsewhere — without writing to it.
+
+```json
+{ "id": "1c9e…", "kind": "index", "drive": "1", "tape": "ARCLTO8_090",
+  "hash": false, "eject": false,
+  "author": "Alex", "created": "2026-12-07T15:05:00Z" }
+```
+
+- `drive` (required): a drive AlphaReplica listed. `tape` (optional): the name expected; the job is
+  refused (`other_tape`) when the tape in the drive is another one. `hash` (default false): read
+  every file as well. `eject` (default false): eject the tape once indexed (LTFS's eject option, § 7).
+- AlphaReplica **claims it only when that drive is available** (§ 10: no AlphaReplica job uses it,
+  no other program has it mounted); until then it stays queued. It is looked at again when it
+  starts, and refused with `code` `in_use`, `busy`, `empty`, `blank` (no LTFS volume) or
+  `other_tape` if that no longer holds.
+
+What AlphaReplica does:
+
+1. `mounting`: the tape is mounted **read-only** and its name read.
+2. `indexing`: every file of the volume is listed from the mount — path, size, modification
+   date — which reads only the LTFS index, no file (a few minutes for a full tape). Hidden files
+   and AlphaReplica's own `AlphaReplica/` folder are left out; links are neither followed nor listed.
+3. `hashing` (with `hash: true`): every file is read, in the order it lies on the tape, for its
+   `xxh64` and `xxh128`. A full LTO-8 tape (12 TB at the drive's 300 MB/s or so) takes some
+   11 hours: a planner should say so before offering it.
+4. The tape is recorded as **indexed by AlphaReplica**: its catalogue becomes exactly the files
+   listed (a file the catalogue had that is no longer on the tape leaves it), `origin` is
+   `replica`, `formatted` is kept as it was (an index is not a format), `updated` is now. A file
+   whose size is unchanged keeps the hashes the catalogue had, unless this job read new ones.
+   The export (§ 1) is written again at once.
+5. The tape is unmounted (and ejected when `eject` is true).
+
+Progress: phases `mounting`, `indexing`, `hashing`, then the result. **Cancellable** (§ 9): the
+list, once read, is recorded even if the hashing is cancelled, with the hashes read so far.
+
+Result:
+
+```json
+{ "claim": "…", "seq": 9, "final": true, "state": "done",
+  "tape": "ARCLTO8_090", "drive": "1",
+  "files": 18234, "bytes": 11402331234567, "hashed": 0 }
+```
+
+`files` and `bytes` are what the tape holds now (the `.jsonl` of the export lists them), `hashed`
+the files this job read. `state`: `done`, `failed`, `cancelled` (with what was recorded), or
+`refused` with the codes above.
+
 ## 8. When the planner cannot be reached
 
 - A job that **has not started** waits: without a live lease nothing starts (§ 3).
@@ -557,6 +612,7 @@ The planner lists the job in `stop` with `"reason": "cancelled"` (and answers 41
 - **A write under way**: it stops at once, like Stop in AlphaReplica. Items already read back and
   sealed are reported as sealed; the others are reported `cancelled`, with `onTape: "unverified"`
   when files of theirs sit on the tape. Nothing can be taken off a tape.
+- An **index** stops at once: the file list, if it was read, is recorded with the hashes read so far.
 - An **eject** is too short to cancel.
 
 Cancelling is a request: until the result arrives, the planner shows the job as stopping.
@@ -564,7 +620,7 @@ Cancelling is a request: until the result arrives, the planner shows the job as 
 ## 10. Drives, and asking for a tape
 
 A drive is **available** when no AlphaReplica job uses it and no other program has it mounted.
-A job takes one drive (`single`, a `spread` batch, `restore`, `eject`) or two (`duplicate`), and a
+A job takes one drive (`single`, a `spread` batch, `restore`, `index`, `eject`) or two (`duplicate`), and a
 drive runs one job at a time.
 
 For each tape a job needs, in this order:
@@ -596,6 +652,7 @@ For each tape a job needs, in this order:
   - read, onto tapes somebody inserted, folders inside *Archive only from*, after the operator's
     click unless he allowed otherwise;
   - write restored files under *Restore only into*, without replacing any file;
+  - read a tape somebody inserted into its own catalogue (an index, read-only);
   - eject an idle tape named exactly.
 
   It cannot erase or reformat a tape that holds a volume, write on a tape other than the one
@@ -705,6 +762,8 @@ planner and AlphaReplica need not be updated the same day.
   2026-12-07 (`SPEC.md` § 3.8, step 1) and ship with 0.3.
 - Version 1 (§ 12): implemented on both sides (`ReplicaTape/CockpitBridge.swift`; Cockpit's two
   routes), in use since 2026-12-04.
-- Version 2 (§ 2 to § 11): **designed, to do** on both sides. Still to check on real drives
+- Version 2 (§ 2 to § 11): **designed, to do** on both sides (the `index` kind, § 7b, added
+  2026-12-07; its catalogue side, `TapeIndexer` and `TapeCatalog.recordIndex`, is implemented and
+  shared with the read of a tape before an append). Still to check on real drives
   before it is fixed: LTFS's eject option, how long an empty and a loaded drive take to answer,
   and two drives writing at once (`SPEC.md` § 3.8, step 0).

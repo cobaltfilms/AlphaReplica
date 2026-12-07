@@ -170,6 +170,40 @@ public final class TapeCatalog {
         }
     }
 
+    /// AlphaReplica read the whole tape (an index job): its rows become `rows`. A file no longer on
+    /// the tape leaves the catalogue; a file whose size is unchanged keeps the hashes the catalogue
+    /// had when `rows` brings none. The tape becomes AlphaReplica's (`origin` "replica"), its format
+    /// date is kept, `updated` is now.
+    public func recordIndex(_ name: String, rows: [FileRow], generation: Int?, capacity: UInt64, at date: Date = Date()) throws {
+        let before = Dictionary(try files(onTape: name).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        let merged = rows.map { r -> FileRow in
+            var r = r
+            r.tape = name
+            if let old = before[r.path], old.size == r.size {
+                r.xxh64 = r.xxh64 ?? old.xxh64
+                r.xxh128 = r.xxh128 ?? old.xxh128
+                r.modified = r.modified ?? old.modified
+            }
+            return r
+        }
+        try transaction {
+            try runLocked("""
+                INSERT INTO tapes(name, generation, capacity, origin, location, updated) VALUES(?,?,?,'replica','',?)
+                ON CONFLICT(name) DO UPDATE SET generation=COALESCE(excluded.generation, generation),
+                  capacity=MAX(excluded.capacity, capacity), origin='replica', updated=excluded.updated
+                """, [.text(name), generation.map { .int(Int64($0)) } ?? .null, .int(Int64(clamping: capacity)), .real(date.timeIntervalSince1970)])
+            try runLocked("DELETE FROM files WHERE tape=?", [.text(name)])
+            let st = try prepare("INSERT INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)", [])
+            defer { sqlite3_finalize(st) }
+            for r in merged {
+                sqlite3_reset(st)
+                bind(st, [.text(r.tape), .text(r.path), .int(Int64(clamping: r.size)), r.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
+                          r.xxh64.map { .text($0) } ?? .null, r.xxh128.map { .text($0) } ?? .null])
+                guard sqlite3_step(st) == SQLITE_DONE else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
+            }
+        }
+    }
+
     /// The tape changed now (a write session ended).
     public func touch(_ name: String, at date: Date = Date()) throws {
         try run("UPDATE tapes SET updated=? WHERE name=?", [.real(date.timeIntervalSince1970), .text(name)])

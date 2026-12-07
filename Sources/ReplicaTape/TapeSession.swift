@@ -109,7 +109,7 @@ public final class TapeSession {
         // catalogued in a file since lost): its file list is read from the LTFS index first, so the
         // catalogue and the export describe the whole tape, not only what this session adds.
         if !blank, try catalog.files(onTape: tape).isEmpty {
-            let before = TapeContents.list(root: root, tape: tape)
+            let before = try TapeIndexer.list(root: root, tape: tape)
             if !before.isEmpty {
                 onEvent(.status("\(tape) holds \(before.count) file\(before.count == 1 ? "" : "s") the catalogue does not know: reading them from its index"))
                 do { try catalog.addFiles(before, mode: .keepKnown) }

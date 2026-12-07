@@ -368,6 +368,79 @@ final class CatalogueTests: XCTestCase {
         XCTAssertNoThrow(try TapeCatalog(url: url))
     }
 
+    // MARK: index jobs (docs/bridge.md § 7b)
+
+    func indexedTape() throws -> (TapeCatalog, URL) {
+        let cat = try TapeCatalog(url: root.appendingPathComponent("tapes.sqlite"))
+        let tape = root.appendingPathComponent("library/ARCLTO8_090")
+        try FileManager.default.createDirectory(at: tape.appendingPathComponent("Film/MASTER"), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 1000).write(to: tape.appendingPathComponent("Film/MASTER/same.mov"))
+        try Data(repeating: 2, count: 3000).write(to: tape.appendingPathComponent("Film/MASTER/grown.mov"))
+        try Data(repeating: 3, count: 500).write(to: tape.appendingPathComponent("Film/new.wav"))
+        let when = Date(timeIntervalSince1970: 1_790_000_000)
+        try cat.recordFormat("ARCLTO8_090", generation: 8, capacity: 0, at: when)
+        try cat.addFiles([row("ARCLTO8_090", "Film/MASTER/same.mov", size: 1000, xxh64: "00000000000000aa", xxh128: String(repeating: "a", count: 32)),
+                          row("ARCLTO8_090", "Film/MASTER/grown.mov", size: 2000, xxh64: "00000000000000bb"),
+                          row("ARCLTO8_090", "Film/gone.mov", size: 10)])
+        return (cat, tape)
+    }
+
+    /// An index lists the whole tape: what is gone leaves the catalogue, a file of unchanged size
+    /// keeps its hashes, the format date stays, the tape becomes AlphaReplica's.
+    func testIndexJobRecordsTheTapeWhole() throws {
+        let (cat, tape) = try indexedTape()
+        var phases: [TapeIndexer.Phase] = []
+        let r = try TapeIndexer(root: tape, tape: "ARCLTO8_090").run(hash: false, catalog: cat) { phases.append($0.phase) }
+        XCTAssertEqual(r.files, 3)
+        XCTAssertEqual(r.bytes, 4500)
+        XCTAssertEqual(r.hashed, 0)
+        XCTAssertEqual(Set(phases), [.indexing])
+        let files = Dictionary(uniqueKeysWithValues: try cat.files(onTape: "ARCLTO8_090").map { ($0.path, $0) })
+        XCTAssertEqual(Set(files.keys), ["Film/MASTER/same.mov", "Film/MASTER/grown.mov", "Film/new.wav"])
+        XCTAssertEqual(files["Film/MASTER/same.mov"]?.xxh128, String(repeating: "a", count: 32), "size unchanged: hashes kept")
+        XCTAssertNil(files["Film/MASTER/grown.mov"]?.xxh64, "size changed: the old hash no longer describes it")
+        XCTAssertEqual(files["Film/MASTER/grown.mov"]?.size, 3000)
+        let t = try XCTUnwrap(cat.tape("ARCLTO8_090"))
+        XCTAssertEqual(t.formatted, Date(timeIntervalSince1970: 1_790_000_000), "the format date is kept, unchanged")
+        XCTAssertEqual(t.origin, "replica")
+        let out = root.appendingPathComponent("Export")
+        _ = try CatalogExport.exportAll(catalog: cat, to: out)
+        XCTAssertEqual(try exported(out).first?["formatted"] as? String, "2026-09-21T14:13:20Z", "UTC, with Z")
+    }
+
+    func testIndexJobWithHashesReadsEveryFile() throws {
+        let (cat, tape) = try indexedTape()
+        var phases: Set<TapeIndexer.Phase> = []
+        let r = try TapeIndexer(root: tape, tape: "ARCLTO8_090").run(hash: true, catalog: cat) { phases.insert($0.phase) }
+        XCTAssertEqual(r.hashed, 3)
+        XCTAssertEqual(phases, [.indexing, .hashing])
+        for f in try cat.files(onTape: "ARCLTO8_090") {
+            let h = try FileHasher.hash(url: tape.appendingPathComponent(f.path), algorithms: [.xxh64, .xxh128])
+            XCTAssertEqual(f.xxh64, h[.xxh64], f.path)
+            XCTAssertEqual(f.xxh128, h[.xxh128], f.path)
+        }
+        XCTAssertNotEqual(try cat.files(onTape: "ARCLTO8_090").first { $0.path == "Film/MASTER/same.mov" }?.xxh128,
+                          String(repeating: "a", count: 32), "what was read replaces what the catalogue said")
+    }
+
+    /// Cancelled while hashing: the list is recorded all the same, with the hashes known; cancelled
+    /// before, nothing changes.
+    func testIndexJobCancelled() throws {
+        let (cat, tape) = try indexedTape()
+        let before = try cat.files(onTape: "ARCLTO8_090")
+        let early = TapeIndexer(root: tape, tape: "ARCLTO8_090")
+        early.cancel()
+        XCTAssertThrowsError(try early.run(hash: true, catalog: cat)) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_090"), before)
+
+        let ix = TapeIndexer(root: tape, tape: "ARCLTO8_090")
+        XCTAssertThrowsError(try ix.run(hash: true, catalog: cat) { if $0.phase == .hashing { ix.cancel() } }) { XCTAssertTrue($0 is CancellationError) }
+        let files = try cat.files(onTape: "ARCLTO8_090")
+        XCTAssertEqual(files.count, 3)
+        XCTAssertFalse(files.contains { $0.path == "Film/gone.mov" })
+        XCTAssertEqual(files.first { $0.path == "Film/MASTER/same.mov" }?.xxh128, String(repeating: "a", count: 32))
+    }
+
     // MARK: the loaded tape's room
 
     func testTapeInfoGivesTheRoomLeft() throws {

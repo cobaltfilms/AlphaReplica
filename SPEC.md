@@ -427,6 +427,13 @@ progress: § 3.8, and the contract in `docs/bridge.md` (version 2).
   tape nothing has mounted. A restore asks for the tape to be ejected once it is over (`eject: true`);
   a write never does (Paul, 2026-12-07). A tape is always identified again before it is used; AlphaReplica never
   writes a tape that is not the one named and never erases one for a job; a restore mounts read-only.
+- **Index a tape** (Paul, 2026-12-07): a job `index` (`docs/bridge.md` § 7b) takes an available
+  drive, mounts the tape read-only, lists every file (path, size, date) from the LTFS index and,
+  with `hash: true`, reads every file for xxh64 and xxh128 (some 11 hours for a full LTO-8). The
+  tape is then recorded as indexed by AlphaReplica (`origin: "replica"`, `formatted` kept, files no
+  longer on it dropped, the hashes of a file of unchanged size kept) and the export rewritten. It
+  starts on its own and can be cancelled. The read of a tape before an append (step 1) is the same
+  code (`TapeIndexer`).
 - **Canister's catalogues**: not used at the company. The import stays, in Settings › Tape only
   (no longer on the TAPE screen), and in the CLI.
 - **The export describes each tape whole** (after the review of Cockpit's importer, 2026-12-07):
@@ -495,7 +502,8 @@ production tape without Paul.
    refuses a name the catalogue lists files under for another tape; rows a session could not add wait
    in `tapes-pending/` beside the catalogue and go in at the next session, export or start; a
    Canister import skips a tape AlphaReplica formatted after Canister catalogued it, and never touches
-   a file AlphaReplica wrote (it has an xxh128); `replica tape format` takes `--catalog`.
+   a file AlphaReplica wrote (it has an xxh128); `replica tape format` takes `--catalog`. The read of
+   a tape before an append is `TapeIndexer`, shared with the index job (7b).
    - `TapeCatalog.swift`: `sqlite3_busy_timeout`, write transactions opened `BEGIN IMMEDIATE`;
      a `formatted` date per tape (new column, added to an existing file when missing) and
      `Tape.formatted`; `upsertTape` turns `origin` to `replica` when AlphaReplica writes;
@@ -601,6 +609,15 @@ production tape without Paul.
      names; a stop in the middle leaves no partial file.
    - Archive Mac: one file and one folder restored from the scratch tape to a test folder of the
      share, then (read-only, with Paul) one file from a tape Canister wrote and one from an LTO-7.
+7b. **Index jobs** (added 2026-12-07). Done already, with step 1: `TapeIndexer.swift` (list from
+   the mount, optional xxh64 + xxh128 in tape order, progress `indexing` / `hashing`, cancel) and
+   `TapeCatalog.recordIndex` (the tape's rows replaced, hashes of unchanged sizes kept, `origin`
+   replica, `formatted` kept); tests in `CatalogueTests`. To do with step 8: the runner claims an
+   `index` job only for an available drive, checks it again at start (`in_use`, `busy`, `empty`,
+   `blank`, `other_tape`), mounts read-only, runs the indexer, exports, ejects when asked, reports
+   `{ tape, files, bytes, hashed }`; TAPE › Drive gets *Index this tape…* (with or without hashes)
+   and the CLI `replica tape index --drive N [--hash]`. Archive Mac: the scratch tape indexed with
+   and without hashes, then (read-only, with Paul) a tape Canister wrote; Cockpit's importer reads it.
 8. **The bridge, version 2: client, job runner, reporter.**
    - New `Sources/ReplicaTape/Bridge/`: `BridgeContract.swift` (the JSON of `docs/bridge.md`,
      its checks and limits), `BridgeClient.swift` (`sync`, claim, file pages, result; no
