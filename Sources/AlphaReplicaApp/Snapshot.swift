@@ -192,16 +192,16 @@ enum Snapshot {
     /// RAW tools as they are on this Mac (what is installed, strays in the Plugins folder).
     /// `--snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates]`: one tab of
     /// Settings (⌘,), at the window's size, with the demo data.
-    static func renderSettings(to url: URL, tab: SettingsTab) {
+    static func renderSettings(to url: URL, tab: SettingsTab, height: Double = 560) {
         Notifier.offline = true
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let model = demoModel()
-        let host = NSHostingView(rootView: SettingsPage(tab: tab).frame(width: 560, height: 560)
+        let host = NSHostingView(rootView: SettingsPage(tab: tab).frame(width: 560, height: height)
             .environmentObject(model).environmentObject(demoTape(model))
             .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
-        host.frame = CGRect(x: 0, y: 0, width: 560, height: 560)
+        host.frame = CGRect(x: 0, y: 0, width: 560, height: height)
         let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
         RunLoop.main.run(until: Date().addingTimeInterval(1.5))

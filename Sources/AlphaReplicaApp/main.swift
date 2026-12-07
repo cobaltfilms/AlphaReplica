@@ -33,7 +33,9 @@ if let i = args.firstIndex(of: "--snapshot-tape-drive"), i + 1 < args.count {
 }
 if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
     let tab = args.firstIndex(of: "--tab").flatMap { $0 + 1 < args.count ? SettingsTab(rawValue: args[$0 + 1]) : nil } ?? .general
-    MainActor.assumeIsolated { Snapshot.renderSettings(to: URL(fileURLWithPath: args[i + 1]), tab: tab) }
+    // `--height N`: a taller page, to see a long tab whole.
+    let height = args.firstIndex(of: "--height").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 560
+    MainActor.assumeIsolated { Snapshot.renderSettings(to: URL(fileURLWithPath: args[i + 1]), tab: tab, height: height) }
     exit(0)
 }
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).

@@ -37,17 +37,12 @@ struct CataloguePane: View {
                 LazyVStack(spacing: 0) {
                     ForEach(tape.tapes, id: \.name) { t in TapeRow(t: t, loaded: t.name == tape.loadedTape) }
                     if tape.tapes.isEmpty {
-                        Text("No tape yet. Import Canister's catalogues to start with the full history, or write a first tape.")
+                        Text("No tape yet. Tapes appear here once written or formatted.")
                             .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
             HStack {
-                Button("Import from Canister…") {
-                    let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false
-                    p.message = "Choose Canister's data folder (it contains Catalogs and Media Hash Lists)."
-                    if p.runModal() == .OK, let u = p.url { tape.importCanister(u) }
-                }
                 Spacer()
                 Button("Export") { tape.export() }.help("Write tapes.json and tapes/<TAPE>.jsonl for Cockpit and other tools")
             }

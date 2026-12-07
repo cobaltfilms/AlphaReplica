@@ -58,7 +58,7 @@ NOTARIZE=1 scripts/make-app.sh  # notarize, staple, zip + SHA-256
 scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (local; --publish to publish)
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data (--pane 1: project settings)
-.build/debug/AlphaReplica --snapshot-settings out.png --tab tape   # one tab of Settings (⌘,)
+.build/debug/AlphaReplica --snapshot-settings out.png --tab tape [--height 760]   # one tab of Settings (⌘,)
 ```
 
 Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2). rclone 1.76.0 (MIT) is

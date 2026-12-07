@@ -517,7 +517,9 @@ production tape without Paul.
      whole; a stale `.jsonl` goes; `tapes.json` carries `formatted` after a format (app model,
      CLI, blank tape in a session) and an old `tapes.sqlite` opens.
    - Archive Mac: export read by Cockpit's importer after appending to a tape Canister wrote.
-2. **Canister import in Settings.** `TapeWorkspace.swift` (the button and the empty list's
+2. **Canister import in Settings.** — **done 2026-12-07** (Settings › Tape › Catalogue: the export
+   folder, *Export now*, *Show in Finder*, *Import Canister's catalogues…*; TAPE keeps its Export
+   button; `--snapshot-settings` takes `--height N` to see a long tab whole). `TapeWorkspace.swift` (the button and the empty list's
    sentence go), `SettingsWindow.swift` (`TapeSettingsView`: a *Catalogue* section with *Import
    Canister's catalogues…*, the export folder, *Export now*). `TapeModel.importCanister` and
    `replica catalog import-canister` unchanged. Checked with `--snapshot --tape` and

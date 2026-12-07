@@ -296,9 +296,32 @@ struct TapeSettingsView: View {
                  ? "Empty: any folder can be archived, as before, so the Cockpit bridge keeps working unchanged. Add the volumes you archive from and a composition can no longer make this Mac read anything else."
                  : "A composition item or a dropped folder outside these folders is refused. Remove them all to archive from anywhere again.")
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
-            SectionLabel(title: "Catalogue export")
+            SectionLabel(title: "Catalogue", note: "\(tape.tapes.count) tape\(tape.tapes.count == 1 ? "" : "s")")
+            Text("Export").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).padding(.horizontal, 12).padding(.top, 2)
             Text(app.settings.tape.exportFolder.replacingOccurrences(of: NSHomeDirectory(), with: "~")).font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
                 .padding(.horizontal, 12).lineLimit(2).truncationMode(.middle)
+            HStack(spacing: 8) {
+                Button("Export now") { tape.export() }
+                    .help("Write tapes.json and tapes/<TAPE>.jsonl for Cockpit and other tools (also done after every session)")
+                Button("Show in Finder") {
+                    let u = URL(fileURLWithPath: app.settings.tape.exportFolder, isDirectory: true)
+                    try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(u)
+                }
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 6)
+            Button("Import Canister's catalogues…") {
+                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false
+                p.message = "Choose Canister's data folder (it contains Catalogs and Media Hash Lists)."
+                if p.runModal() == .OK, let u = p.url { tape.importCanister(u) }
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 10)
+            .disabled(tape.busy != nil)
+            if let b = tape.busy {
+                Text(b).font(Theme.ui(10.5)).foregroundStyle(Theme.t2).padding(.horizontal, 12).padding(.top, 2)
+            }
+            Text("Reads Canister's Catalogs and Media Hash Lists, so tapes Canister wrote can be searched here. Sizes and hashes AlphaReplica recorded are kept; a tape AlphaReplica formatted since is skipped. Also: replica catalog import-canister.")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
         }
     }
 

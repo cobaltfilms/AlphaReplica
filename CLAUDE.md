@@ -17,7 +17,7 @@ swift build
 swift test                              # run serially; media tests need ffmpeg, cloud tests rclone
 .build/debug/AlphaReplica --selftest    # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png [--copy|--tape|--history|--automation] [--pane 1]
-.build/debug/AlphaReplica --snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates]
+.build/debug/AlphaReplica --snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates] [--height N]
 scripts/interop-ascmhl.sh               # cross-check MHLs with the ASC reference tool (needs uv)
 scripts/make-app.sh [--native]          # build/AlphaReplica.app — never while the app is running
 scripts/release.sh <version> --notes f.md  # release for the updater (local; --publish is Paul's call)
