@@ -378,6 +378,230 @@ for any MAM; Cockpit is simply the first consumer.
 3. Tape names are passed through untouched. Cockpit's `normaliserNumero` rule is applied
    at format time, so both sides agree.
 
+Since 2026-12-07 the bridge also carries jobs (two-drive writes, restores, ejects), state and
+progress: § 3.8, and the contract in `docs/bridge.md` (version 2).
+
+### 3.8 Two drives, and Cockpit in control (Paul, 2026-12-07)
+
+**Decisions**
+
+- **Both LTO drives work at once**, and a write has three modes:
+  - *single*: one tape, as today;
+  - *spread*: the items split across two tapes, each drive writing its own (faster, one copy);
+  - *duplicate*: the same items on two tapes: the source is read once and written to both drives
+    in step, as OFFLOAD writes several disks, then both tapes are read back.
+  An item is never split across tapes in any mode. One session per drive; a drive runs one job at
+  a time.
+- **Cockpit is the company's only database, and it controls AlphaReplica through an API.**
+  AlphaReplica still pulls (decision 3 stands): it polls Cockpit every few seconds and POSTs back;
+  the archive Mac opens no port and Cockpit never connects to it to command it. AlphaReplica stays
+  usable alone, and the contract stays open JSON any planner can speak.
+- **AlphaReplica's own catalogue is no longer the reference.** It remains what AlphaReplica wrote
+  (its journal, the source of the export and of the index written on each tape, the catalogue of
+  someone who runs AlphaReplica alone). It is never needed to restore: a request carries the tape,
+  the paths, the sizes and the hashes Cockpit knows, so Canister-era tapes restore the same way.
+- **Restore, the main scenario.** Somebody finds a file or a folder in Cockpit's catalogue and
+  asks for it. AlphaReplica takes the job and waits for the tape in an available drive; Cockpit
+  relays the message ("insert ARCLTO8_117 in drive 1"); the tape goes in; AlphaReplica restores
+  the files and proves them against the hashes of the request; a progress bar runs in AlphaReplica
+  and in Cockpit.
+- **Where restored files land is a Cockpit setting**, not AlphaReplica code (for the company: a
+  folder of the NAS share mounted on the archive Mac). They arrive at
+  `<destination>/<TAPE>/<path on tape>`. AlphaReplica's part is a list, Settings › Tape ›
+  *Restore only into*, like *Archive only from* for sources: a destination outside it is refused,
+  and **with an empty list a restore asked through the bridge is refused** (a restore the operator
+  starts by hand, choosing the folder himself, is not). A file already there is never replaced:
+  identical (size and hash), it is skipped; different, it is left and the restore of that file fails.
+- **Who clicks.** A restore starts on its own once the tape is in (read-only mount, allowed
+  folders only, nothing replaced, and the person who asked inserts the tape). A write from Cockpit
+  keeps its Start in AlphaReplica, where the operator sees each source and tape path (a tape
+  cannot be un-written, a new one gets formatted), unless Settings › Tape › *Start writes from
+  Cockpit without asking* is on (off by default; it needs every tape named, every item assigned,
+  and a non-empty *Archive only from*). The company turns it on: a write from Cockpit may start
+  without a click (Paul, 2026-12-07).
+- **Drives.** A drive is available when no AlphaReplica session uses it and no other program holds
+  it (`LTFSDriver.busy`: never opened then, not even to read a name). The tape asked for is used
+  where it is if an idle drive holds it; otherwise AlphaReplica asks for it in a free drive; if
+  every idle drive holds another tape it says which one to empty. **AlphaReplica ejects a tape
+  only on request** (an eject job from Cockpit naming the drive and the tape), and only an idle
+  tape nothing has mounted. A restore asks for the tape to be ejected once it is over (`eject: true`);
+  a write never does (Paul, 2026-12-07). A tape is always identified again before it is used; AlphaReplica never
+  writes a tape that is not the one named and never erases one for a job; a restore mounts read-only.
+- **Canister's catalogues**: not used at the company. The import stays, in Settings › Tape only
+  (no longer on the TAPE screen), and in the CLI.
+- **The export describes each tape whole** (after the review of Cockpit's importer, 2026-12-07):
+  `tapes.json` says when AlphaReplica last formatted a tape (`formatted`), and before appending to
+  a non-blank tape it has no catalogue for, AlphaReplica reads that tape's file list from its LTFS
+  index into its catalogue. Cockpit never refuses a tape's catalogue: it replaces its own when
+  AlphaReplica's holds everything it knew, completes it otherwise (AlphaReplica wins per path),
+  and replaces it entirely when `formatted` is later than its own (`docs/bridge.md` § 1).
+
+**What the code does today** (read 2026-12-07; what the steps below change)
+
+- `TapeModel` has one `session`, one `busy`, one `settings.drive`; `refreshDrive` ends by
+  unmounting the drive; compositions are fetched on demand.
+- `TapeRestore.restore` needs the local catalogue for the hashes, mounts the tape **read-write**
+  (`driver.mount(drive:)`), has the engine walk the whole tape to find the files asked for,
+  compares hashes only once everything is copied, and leaves a file that differs from the catalogue
+  under its final name.
+- `CopyEngine` already writes N destinations in step from one read, lets a destination that fails
+  drop out of a file without stopping the others, reads every destination back in parallel, and
+  never replaces a different file: *duplicate* is mostly `TapeSession`'s work. It tries a failed
+  destination again at every file.
+- `TapeCatalog` opens SQLite without a busy timeout (app and CLI share the file): a second writer
+  fails at once, and a unit sealed on tape whose rows could not be added is reported failed.
+- `LTFSDriver.busy`, `preflight` and `replica tapes` look at drive 0; `refuseIfBusy` lets another
+  AlphaReplica process (the CLI beside the app) use a mount this one made.
+- Reading a tape's name (`loadedTape`) is a whole read-only mount; nothing ejects a tape.
+- Found by the review of Cockpit's importer: `upsertTape` never changes a tape's `origin`
+  (`TapeCatalog.swift:113`); a loaded tape the catalogue does not know is planned as empty
+  (`TapeModel.swift:286`); the Canister import replaces rows AlphaReplica wrote with rows that have
+  no size or hash (`INSERT OR REPLACE`, `TapeCatalog.swift:129`); the export leaves the `.jsonl` of
+  tapes that left the catalogue; `replica tape format` does not tell the catalogue, and its
+  `--erase` leaves the erased tape's entries.
+
+**Limits of the hardware, to measure before promising**
+
+- *Spread* is faster only if two drives write at full speed at once. Both sit behind one SAS
+  adapter in one Thunderbolt enclosure, and the write path already has a host-side limit (164 MB/s
+  with the GPU idle, 258 MB/s with `FullSpeedHold`); nobody has measured two writes at once. The
+  share must also feed two drives (500–600 MB/s; it gave 715 MB/s to one session reading ahead,
+  277 MB/s without).
+- *Duplicate* moves both tapes at the pace of the slower at each moment: one drive's pause (its
+  index every 30 minutes, its slow minute now and then) stops the other, which may then have to
+  reposition. Expect less than a single write's speed; still one read of the source and one
+  session instead of two.
+- An LTO-8 drive reads LTO-7 and LTO-8 tapes, nothing older: a restore from an older tape cannot
+  be done here, and Cockpit should say so before asking for the tape.
+- Canister-era tapes carry `xxh64` only, and some files none: those are restored and reported as
+  not verified against the archive.
+
+**Implementation plan** — steps that can each be built, tested and released alone, in this order.
+"Simulated" is `FolderTapeDriver` (a folder per tape); "the fake planner" is a test double that
+answers the bridge's four routes inside the test process (`URLProtocol`, no socket), as cloud tests
+use rclone's local backend. On the archive Mac: Canister paused as usual, the scratch tape (a
+second one is needed for steps 5 and 6), test binaries in `~/AlphaReplica-test/`, never a
+production tape without Paul.
+
+0. **Measure, no code.** On the archive Mac, with two scratch tapes: two `replica tape write` at
+   once, one per drive (speed of each against one alone, from the share and from the local SSD);
+   how long `ltfs` takes to answer for an empty drive and for a loaded one; whether LTFS's `eject`
+   mount option ejects the tape at unmount on these drives. Decides how much *spread* is worth,
+   how often drives can be looked at, and whether eject goes through LTFS.
+1. **Catalogue: two writers, and the review's fixes.**
+   - `TapeCatalog.swift`: `sqlite3_busy_timeout`, write transactions opened `BEGIN IMMEDIATE`;
+     a `formatted` date per tape (new column, added to an existing file when missing) and
+     `Tape.formatted`; `upsertTape` turns `origin` to `replica` when AlphaReplica writes;
+     `updated` also set when a session ends; an import mode for `addFiles` that never replaces a
+     known size or hash by nothing.
+   - `CanisterImport.swift`: uses that mode. `TapeSession.swift`: a unit sealed on tape whose
+     rows cannot be added is reported sealed with a warning and the rows are kept to be added
+     later; `formatIfBlank` records the format date; before appending to a non-blank tape with no
+     file in the catalogue, the tape's file list is read from the mount into the catalogue (with
+     the hashes of the tape's own `AlphaReplica/<TAPE>.jsonl` when it has one, else none);
+     `CatalogExport.exportAll` writes `formatted`, deletes the `.jsonl` no tape claims, and runs
+     one export at a time (a lock file: app and CLI).
+   - `TapeModel.swift`: `format` records the date; `plan` takes a loaded tape's free space from
+     the tape, not from the catalogue. `replica/main.swift`: `tape format` records the tape and
+     its date, `--erase` removes the erased tape's entries, as the app does.
+   - Tests (`TapeTests`): two processes adding files to one catalogue; a Canister import run
+     again over a tape AlphaReplica wrote keeps sizes and hashes; `origin` changes at the first
+     write; an unknown simulated tape holding files is indexed before the append and exported
+     whole; a stale `.jsonl` goes; `tapes.json` carries `formatted` after a format (app model,
+     CLI, blank tape in a session) and an old `tapes.sqlite` opens.
+   - Archive Mac: export read by Cockpit's importer after appending to a tape Canister wrote.
+2. **Canister import in Settings.** `TapeWorkspace.swift` (the button and the empty list's
+   sentence go), `SettingsWindow.swift` (`TapeSettingsView`: a *Catalogue* section with *Import
+   Canister's catalogues…*, the export folder, *Export now*). `TapeModel.importCanister` and
+   `replica catalog import-canister` unchanged. Checked with `--snapshot --tape` and
+   `--snapshot-settings --tab tape`.
+3. **Drives: a simulated library with several drives, one lock per drive, a scheduler.**
+   - `TapeDriver.swift`: `FolderTapeDriver` with N drives (`load(_:in:)`, an optional speed, a
+     failure injected on one drive after so many bytes, a drive "held by another program");
+     the protocol gains `mount(drive:readOnly:)` and `tapeInfo(in:)` (name, volume UUID, free
+     space in one mount); `LTFSDriver`: a lock file per mount point (`flock`) so two AlphaReplica
+     processes never share a drive, the `eject` mount option, `preflight` over every drive.
+   - New `TapeDrives.swift`: `TapeDriveScheduler`: what each drive holds and since when, who
+     uses it, which drive a tape should go in (`docs/bridge.md` § 10), when to look again.
+   - `replica/main.swift`: `replica tapes` reports every drive and who holds it.
+   - Tests: the decision table (tape already in an idle drive; an empty drive; another tape idle;
+     everything taken; a drive held by another program is never opened); a tape "inserted" while
+     a job waits is found, in whichever drive; two driver instances cannot take one drive.
+   - Archive Mac: `replica tapes --json --loaded` with a tape in each drive, and with the other
+     LTFS program holding one.
+4. **One session per drive in the app.** `TapeModel.swift` (sessions, progress and log per
+   drive; `refreshDrive` leaves a drive in use alone; `settings.drive` becomes the drive proposed
+   first), `FullSpeedHold.swift` (one hold shared by the sessions), `TapeWorkspace.swift` and
+   `SessionChart.swift` (a card per drive: tape, job, bar, speed), `Snapshot.swift`,
+   `SelfTest.swift` (two simulated drives writing two tapes at once). The updater waits for every
+   drive. Archive Mac: two single writes at once from the app.
+5. **Duplicate: one read, two tapes.**
+   - `TapeSession.swift`: `write` takes several targets (tape and drive); every target mounted
+     and checked (right tape, room for everything) before a byte is written; one copy job with
+     one destination per tape for the write pass and for the read-back; the LTFS index, the tape's
+     own index and the catalogue per tape; a result per tape. Today's call is the one-target case.
+   - `CopyEngine.swift`: a destination that keeps failing is dropped for the rest of the job
+     instead of being tried at every file; a deeper read-ahead when there are two tapes.
+     `TapeSessionProgress.swift`: bytes per drive.
+   - `TapeModel` / `TapeWorkspace`: Single · Spread · Duplicate when two drives hold tapes;
+     `replica tape write … --tape A --drive 0 --tape B --drive 1 --duplicate`.
+   - Tests: both simulated tapes sealed, same files and hashes in the catalogue, the source opened
+     once per file (engine hook); a write failure injected on drive 1: tape A sealed, tape B's
+     items failed, nothing of B in the catalogue; a tape too small or wrongly named: nothing
+     written on either.
+   - Archive Mac: a duplicate of the 95 GB folder on two scratch tapes: speed against a single
+     write, what one drive's pause does to the other; both tapes read by Cockpit's importer.
+6. **Spread.** `TapePlanner.swift` (`spread`: items balanced across the tapes by bytes, within
+   each tape's real free space, an item never split; an assignment given from outside is checked,
+   never changed), `TapeModel` (one session per tape, started as its tape arrives), CLI
+   `--spread`. Tests: planner cases; two simulated sessions in parallel, one tape arriving late;
+   a result per tape. Archive Mac: only if step 0 showed a gain.
+7. **Restore from a request.**
+   - New `TapeRestore.swift` (out of `TapeSession.swift`): restores from a list of files with
+     sizes and hashes, without the catalogue; read-only mount; only the files listed (no walk of
+     the tape), in the order they lie on the tape (`ltfs.startblock`) when LTFS says; a file
+     already at the destination with the expected hash is skipped before the tape is read, any
+     other is left and reported; one outcome per file.
+   - `CopyModel.swift` / `CopyEngine.swift`: a job can name its files instead of scanning, and
+     carry the hashes expected of them: a file read from the source that differs never gets its
+     final name (one more read first).
+   - `TapePath.swift`: the destination (`<destination>/<folder>/…`): inside *Restore only into*,
+     links resolved, already there, on a mounted volume when under `/Volumes`; the empty-list rule.
+     `Settings.swift` (`restoreRoots`, default in `init(from:)`), `SettingsWindow.swift` (the
+     list). `TapeModel.restoreSelected` goes through the same code with the catalogue's rows as
+     the request; `replica tape restore --request file.json`.
+   - Tests: restore with an empty catalogue from a simulated tape; a file damaged in the library:
+     `hash_mismatch`, nothing under its name, the others restored; identical file skipped with
+     the tape's copy never opened; a different file in the way untouched; `..`, an absolute path,
+     a link on the tape, a destination outside the list, an empty list: refused before any mount;
+     a request with `xxh64` only, a file with no hash (`restored_unverified`), NFC against NFD
+     names; a stop in the middle leaves no partial file.
+   - Archive Mac: one file and one folder restored from the scratch tape to a test folder of the
+     share, then (read-only, with Paul) one file from a tape Canister wrote and one from an LTO-7.
+8. **The bridge, version 2: client, job runner, reporter.**
+   - New `Sources/ReplicaTape/Bridge/`: `BridgeContract.swift` (the JSON of `docs/bridge.md`,
+     its checks and limits), `BridgeClient.swift` (`sync`, claim, file pages, result; no
+     redirect, size limits; falls back to today's `CockpitBridge` for a version 1 planner),
+     `BridgeRunner.swift` (claims and leases, jobs handed to the scheduler and the sessions, the
+     state sent at each `sync`, results written to disk then sent until answered, one runner per
+     Mac by a lock file, claims kept across restarts).
+   - `TapeModel.swift` (owns the runner; *From Cockpit* lists jobs: Start, Decline, Stop),
+     `Settings.swift` / `SettingsWindow.swift` (*Accept jobs from Cockpit*, *Start writes from
+     Cockpit without asking*, the Mac's name for Cockpit), notifications ("Cockpit asks for
+     ARCLTO8_117 in drive 1"). `CockpitBridge.swift` stays for version 1, one release.
+   - Tests (fake planner + simulated library): a claim answered twice; two runners, one job, one
+     run; a lease lost before the tape arrives: not started; the planner silent during a job: it
+     ends, the result leaves from disk after a restart; cancelled before and during; a refused job
+     says why; a restore that waits, the tape "inserted", restored, reported per file; a
+     duplicate write reported per tape; a version 1 planner still served; oversized and malformed
+     answers. `--selftest` runs a restore and a write through the runner.
+   - Archive Mac: against a test Cockpit first, then production: a write confirmed in
+     AlphaReplica, a restore with nobody at the keyboard.
+9. **Eject, and seeing a tape arrive.** Eject jobs through LTFS's option if step 0 confirmed it.
+   Later, a small SCSI helper (TEST UNIT READY, READ ATTRIBUTE for the volume name, UNLOAD,
+   through IOKit) would see a tape arrive and read its name without mounting it, and eject a
+   blank tape; it belongs with phase B.
+
 ## 4. Milestones
 
 | | Scope | Done when |
@@ -388,6 +612,7 @@ for any MAM; Cockpit is simply the first consumer.
 | **M4 LTO + bridge** ✅ 2026-12-01 (simulated); first real format + write + bridge report on the archive Mac's LTO-8 drives 2026-12-04 | LTFS phase A, catalogue, Canister importer, spanning, restore, labels, Cockpit bridge | **Canister switched off on the archive Mac** |
 | **M5 Reports+** ✅ 2026-12-01 (RAW plugins pending) | picture report, ffprobe metadata, wrap report, RAW plugins | report parity with FoolCat |
 | **M6 Cloud** ✅ 2026-12-02 (tested against rclone's local backend; to try on real accounts) | rclone shipped in the app, cloud destinations, parallel upload queue from the sealed copy, read-back seal / provider checksum, accounts, CLI `upload` / `cloud` | a card sealed on the RAID is sealed on Wasabi and Drive while the next card offloads |
+| **M7 Two drives + Cockpit control** (decided 2026-12-07, to do: § 3.8) | one session per drive, spread and duplicate writes, restore from a request, bridge version 2 (jobs, state, progress), Canister import moved to Settings | a restore asked in Cockpit lands on the NAS with nobody at the archive Mac's keyboard, and a duplicate write seals two tapes from one read of the source |
 | later | native LTFS, libraries, transcode proxies | |
 
 Because retiring Canister is the business goal, M4 can be pulled ahead of M3/M5 if
@@ -471,6 +696,10 @@ Not every use needs a project: only OFFLOAD has one.
    per destination and gives "verified by the provider", never "sealed".
 9. **Automatic updates** (Paul, 2026-12-02) with the suite's updater: AlphaShared's, copied into
    `ReplicaUpdate` while AlphaShared is private (a public clone must build), feed on this repository.
+10. **Cockpit is the company's only database and controls AlphaReplica through the bridge**
+    (Paul, 2026-12-07): two drives at once (single, spread, duplicate), restores asked from
+    Cockpit into a destination set in Cockpit, progress on both sides. AlphaReplica still pulls
+    (decision 3), decides what this Mac accepts, and stays usable alone. See § 3.8.
 
 ## To do
 

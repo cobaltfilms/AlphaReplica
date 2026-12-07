@@ -1,21 +1,37 @@
 # AlphaReplica ↔ planning tools (Cockpit) — the tape bridge
 
 Optional. AlphaReplica works without it; with it, a planning tool decides *what*
-goes on tape and AlphaReplica writes, verifies and catalogues it.
+goes on tape and *what* comes back from it, and AlphaReplica writes, verifies,
+restores and catalogues.
 
-Two rules shape it:
+This document holds two versions of the contract:
 
-- **AlphaReplica pulls, the planner never writes on the archive machine.**
-  Cockpit keeps its "read-only on the archive Mac" rule.
+- **Version 1** — compositions (§ 12): what AlphaReplica 0.2.x speaks today.
+- **Version 2** — a job queue (write on one or two drives, restore, eject), state reports and
+  progress (§ 2 to § 11). **Designed 2026-12-07, not implemented yet** on either side. The
+  product decisions and the implementation plan are in `SPEC.md` § 3.8.
+
+Four rules shape it:
+
+- **AlphaReplica pulls.** It polls the planner every few seconds and POSTs back. The planner
+  never connects to the archive machine to command it, and the archive machine opens no port.
+  (A planner may still *read* files there by its own means: Cockpit reads the catalogue export
+  over SSH, read-only.)
+- **The planner asks, the archive machine decides.** Which folders may be read, where restored
+  files may land, whether a write starts without a click, never overwriting a file, never writing
+  a tape other than the one named: AlphaReplica enforces these whatever a request says (§ 11).
 - **Open formats only.** Everything here is plain JSON/JSONL and ASC MHL, so any
   MAM or script can use it, not just Cockpit.
+- **A restore needs no catalogue on the archive machine.** The request carries what the planner's
+  catalogue knows (tape, paths, sizes, hashes), so tapes written by other tools (Canister) are
+  restored the same way.
 
 ## 1. Catalogue export (AlphaReplica → anyone)
 
 `replica catalog export <folder>` (and the app, after every tape session) writes:
 
 ```
-<folder>/tapes.json              [{name, generation, capacity, used, fileCount, origin, location, updated}]
+<folder>/tapes.json              [{name, generation, capacity, used, fileCount, origin, location, updated, formatted}]
 <folder>/tapes/<TAPE>.jsonl      one line per file:
                                  {"tape","path","size","mtime","xxh64","xxh128"}
 ```
@@ -29,12 +45,593 @@ Two rules shape it:
 Default export folder on the archive Mac:
 `~/Library/Application Support/AlphaReplica/Export/`. Cockpit reads it over SSH,
 like it reads Canister's `Catalogs/` and `Media Hash Lists/` today
-(`src/lib/canisterSync.ts` → a sibling `replicaSync.ts`).
+(`src/lib/canisterSync.ts` → a sibling `replicaSync.ts`). **Cockpit imports it since
+2026-12-07** (every five minutes and on demand): tapes of origin `replica` become tapes of its
+own catalogue, which is the reference for the company.
 
 `replica tapes --json` replaces `open canister://gettapes?path=…; sleep 4; cat …`:
 it answers synchronously with the drives and the preflight checks.
 
-## 2. Compositions (planner → AlphaReplica)
+What a reader can rely on (precisions of 2026-12-07, after the review of Cockpit's importer):
+
+- **Only sealed files** are listed: written, read back from the tape and verified (or imported
+  from a Canister catalogue). A file being written is not there yet.
+- **`fileCount` is the number of lines** of `tapes/<TAPE>.jsonl` and **`used` the sum of their
+  `size`**, in bytes. `used` is what the catalogue knows, not the space taken on the tape (LTFS
+  keeps its index there, and a tape may hold files AlphaReplica never catalogued). A reader can
+  check a `.jsonl` against `tapes.json` with these two numbers.
+- **Order of writing**: every `.jsonl` first, each one whole (temporary file, then rename), then
+  `tapes.json`. A `.jsonl` that does not match `tapes.json` was read between two writes: read it
+  again later.
+- **A `.jsonl` that `tapes.json` does not name is stale** (a tape erased or removed from the
+  catalogue): ignore it. From 0.3 the export deletes them.
+- **`xxh64`**: 16 lowercase hexadecimal digits, the canonical (big-endian) form: what `xxhsum`
+  prints and what ASC MHL's `xxh64` element holds. **`xxh128`**: 32 lowercase hexadecimal digits,
+  same convention. Both are present for every file AlphaReplica wrote. A file that was on the
+  tape before AlphaReplica wrote to it (a Canister import, or the tape's own index read before
+  appending, from 0.3) has the hashes its source gave, possibly none: the key is then absent.
+- **`size`** is in bytes; **`mtime`** is ISO 8601, UTC, to the second, and absent when unknown.
+- **`updated`** is set when the tape is formatted or imported and when a write session on it
+  **begins**, not when the session's files are added (they are added once sealed, item by item).
+  To decide whether a tape changed, compare `updated`, `fileCount` and `used` together. From 0.3
+  it is also set when a session ends.
+- **`formatted`** (optional, from 0.3; Paul, 2026-12-07): when AlphaReplica last formatted or
+  erased that tape, ISO 8601. Absent when it does not know: a tape formatted by another tool, or
+  before 0.3. Everything the tape held before that date is gone, so a catalogue of it older than
+  `formatted` describes files that no longer exist.
+- **`origin`** of a tape first imported from Canister becomes `replica` as soon as AlphaReplica
+  writes to it (from 0.3; before, it stayed `canister` and a reader that skips `canister` tapes
+  missed what was appended).
+- **A tape AlphaReplica appends to is described whole** (from 0.3): before writing on a non-blank
+  tape it has no catalogue for, AlphaReplica reads the tape's file list from its LTFS index
+  (names, sizes, dates; no data is read, so no hash) into its catalogue. Its `.jsonl` then lists
+  what was there before as well as what it wrote.
+- `capacity` is the native capacity of the tape's generation in bytes (0 when unknown),
+  `generation` may be null, `location` is free text.
+
+How Cockpit takes a tape's catalogue in (Paul, 2026-12-07) — it is **never refused**:
+
+- AlphaReplica's catalogue of the tape holds everything Cockpit's own record of that tape knows:
+  it **replaces** Cockpit's.
+- Otherwise it **completes** it: the two are merged, and AlphaReplica's line wins for a path both
+  have.
+- `formatted` is later than Cockpit's last catalogue of that tape: the tape was erased since, and
+  AlphaReplica's catalogue **replaces** Cockpit's entirely.
+
+Another reader may follow the same rule; it is why `formatted` exists and why the export aims at
+describing each tape whole.
+
+## 2. Version 2: transport
+
+- Base address `{base}`: `https://` only (plain `http://` is accepted only for `localhost` /
+  `127.0.0.1` / `::1`), so the token, the jobs and the file names never cross the network in clear.
+- Every call carries `Authorization: Bearer <token>`. AlphaReplica keeps the token in the
+  keychain. Without a valid token a planner answers 401, or 404 if it prefers to hide the routes
+  (Cockpit does).
+- Bodies are JSON, UTF-8. Dates are ISO 8601 in UTC, with or without fractional seconds. Sizes
+  are bytes, as JSON integers. Unknown keys are ignored on both sides; an unknown `phase` or
+  `code` is treated as "running" / "failed for another reason".
+- AlphaReplica follows no redirect on these calls (a 3xx is an error: a login page in front of
+  the planner must not receive the token).
+- An error answer is `{ "error": "<code>", "message": "<for a human>" }`.
+
+| Status | Meaning | AlphaReplica then |
+|---|---|---|
+| 200 | accepted | |
+| 400 | body not understood | logs it, does not send the same body again |
+| 401 / 404 | no or wrong token; unknown job | shows it under the bridge settings; drops an unknown job |
+| 409 | the job is held under another claim | drops its claim, never starts the job |
+| 410 | the job was cancelled or is closed | stops it if it can (§ 9), drops it |
+| 413 | body too large | logs it (a bug: limits are in § 11) |
+| 429 | slow down, with `Retry-After` | waits that long |
+| 5xx, no answer | planner unreachable | goes on working, tries again (§ 8) |
+
+Four routes, all under `{base}/api/replica/`:
+
+| Route | Who speaks | What |
+|---|---|---|
+| `POST sync` | AlphaReplica, every few seconds | its state and its jobs' progress; the answer is the queue |
+| `POST jobs/{id}/claim` | AlphaReplica | takes a job; the answer is the whole job |
+| `GET jobs/{id}/files` | AlphaReplica | the file list of a large restore, in pages |
+| `POST jobs/{id}/result` | AlphaReplica | what was done, per tape or per file |
+
+## 3. Jobs
+
+A job is one thing to do with tapes. The planner creates it; it never changes afterwards (to
+change it: cancel it and create another).
+
+```json
+{ "id": "7d1c0c1e-2b0a-4f5e-9a57-0d6d3c1b2a10",
+  "kind": "restore",
+  "name": "Projet Exemple · MASTER",
+  "author": "Alex",
+  "created": "2026-12-07T15:02:11Z" }
+```
+
+- `id`: 1 to 64 characters among `A–Z a–z 0–9 - _`, unique for ever at that planner.
+- `kind`: `write` (§ 5), `restore` (§ 6) or `eject` (§ 7). A kind AlphaReplica does not know is
+  never claimed.
+- `name`, `author`: shown to the operator, as plain text.
+- `expires` (optional date): the planner drops the job from the queue after it, and AlphaReplica
+  does not start it past it.
+- `agent` (optional): the `agent.id` of the only AlphaReplica that should take it (a site with
+  several archive machines); the planner then lists it to that one only.
+
+### Life of a job
+
+```
+            claim                first phase past waiting          final result
+queued ───────────────▶ held ───────────────────────────▶ running ─────────────▶ done | partial | failed
+   ▲                     │                                                        cancelled | refused
+   └─────────────────────┘
+     lease ran out before the job started
+```
+
+- **Claim.** AlphaReplica takes a job with `POST jobs/{id}/claim` and a claim id it chose. The
+  planner gives the job to one claim only, with a **lease** (`leaseSeconds`, 120 suggested). Every
+  `sync` that reports the job under its claim renews the lease.
+- **A job starts only under a live lease.** AlphaReplica touches a drive for a job only if a
+  `sync` or the claim confirmed its lease less than `leaseSeconds` ago. So a job never runs on two
+  machines, and a job the planner cancelled or gave to someone else is not started.
+- **Once started, a job runs to its end** whatever happens to the link (§ 8). Its result is kept
+  on disk and sent until the planner answers.
+- **When a lease runs out** (planner side): a job that had not started (phase `queued` or
+  `waiting_…`) goes back to `queued`, and anyone may claim it. A job that had started stays with
+  its claim, marked as silent; only a person at the planner puts it back in the queue or closes
+  it, and a late result under its claim is still accepted.
+- **Restart.** AlphaReplica keeps its claims on disk. After a restart it claims again with the
+  same claim id (the planner answers 200 again) and takes the job up where it is safe: a restore
+  starts over (files already restored are recognised and skipped, § 6); a write waits for the
+  operator again unless automatic start is allowed, then goes on (what is sealed is not written
+  again, what is on the tape unverified is read back, not rewritten).
+- **One runner per machine.** Only one AlphaReplica process on a machine runs the bridge (a lock
+  file); a second one (the command line beside the app) says so and stays out.
+
+### Operator confirmation
+
+- **A restore starts on its own** once its tape is in an available drive. It reads the tape
+  through a read-only mount, writes only under the folders this Mac allows (§ 6), never replaces
+  a file, and the person who asked is the one inserting the tape; nobody may be sitting at the
+  archive Mac.
+- **A write waits for a click in AlphaReplica** (phase `waiting_for_operator`): the operator sees
+  each item's source folder, tape and tape path, then presses Start. A tape cannot be un-written
+  (LTFS does not give space back), and a new tape gets formatted. A preference, *Start writes
+  from Cockpit without asking* (off by default), removes the click for a job that leaves nothing
+  to decide: every tape named and, in `spread`, every item assigned to its tape; it also requires
+  a non-empty *Archive only from* list (§ 11). The check that the loaded tape is the one named
+  stays in every case.
+- **An eject starts on its own** (§ 7).
+- The operator can always stop a job in AlphaReplica, decline a write (result `refused`, code
+  `declined_by_operator`), and switch *Accept jobs from Cockpit* off (AlphaReplica then reports
+  `"accepting": false` and claims nothing).
+
+## 4. `POST {base}/api/replica/sync` — state, progress, queue
+
+Sent every `poll` seconds: 5 while a job is held, 15 when idle (the planner may ask for another
+pace, 2 to 60). It is the heartbeat, the state report and the progress report at once, and its
+answer is the queue. Each call carries the **present state**, not a history: a call that is lost
+costs nothing, the next one says where things are.
+
+```json
+{ "contract": 2,
+  "agent": { "id": "0b6f4c1e-8a57-4c0e-b1a2-5d1f0e6c9a01", "name": "Archive Mac",
+             "version": "0.3.0", "started": "2026-12-07T08:00:02Z" },
+  "accepting": true,
+  "settings": { "autoStartWrites": false,
+                "archiveRoots": ["/Volumes/NAS_A"],
+                "restoreRoots": ["/Volumes/NAS_A/FROM_TAPE"] },
+  "drives": [
+    { "id": "0", "model": "QUANTUM ULTRIUM-HH8", "serial": "HU1234ABCD", "generation": 8,
+      "state": "in_use", "job": "5e0d…", "mount": "rw",
+      "tape": { "name": "ARCLTO8_117", "freeBytes": 5200000000000, "readAt": "2026-12-07T14:10:40Z" } },
+    { "id": "1", "model": "QUANTUM ULTRIUM-HH8", "serial": "HU1234ABCE", "generation": 8,
+      "state": "idle", "mount": "none",
+      "tape": { "name": "ARCLTO8_090", "freeBytes": 310000000000, "readAt": "2026-12-07T09:31:05Z" } } ],
+  "jobs": [
+    { "id": "7d1c0c1e-2b0a-4f5e-9a57-0d6d3c1b2a10", "claim": "f3b1a2c4-…", "seq": 12,
+      "phase": "waiting_for_tape",
+      "message": "Drive 1 holds ARCLTO8_090: take it out and insert ARCLTO8_117.",
+      "waiting": { "for": "tape",
+                   "tapes": [ { "tape": "ARCLTO8_117", "drive": "1", "action": "replace",
+                                "holds": "ARCLTO8_090", "canEject": true } ] } } ] }
+```
+
+**`agent`** — `id` is a random identifier made at first launch (the same after a restart);
+`name` is what the operator typed; `version` is AlphaReplica's.
+
+**`settings`** — what the planner needs to warn before a job is refused: whether writes start
+alone, and the two allow-lists (§ 11).
+
+**`drives`** — one entry per drive LTFS lists.
+
+| `state` | Meaning |
+|---|---|
+| `empty` | no tape in it |
+| `idle` | a tape is in it (or a blank one: `"tape": { "blank": true }`), nothing uses it |
+| `in_use` | an AlphaReplica job uses it: `job`, and `mount` is `ro` or `rw` |
+| `busy` | another program has it mounted: `"owner": "Canister"` (or `another program`), with the tape that program names. AlphaReplica does not open it |
+| `unknown` | not looked at yet, or could not be read: `message` |
+
+`tape.name` is the LTFS volume name; `freeBytes`, `volumeUUID` and `readAt` (when AlphaReplica
+last identified the tape) are given when known. `generation` is the drive's (an LTO-8 drive reads
+LTO-7 and LTO-8 tapes, nothing older: the planner can say so before asking for a tape).
+What a drive holds is what AlphaReplica saw at `readAt`; before any use the tape is identified
+again (§ 10).
+
+**`jobs`** — one entry per job this AlphaReplica holds.
+
+| Key | |
+|---|---|
+| `id`, `claim` | the job and the claim it is held under |
+| `seq` | grows with every new state of the job; the planner ignores a state older than the one it has |
+| `phase` | see below |
+| `message` | one English sentence for a person, ≤ 500 characters |
+| `waiting` | present in the `waiting_…` phases, so a planner can say it in its own language |
+| `fraction` | 0 to 1, the whole job (what AlphaReplica's own bar shows) |
+| `bytesDone`, `bytesTotal`, `filesDone`, `filesTotal` | within the **current phase** |
+| `bytesPerSecond`, `secondsLeft` | over the last half-minute; absent while nothing moves |
+| `currentFile` | path being written or read, ≤ 1024 characters |
+| `lanes` | one per drive at work (two in `spread` and `duplicate`): `drive`, `tape`, `phase`, `item`, `bytesDone`, `bytesTotal`, `bytesPerSecond` |
+| `notes` | optional, ≤ 20 lines of ≤ 300 characters: `{ "n": 41, "at": "…", "level": "info|warning|error", "text": "…" }`; `n` grows, the planner keeps each `n` once |
+
+| `phase` | |
+|---|---|
+| `queued` | held, behind this AlphaReplica's other jobs |
+| `waiting_for_operator` | a write waits for Start in AlphaReplica: `"waiting": { "for": "operator" }` |
+| `waiting_for_drive` | every drive is taken: `"waiting": { "for": "drive", "drives": [ { "drive": "0", "job": "5e0d…", "secondsLeft": 5400 }, { "drive": "1", "owner": "Canister" } ] }` |
+| `waiting_for_tape` | `"waiting": { "for": "tape", "tapes": [ … ] }`, one entry per tape still missing: `tape`, the `drive` proposed, `action` `insert` (the drive is empty) or `replace` (it holds `holds`; `canEject` says whether an eject job would be accepted), and `"blank": true` when a new tape is expected there |
+| `mounting`, `formatting` | the tape is identified and mounted; a blank one is formatted first |
+| `writing`, `reading_back` | a write: every item written, then everything read back from the tape |
+| `restoring`, `verifying` | a restore: read from the tape and checked against the expected hashes, then read back from the destination |
+| `sealing` | MHL, tape index, catalogue |
+| `done`, `partial`, `failed`, `cancelled`, `refused` | over: the result (§ 5 to § 7) says the rest |
+
+The answer:
+
+```json
+{ "contract": 2,
+  "time": "2026-12-07T15:04:05Z",
+  "poll": 5,
+  "leaseSeconds": 120,
+  "jobs": [
+    { "id": "7d1c0c1e-2b0a-4f5e-9a57-0d6d3c1b2a10", "kind": "restore", "state": "held", "claim": "f3b1a2c4-…" },
+    { "id": "a41f…", "kind": "write", "state": "queued", "name": "Copy 012 · 2 items",
+      "author": "Alex", "created": "2026-12-07T15:03:50Z" } ],
+  "stop": [ { "id": "5e0d…", "reason": "cancelled" } ],
+  "recheck": 7 }
+```
+
+- `jobs`: the jobs this AlphaReplica holds as the planner sees them (`held`, with the claim), then
+  the jobs it may claim (`queued`), oldest first, 50 at most. Headers only: the job itself comes
+  with the claim.
+- `stop`: jobs AlphaReplica reported and must give up: `cancelled` (§ 9), `not_yours` (held under
+  another claim), `unknown`.
+- `recheck`: a number the planner raises when somebody says "the tape is in". When it changes,
+  AlphaReplica looks at its idle drives again at once (§ 10).
+- A 200 answer acknowledges everything the request carried (states and notes) and renews the
+  lease of every job reported under its live claim. AlphaReplica counts leases in seconds from the
+  answer, never from `time`, so the two clocks need not agree.
+- A job the planner lists as `held` by this AlphaReplica that it does not know (its own state was
+  lost) is closed by a result `failed`, code `agent_lost_state`.
+
+## 5. Write jobs
+
+```json
+{ "id": "a41f…", "kind": "write", "mode": "duplicate",
+  "name": "Copy 012 · 2 items", "author": "Alex", "created": "2026-12-07T15:03:50Z",
+  "generation": 8,
+  "items": [
+    { "name": "Projet Exemple", "path": "/Volumes/NAS_A/PEX", "bytes": 6800000000000, "pathOnTape": "ProjetExemple" },
+    { "name": "Second Projet",  "path": "/Volumes/NAS_A/SECOND", "bytes": 2400000000000 } ],
+  "tapes": [ { "tape": "ARCLTO8_117" }, { "tape": "ARCLTO8_118" } ],
+  "formatBlank": true,
+  "eject": false }
+```
+
+Items are what version 1 called a composition's items, with the same rules:
+
+- `name` is unique in the job; results name items by it.
+- `path` is absolute **as seen from the archive machine**, without `.` or `..`.
+  When the archive Mac lists folders under Settings (⌘,) › Tape › *Archive only from*,
+  an item outside them is refused. An empty list accepts any folder, but such a job always
+  waits for the operator's click (§ 3).
+- `pathOnTape` is optional (defaults to the folder name). It is a plain relative path:
+  folder names separated by `/`, no leading `/`, no empty, `.` or `..` component, no
+  control character. It is checked again when the tape is mounted and must stay inside it.
+- One invalid item refuses the whole job (result `refused`, with each problem).
+- An item is never split across tapes.
+
+`mode` says how tapes and drives are used (absent: `single`).
+
+| `mode` | `tapes` | What happens |
+|---|---|---|
+| `single` | none or one | every item on one tape after the other, as in version 1. Without a tape, AlphaReplica plans (fills the loaded tape, then new ones) and the operator always confirms |
+| `spread` | two or more, each with its own `items` (names), or without | the items are split across the tapes and **two drives write at the same time**, each its own tape: faster, one copy of each item |
+| `duplicate` | exactly two, without `items` | **every item on both tapes.** The source is read once and written to both drives in step, as OFFLOAD writes several disks; both tapes are then read back |
+
+Who splits in `spread`: **the planner may, AlphaReplica does the rest.** When every tape lists
+its `items`, AlphaReplica follows that exactly and only checks it (each item on one tape, real
+free space at mount). When no tape lists items, AlphaReplica assigns them, balancing the bytes
+between the drives so both finish together (not filling the first tape first), and the operator
+sees the plan before starting. Cockpit assigns: its composer shows people what goes where before
+they launch, and it knows what each tape already holds.
+
+Tapes:
+
+- A tape is used only if the LTFS volume in the drive bears **exactly** the name asked, whichever
+  drive it was put in. AlphaReplica never writes on another tape, and never erases one.
+- `formatBlank: true` lets AlphaReplica format a **blank** tape under the name asked (LTFS,
+  as its TAPE pane does). A blank tape has no name: it gets the name of the tape awaited in the
+  drive it was put in (the waiting message says which tape goes in which drive). Without
+  `formatBlank`, a blank tape is not the tape asked.
+- Before anything is written on a tape, the items meant for it are compared with its real free
+  space, read from the mounted tape. Too big: nothing is written on that tape (`no_space`).
+- A non-blank tape AlphaReplica has no catalogue for (written by another tool) has its file list
+  read from its LTFS index first, so the export (§ 1) goes on describing the whole tape.
+- `spread`: each tape's batch starts as soon as its tape is in a free drive, and they need not
+  start together. With one free drive the batches follow one another.
+- `duplicate`: the job starts only when **both** tapes are loaded, are the ones named and have
+  room for everything. It never turns into a single copy at the start. Once writing, **a drive
+  that fails does not stop the other**: the healthy tape is finished, read back and sealed, and
+  the result says which items are missing on the other one. The planner then asks for them with a
+  `single` job, from the source, which it must therefore keep until both tapes hold the item.
+  The two drives move at the pace of the slower one at each moment.
+- `eject: true`: each tape is ejected once its part is over.
+
+### Result
+
+`POST {base}/api/replica/jobs/{id}/result`. A superset of version 1's `archived` body, so the
+same handler can read both. Sent when a tape's part is over (`"final": false`) and when the job
+is over (`"final": true`); each one repeats everything known so far.
+
+```json
+{ "claim": "c2d9…", "seq": 340, "final": true, "state": "partial",
+  "tapes": [
+    { "tape": "ARCLTO8_117", "drive": "0", "volumeUUID": "0f1e2d3c-…", "formattedByJob": false,
+      "items": ["Projet Exemple", "Second Projet"],
+      "failed": [],
+      "files": 31044, "bytes": 9200000000000, "freeBytes": 2100000000000,
+      "writeSeconds": 36800, "readBackSeconds": 31200 },
+    { "tape": "ARCLTO8_118", "drive": "1", "volumeUUID": "9a8b7c6d-…", "formattedByJob": true,
+      "items": ["Projet Exemple"],
+      "failed": [ { "name": "Second Projet", "code": "write_error",
+                    "message": "write failed at byte 1048576000 of SECOND/A003/A003C012.mov: Input/output error",
+                    "onTape": "unverified" } ] } ],
+  "failed": [] }
+```
+
+- `tapes[].items`: the items **sealed** on that tape: written, read back from the tape, their
+  ASC MHL written in the item's folder, their files in the catalogue (version 1's meaning).
+- `tapes[].failed`: what that tape does not hold, with a `code`: `source_missing`, `no_space`,
+  `wrong_tape`, `mount_failed`, `write_error`, `read_back_mismatch`, `source_changed`,
+  `drive_failed`, `cancelled`. `onTape` says what was left there: `nothing`, or `unverified`
+  (files written but not proven; asked again on the same tape, they are read back, not rewritten).
+  Nothing unverified is ever listed as sealed.
+- `tapes[].formattedByJob`: the tape was blank and this job formatted it (the date then shows as
+  `formatted` in `tapes.json`, § 1).
+- top-level `failed`: the names sealed on **no** tape (version 1's meaning).
+- `state`: `done` (every item sealed on every tape it was meant for), `partial` (some), `failed`
+  (none), `cancelled`, `refused` (nothing was touched: `code`, `message`, and `problems`: one
+  `{ "item", "code", "message" }` per refusal; codes `invalid`, `invalid_path`,
+  `source_not_allowed`, `too_large`, `expired`, `declined_by_operator`).
+- Answers: 200 `{ "ok": true }`; 409 another claim holds the job; 410 the job is closed (a late
+  result after a cancellation is kept in the planner's log, and changes nothing). The same result
+  sent twice is answered 200 twice; a `seq` older than the last one received is ignored.
+
+The planner then reads the new catalogue from the export (§ 1) as usual.
+
+## 6. Restore jobs
+
+```json
+{ "id": "7d1c0c1e-2b0a-4f5e-9a57-0d6d3c1b2a10", "kind": "restore",
+  "name": "Projet Exemple · MASTER", "author": "Alex", "created": "2026-12-07T15:02:11Z",
+  "tape": "ARCLTO8_117",
+  "destination": "/Volumes/NAS_A/FROM_TAPE",
+  "folder": "ARCLTO8_117",
+  "selection": ["ProjetExemple/MASTER"],
+  "fileCount": 2, "bytes": 81240001234,
+  "files": [
+    { "path": "ProjetExemple/MASTER/film.mov", "size": 81234567890, "mtime": "2026-11-02T10:11:12Z",
+      "xxh64": "0f3a9c2e77b1d045", "xxh128": "5b1c0e9d4a3f2b6c7d8e9f0a1b2c3d4e" },
+    { "path": "ProjetExemple/MASTER/film.wav", "size": 5433344, "xxh64": "91bc03de5f6a7b88" } ],
+  "eject": true }
+```
+
+- **One job, one tape.** A selection that spans tapes is one job per tape; the planner groups
+  them for its users.
+- **`files` is the whole request**: every file to restore, with what the planner's catalogue
+  knows about it. A folder the user picked is expanded by the planner into its files. `path` is
+  relative to the tape root, a plain relative path like `pathOnTape`. `size`, `mtime`, `xxh64`
+  and `xxh128` are each optional: a Canister-era tape gives `xxh64` only, an older one sometimes
+  nothing. Hashes are written as in § 1. Paths are compared with the tape's after Unicode
+  normalisation (NFC), otherwise exactly.
+- Up to 2,000 files travel in the job. Beyond, the job gives `fileCount` and `bytes` only and
+  AlphaReplica reads the list in pages, before asking for the tape:
+  `GET {base}/api/replica/jobs/{id}/files` → `{ "files": [ … up to 5,000 … ], "next": "opaque" }`,
+  then `…/files?after=opaque`, until `"next": null`. At most 500,000 files per job.
+- `selection` (optional) is what the user picked, for display.
+- AlphaReplica restores **the files listed and nothing else**, even when the tape holds more
+  under the same folder.
+
+### Where it lands
+
+`<destination>/<folder>/<path on tape>`; `folder` defaults to the tape's name:
+`/Volumes/NAS_A/FROM_TAPE/ARCLTO8_117/ProjetExemple/MASTER/film.mov`.
+
+- `destination` is **the planner's setting** (at Cockpit: Administration), not AlphaReplica's.
+  AlphaReplica only decides whether this Mac accepts it: it must be absolute, without `.` or `..`,
+  **already exist** (AlphaReplica creates what is below it, never the folder itself), and lie
+  inside one of Settings › Tape › *Restore only into*, links resolved. **When that list is empty,
+  a restore asked through the bridge is refused** (`no_restore_roots`): a request must never
+  choose by itself where this Mac writes. A destination under `/Volumes/` must be on a mounted
+  volume, not on a folder of that name left on the startup disk while the share was away.
+- `folder` is a plain relative path. Why the tape's name by default, rather than a folder per
+  request: the same request sent or resumed twice completes the same folder instead of copying
+  terabytes again; a file sits where the catalogue says, and a folder restored in two requests is
+  whole; the same folder name on two tapes (a film updated on a later tape) never mixes. A planner
+  that wants a folder per request sends its own `folder`.
+
+### What AlphaReplica does
+
+1. **Before asking for the tape**: the checks above, every path, and the free space at the
+   destination. A request that cannot succeed is answered `refused` at once; nobody fetches a
+   tape for nothing.
+2. **The tape**: found in an idle drive or asked for (§ 10), identified by name, mounted
+   **read-only**.
+3. **Files already there**: a file that exists at its destination with the expected size and the
+   expected hash is `skipped_identical`, and is not read from the tape. Any other file in the way
+   is **left untouched** and the file fails (`exists_different`). Nothing is ever replaced or
+   renamed aside.
+4. **Restoring**: the files are read in the order they lie on the tape. Each one is written under
+   a temporary name, hashed while it is read, and gets its final name **only if what was read
+   from the tape matches the expected hashes** (it is read from the tape a second time before
+   giving up: `hash_mismatch`). A file the request gives no hash for is restored and reported
+   `restored_unverified`. Only plain files are restored: a link on the tape is neither followed
+   nor recreated.
+5. **Verifying**: every restored file is read back from the destination and compared with what
+   was read from the tape; one that differs is copied again once.
+6. When every file of the job is verified, an ASC MHL generation listing them is written in
+   `<destination>/<folder>/ascmhl/`. The tape is unmounted (ejected when `eject` is true).
+
+### Result
+
+```json
+{ "claim": "f3b1a2c4-…", "seq": 58, "final": true, "state": "partial",
+  "tape": "ARCLTO8_117", "drive": "1",
+  "destination": "/Volumes/NAS_A/FROM_TAPE/ARCLTO8_117",
+  "counts": { "restored": 1, "unverified": 0, "skipped": 0, "failed": 1 },
+  "bytes": 81234567890, "seconds": 412,
+  "files": [
+    { "path": "ProjetExemple/MASTER/film.mov", "state": "restored", "verified": "xxh128" },
+    { "path": "ProjetExemple/MASTER/film.wav", "state": "failed", "code": "hash_mismatch",
+      "message": "xxh64 91bc03de5f6a7b88 expected, 4c0d11aa9e3b2f60 read from the tape (twice)" } ],
+  "filesTruncated": false }
+```
+
+- A file's `state`: `restored` (`verified` names the strongest hash that matched the request),
+  `restored_unverified`, `skipped_identical`, `failed` with a `code`: `not_on_tape`,
+  `not_a_file`, `size_mismatch`, `hash_mismatch`, `exists_different`, `read_error`,
+  `write_error`, `no_space`, `cancelled`.
+- Up to 2,000 files, every file is listed. Beyond, `counts` says everything and `files` lists only
+  those that are not plainly `restored` (2,000 at most; `filesTruncated` says when there were more).
+- `state`: `done` (every file restored or already there; look at `counts.unverified`), `partial`,
+  `failed`, `cancelled`, `refused` (`code`: `no_restore_roots`, `destination_not_allowed`,
+  `destination_missing`, `invalid_path`, `no_space`, `too_large`, `expired`).
+- Answers as in § 5.
+
+## 7. Eject jobs
+
+```json
+{ "id": "e77a…", "kind": "eject", "drive": "1", "tape": "ARCLTO8_090",
+  "author": "Alex", "created": "2026-12-07T15:02:40Z", "expires": "2026-12-07T15:12:40Z" }
+```
+
+AlphaReplica ejects a tape **only on request** and only when all of this holds, looked at again
+at that moment: no AlphaReplica job uses the drive, no other program has it mounted, and the tape
+in it is the one named. Result `done`, or `refused` with `code` `in_use`, `busy`, `other_tape`,
+`empty`, `blank` or `unsupported`. It goes through LTFS (the tape is mounted read-only with LTFS's
+eject option, then unmounted: about a minute), so a blank or non-LTFS tape is ejected by hand.
+A planner should give an eject a short `expires`.
+
+## 8. When the planner cannot be reached
+
+- A job that **has not started** waits: without a live lease nothing starts (§ 3).
+- A job that **has started** goes on to its end. AlphaReplica keeps only its latest state (no
+  backlog to replay) and the last 200 notes; the next `sync` that gets through says where it is.
+- The **final result** is written to disk first, then sent, and sent again (after 5 s, then
+  longer, up to every 5 minutes, across restarts) until the planner answers 200, or 404 / 409 /
+  410, which close it: the planner no longer wants it, and AlphaReplica's own log keeps what was done.
+- The catalogue export (§ 1) is written whatever the link does: a planner that reads it learns
+  what is on the tapes even if a result never arrived.
+- `sync` itself is retried after 5, 10, 20… up to 60 seconds; after a 429, when `Retry-After` says.
+- AlphaReplica shows since when the planner has been silent; the planner shows since when
+  AlphaReplica has (the last `sync`).
+
+## 9. Cancelling
+
+The planner lists the job in `stop` with `"reason": "cancelled"` (and answers 410 to a claim of it).
+
+- **Not started**: the job is dropped; result `cancelled`.
+- **A restore under way**: it stops at once; the file being read is discarded. Files already
+  restored and verified stay and are reported.
+- **A write under way**: it stops at once, like Stop in AlphaReplica. Items already read back and
+  sealed are reported as sealed; the others are reported `cancelled`, with `onTape: "unverified"`
+  when files of theirs sit on the tape. Nothing can be taken off a tape.
+- An **eject** is too short to cancel.
+
+Cancelling is a request: until the result arrives, the planner shows the job as stopping.
+
+## 10. Drives, and asking for a tape
+
+A drive is **available** when no AlphaReplica job uses it and no other program has it mounted.
+A job takes one drive (`single`, a `spread` batch, `restore`, `eject`) or two (`duplicate`), and a
+drive runs one job at a time.
+
+For each tape a job needs, in this order:
+
+1. The tape is **already in an available drive**: it is used there.
+2. An available drive is **empty**: `waiting_for_tape`, `action: "insert"`, with that drive.
+3. An available drive **holds another tape**: `action: "replace"`, with `holds` and `canEject`.
+   AlphaReplica does not eject it on its own; the planner may offer an eject job (§ 7).
+4. No drive is available: `waiting_for_drive`, with who holds each one.
+
+- The drive in the message is a **proposal**: a named tape is found in whichever available drive
+  it is put. Only a blank tape awaited under a new name is tied to its drive (§ 5).
+- **The tape decides what runs.** When two jobs wait, the drive goes to the one whose tape turns
+  up; jobs for the same tape run in the order they were created, and the tape stays mounted
+  between two restores.
+- **Seeing a tape arrive.** Reading a tape's name means mounting it, which takes the drive tens of
+  seconds. So while a job waits, AlphaReplica looks at its **empty** available drives every 15
+  seconds (nothing is mounted to find a drive empty), and at a drive believed to hold another tape only when
+  it ejected that tape itself, when `recheck` changes ("the tape is in", said at the planner), when
+  the operator presses Check in AlphaReplica, and every 5 minutes.
+- **Before any use the tape is identified again**: what a drive was last seen holding is never
+  trusted to write or restore.
+- A drive another program holds is never opened, not even to read a name.
+
+## 11. Security
+
+- **The token is the whole contract**: who holds it can queue any job. What that can make the
+  archive machine do is bounded by AlphaReplica itself, whatever the planner says or has become:
+  - read, onto tapes somebody inserted, folders inside *Archive only from*, after the operator's
+    click unless he allowed otherwise;
+  - write restored files under *Restore only into*, without replacing any file;
+  - eject an idle tape named exactly.
+
+  It cannot erase or reformat a tape that holds a volume, write on a tape other than the one
+  named, replace or delete a file, read or write outside the allow-lists and the mounted tape,
+  touch a drive another program holds, change a setting, or run anything.
+- **Token**: random, 32 bytes or more; the planner keeps only its hash and shows it once;
+  AlphaReplica keeps it in the keychain, never in its preferences, exports, logs or reports.
+  Replacing it at the planner ends the old one at once.
+- **Transport**: § 2. Certificates are checked by the system; no redirect is followed; a call
+  waits 20 seconds at most; an answer larger than its limit is dropped unread.
+- **Paths** are outside input, each checked before a drive is touched and again once the tape is
+  mounted: sources absolute, without `.`, `..` or control characters, inside the allowed folders;
+  tape paths, `folder` and restore paths plain and relative; what they resolve to must stay inside
+  the mounted tape or the allowed destination, links included. Tape names must be usable as one
+  file name (no `/`, `\`, `:`, control character or leading dot). A `drive` must be one AlphaReplica
+  listed. Nothing from a job is ever handed to a shell.
+- **Allow-lists** (Settings › Tape): *Archive only from* (empty: any folder, for jobs the operator
+  confirms; a job that starts without asking needs the list) and *Restore only into* (empty: no
+  restore through the bridge). Both are reported in `sync` so the planner can warn early.
+- **Text from the planner** (names, authors, messages) is shown as plain text, control characters
+  made visible, never interpreted. A planner must treat what AlphaReplica sends (messages, file
+  names, tape names) the same way.
+- **Logs**: AlphaReplica logs a job's id, kind, tapes and counts, not whole bodies, and never the
+  token or the `Authorization` header.
+- **Limits.** AlphaReplica refuses what exceeds them, and never sends more.
+
+| | Limit |
+|---|---|
+| `sync` request / answer | 64 KB / 256 KB; 8 drives, 20 jobs held, 50 jobs listed |
+| A job (claim answer) | 4 MB; 500 items, 8 tapes, 2,000 files inline |
+| A page of `files` | 4 MB, 5,000 files; 500,000 files per job |
+| A result | 2 MB; 2,000 files listed |
+| Strings | names and messages 500 characters, paths 4,096 bytes, tape names 200 characters |
+| Pace | `sync` every 2 to 60 s; a planner should answer 429 beyond a few thousand calls an hour |
+
+## 12. Version 1: compositions (AlphaReplica 0.2.x)
 
 AlphaReplica polls the planner with a bearer token (kept in the keychain). The
 planner's address must be `https://` (plain `http://` is accepted only for
@@ -82,7 +679,30 @@ Sent once the session ends.
 
 The planner then reads the new catalogue from the export (section 1) as usual.
 
+### How the two versions live together
+
+Version 1 has no claim, no progress and no cancellation; it stays for **one version**, so that a
+planner and AlphaReplica need not be updated the same day.
+
+- **A version 2 planner keeps both routes.** `GET compositions` lists its `write` jobs of mode
+  `single` that are `queued` (the composition's `id` is the job's, `tape` its one tape if named);
+  `spread`, `duplicate`, `restore` and `eject` jobs are never listed there (an old AlphaReplica
+  would write a duplicate on one tape). `POST …/archived` is accepted for a job no version 2
+  claim holds, and closes it as before; it is answered 409 when a claim holds the job.
+- **AlphaReplica 0.3 speaks version 2 first.** If `sync` is answered 404 or 405 while
+  `GET compositions` is answered 200, the planner is a version 1 one: AlphaReplica works as 0.2.x
+  does (compositions listed in TAPE, started by the operator, `archived` at the end), and tries
+  `sync` again every 10 minutes. If both answer 404, the address or the token is wrong.
+- While `sync` answers, AlphaReplica never calls the version 1 routes.
+- The version 1 routes and AlphaReplica's version 1 code go away one release after every
+  AlphaReplica at a site runs 0.3.
+
 ## Status
 
-- AlphaReplica side: implemented (`ReplicaTape/CockpitBridge.swift`, `CatalogExport`).
-- Cockpit side: **to do** — the two endpoints above and `replicaSync.ts`.
+- Catalogue export (§ 1): implemented (`CatalogExport`); Cockpit imports it since 2026-12-07.
+  The precisions marked "from 0.3" are part of the plan in `SPEC.md` § 3.8.
+- Version 1 (§ 12): implemented on both sides (`ReplicaTape/CockpitBridge.swift`; Cockpit's two
+  routes), in use since 2026-12-04.
+- Version 2 (§ 2 to § 11): **designed, to do** on both sides. Still to check on real drives
+  before it is fixed: LTFS's eject option, how long an empty and a loaded drive take to answer,
+  and two drives writing at once (`SPEC.md` § 3.8, step 0).
