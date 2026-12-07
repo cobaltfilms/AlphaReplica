@@ -45,6 +45,10 @@ scripts/release.sh <version> --notes f.md  # release for the updater (local; --p
 - **Updates** (docs/releasing.md): `appcast.json` on GitHub `main` is live for every copy as soon as it is
   pushed: push it only after the release zip downloads (release.sh does it in that order). The
   updater code in `Sources/ReplicaUpdate` mirrors AlphaShared's; fix both together.
+- **Discord** (docs/releasing.md): `release.sh --publish` (or `--discord-draft`) only writes
+  `build/discord-<version>.md`; posting it with `scripts/announce-discord.sh` (AlphaSUB's channel, Keychain item
+  `alphasub-discord-webhook`) is Paul's call each release. Never post, never read the webhook from the
+  Keychain or print it; `--dry-run` needs neither.
 
 ## Dependencies
 

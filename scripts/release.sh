@@ -2,6 +2,7 @@
 # Release AlphaReplica: what the app's updater reads (docs/releasing.md).
 #
 #   scripts/release.sh <version> --notes <notes.md> [--beta] [--publish]
+#   scripts/release.sh <version> --notes <notes.md> [--beta] --discord-draft   # only the Discord draft
 #
 # Without --publish, everything happens on this Mac and nothing leaves it:
 #   1. checks: on main, clean tree, the version is new and newer than the current one;
@@ -15,19 +16,24 @@
 # With --publish, then, in this order (the appcast goes live last, once its zip is downloadable):
 #   7. pushes the tag to github and origin, creates the GitHub release with the zip and its SHA-256
 #      (a pre-release with --beta), and checks the asset downloads;
-#   8. pushes main to github (raw.githubusercontent.com serves the appcast from there) and origin.
-# Publishing is a decision: run step 7-8 only when the release is wanted public.
+#   8. pushes main to github (raw.githubusercontent.com serves the appcast from there) and origin;
+#   9. writes the Discord announcement, build/discord-<version>.md (scripts/discord-draft.py: app and
+#      version, 3-6 lines from the notes, the release URL, at most 1900 characters) and prints it with
+#      the command that posts it. Nothing is posted: scripts/announce-discord.sh does, after asking.
+# Publishing is a decision: run step 7-8 only when the release is wanted public; so is posting to Discord.
+# --discord-draft writes step 9's draft alone (no check, build, commit or push), e.g. to redo it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 REPO=cobaltfilms/AlphaReplica
 VERSION="${1:-}"; shift || true
-NOTES=""; BETA=0; PUBLISH=0
+NOTES=""; BETA=0; PUBLISH=0; DRAFT_ONLY=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --notes) NOTES="${2:-}"; shift 2 ;;
         --beta) BETA=1; shift ;;
         --publish) PUBLISH=1; shift ;;
+        --discord-draft) DRAFT_ONLY=1; shift ;;
         *) echo "✗ unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -36,6 +42,26 @@ done
 if [[ "$VERSION" == *b* && $BETA == 0 ]]; then echo "✗ $VERSION is a beta version: add --beta" >&2; exit 2; fi
 APPCAST=appcast.json; [[ $BETA == 1 ]] && APPCAST=appcast-beta.json
 TAG="v$VERSION"
+DRAFTS="${DISCORD_DRAFT_DIR:-build}"   # where announce-discord.sh looks too
+DRAFT="$DRAFTS/discord-$VERSION.md"
+
+# The Discord announcement: written, shown, never posted from here.
+discord_draft() {
+    mkdir -p "$DRAFTS"
+    local beta=(); [[ $BETA == 1 ]] && beta=(--beta)
+    python3 -I scripts/discord-draft.py "$NOTES" "$DRAFT" "$VERSION" ${beta[@]+"${beta[@]}"}
+    echo
+    echo "----- $DRAFT -----"
+    cat "$DRAFT"
+    echo "-----"
+    echo "To announce it (Paul's call; shows the draft and asks before posting):"
+    echo "  scripts/announce-discord.sh $VERSION            # AlphaSUB's channel (Keychain item alphasub-discord-webhook)"
+    echo "  scripts/announce-discord.sh $VERSION --dry-run  # the request body only, no Keychain, no network"
+}
+if [[ $DRAFT_ONLY == 1 ]]; then
+    discord_draft
+    exit 0
+fi
 ZIP="build/AlphaReplica-$VERSION.zip"
 URL="https://github.com/$REPO/releases/download/$TAG/AlphaReplica-$VERSION.zip"
 
@@ -111,7 +137,8 @@ Ready. To publish (the appcast goes live with the last push):
   gh release create $TAG $ZIP $ZIP.sha256 --repo $REPO --title "AlphaReplica $VERSION" --notes-file $NOTES$( [[ $BETA == 1 ]] && echo " --prerelease" )
   curl -fsIL $URL >/dev/null && echo asset ok
   git push github main && git push origin main
-or run this script's steps 7-8 with --publish on a new version.
+  scripts/release.sh $VERSION --notes $NOTES$( [[ $BETA == 1 ]] && echo " --beta" ) --discord-draft   # then the Discord draft
+or run this script's steps 7-9 with --publish on a new version.
 EOF
     exit 0
 fi
@@ -127,3 +154,6 @@ curl -fsIL "$URL" >/dev/null || { echo "✗ $URL does not download; main (and th
 git push github main
 git push origin main
 echo "✓ published: $URL, $APPCAST live on github.com/$REPO"
+
+# ---- 9. the Discord draft (not posted) --------------------------------------
+discord_draft

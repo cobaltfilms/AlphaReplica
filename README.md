@@ -64,6 +64,7 @@ swift run AlphaReplica          # the app (or scripts/make-app.sh → build/Alph
 scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning; ships rclone and LTFS
 NOTARIZE=1 scripts/make-app.sh  # notarize, staple, zip + SHA-256
 scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (local; --publish to publish)
+scripts/announce-discord.sh 0.2.0 [--dry-run]   # post build/discord-0.2.0.md (release.sh writes it), after asking
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data (--pane 1: project settings)
 .build/debug/AlphaReplica --snapshot-settings out.png --tab tape [--height 760]   # one tab of Settings (⌘,)
