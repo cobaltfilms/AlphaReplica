@@ -268,5 +268,10 @@ public struct CopyTestHooks {
     public var sourceReadData: ((_ path: String, _ offset: UInt64, _ bytes: UnsafeMutableRawBufferPointer) -> Void)?
     /// Pause between attempts at a failed source read, in seconds (0 in tests).
     public var retryPause: Double = 0.5
+    /// A destination that must not be touched any more (a tape that left its drive while another is
+    /// written in step): the reason, else nil. Asked before each file is opened there, before each
+    /// chunk is written there, before it is read back, healed or sealed. Once it answers a reason the
+    /// destination is dropped for the rest of the job (failed with that reason) and the others go on.
+    public var destinationGate: ((_ destination: Int) -> String?)?
     public init() {}
 }

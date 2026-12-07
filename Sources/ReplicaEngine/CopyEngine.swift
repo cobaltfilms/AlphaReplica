@@ -109,6 +109,14 @@ public final class CopyEngine {
         var deadDest = Array(repeating: false, count: nDest)
         var healed = Array(repeating: [String](), count: nDest)
         func fail(_ d: Int, _ f: FileFailure) { failures[d].append(f); onEvent(.fileFailed(destination: d, f)) }
+        /// The destinations the gate (`hooks.destinationGate`) now closes are dropped for the rest of the job.
+        let gate = hooks.destinationGate
+        func applyGate() {
+            guard let gate else { return }
+            for d in 0..<nDest where !deadDest[d] {
+                if let why = gate(d) { deadDest[d] = true; fail(d, FileFailure(path: "", kind: .io, detail: why)) }
+            }
+        }
 
         // Space check, before writing anything.
         for (d, dest) in spec.destinations.enumerated() {
@@ -147,6 +155,7 @@ public final class CopyEngine {
         let throttle = Throttle(interval: 0.1)
         func emit(force: Bool = false) { if force || throttle.ready() { onEvent(.progress(progress)) } }
 
+        applyGate()
         // Directories first, so empty ones exist too.
         for (d, dest) in spec.destinations.enumerated() where !deadDest[d] {
             do {
@@ -210,6 +219,7 @@ public final class CopyEngine {
             for file in scan.files {
                 if isCancelled { throw CopyError.cancelled }
                 progress.currentFile = file.path
+                applyGate()
 
                 if blockedEverywhere(file.path) {                                  // refused on every destination: not even read
                     progress.filesDone += 1
@@ -309,6 +319,7 @@ public final class CopyEngine {
             throw e
         }
 
+        applyGate()
         // Files not flushed one by one go to the medium now, all of them, before anything reads them back.
         if !opt.flushEachFile {
             for (d, dest) in spec.destinations.enumerated() where !deadDest[d] {
@@ -450,6 +461,7 @@ public final class CopyEngine {
 
         // MARK: verification
         var verifiedCount = Array(repeating: 0, count: nDest)
+        applyGate()
         if opt.verification == .readBack {
             onEvent(.phase(.verifying))
             progress.phase = .verifying
@@ -484,6 +496,8 @@ public final class CopyEngine {
                 let d = liveDests[i]
                 for file in scan.files {
                     if self.isCancelled { return }
+                    // A destination the gate closes is read no further (its failure is recorded below).
+                    if gate?(d) != nil { return }
                     if alreadyFailed[d].contains(file.path) { continue }
                     if carried.contains(file.path) { counts.with { $0[d, default: 0] += 1 }; continue }
                     let url = spec.destinations[d].appendingPathComponent(file.path)
@@ -506,10 +520,11 @@ public final class CopyEngine {
             for (d, n) in counts.get { verifiedCount[d] = n }
             for (d, list) in readErrors.get { for f in list { fail(d, f) } }
 
+            applyGate()
             // MARK: heal
             let toHeal = mismatches.get
             if !toHeal.isEmpty { onEvent(.phase(.healing)) }
-            for (d, items) in toHeal.sorted(by: { $0.key < $1.key }) {
+            for (d, items) in toHeal.sorted(by: { $0.key < $1.key }) where !deadDest[d] {
                 for item in items {
                     let path = item.path
                     guard let file = scan.files.first(where: { $0.path == path }) else { continue }
@@ -568,6 +583,7 @@ public final class CopyEngine {
         // a sealed copy stays under its name whatever the source or a read error says now (the same job run
         // again after a seal). Set aside, the next Start would truncate it and the sealed bytes would be gone.
         for (d, dest) in spec.destinations.enumerated() {
+            if gate?(d) != nil { continue }   // a destination the gate closed is not touched
             var setAside = Set<String>()
             for f in failures[d] where [.mismatch, .io, .sourceChanged].contains(f.kind) && written[d].contains(f.path) && !setAside.contains(f.path) {
                 if destRecords[d][f.path] != nil && !fresh[d].contains(f.path) { continue }
@@ -584,6 +600,7 @@ public final class CopyEngine {
         }
 
         // MARK: seal
+        applyGate()
         onEvent(.phase(.sealing))
         var results: [DestinationResult] = []
         for (d, dest) in spec.destinations.enumerated() {
@@ -665,6 +682,7 @@ public final class CopyEngine {
         var fds: [Int: Int32] = [:]
         let destError = Locked([Int: String]())
         for d in writeTo {
+            if let why = hooks.destinationGate?(d) { onDestFailure(d, .io, why); continue }
             do { fds[d] = try FileIO.openWrite(partial[d]!.path, truncateTo: resumeAt) }
             catch { onDestFailure(d, .io, "cannot create the file: \(error)") }
         }
@@ -724,6 +742,9 @@ public final class CopyEngine {
             let g = DispatchGroup()
             hasher.updateInOrder(chunk, group: g)
             let at = offset
+            if let gate = hooks.destinationGate {
+                for d in fds.keys where destError.get[d] == nil { if let why = gate(d) { destError.with { $0[d] = why } } }
+            }
             let live = fds.filter { destError.get[$0.key] == nil }
             for (d, fd) in live {
                 ioQ[d]!.async(group: g) {

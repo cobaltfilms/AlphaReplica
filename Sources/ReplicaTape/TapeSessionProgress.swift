@@ -61,6 +61,12 @@ public struct TapeSessionProgress: Sendable, Equatable {
     /// True once the batch is written and being read back.
     public var isReadingBack: Bool { current.map { readingBack.contains($0) } ?? false }
 
+    /// One item's bytes written and read back so far (its lane in the TAPE workspace).
+    public func writtenBytes(of item: String) -> UInt64 { written[item] ?? 0 }
+    public func verifiedBytes(of item: String) -> UInt64 { verified[item] ?? 0 }
+    /// The item's read-back has begun.
+    public func isReadingBack(_ item: String) -> Bool { readingBack.contains(item) }
+
     public var bytesWritten: UInt64 { min(written.values.reduce(0, +), plannedBytes) }
     public var bytesVerified: UInt64 { min(verified.values.reduce(0, +), plannedBytes) }
 

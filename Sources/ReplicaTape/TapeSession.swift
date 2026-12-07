@@ -45,8 +45,8 @@ public final class TapeSession {
     let driver: TapeDriver
     let catalog: TapeCatalog
     let journal: Journal?
-    public private(set) var engine: CopyEngine?
-    private var cancelled = false
+    public internal(set) var engine: CopyEngine?
+    var cancelled = false
     /// Keep the Mac out of its idle power state while writing (see `FullSpeedHold`).
     public var holdFullSpeed = true
     /// A mount check that fails is tried this many times, this far apart, before the session stops:
@@ -300,6 +300,7 @@ public final class TapeSession {
         }
 
         // Unmounting writes LTFS's last index: a failure is the operator's to know.
+        onEvent(.status("Unmounting \(tape): LTFS writes its index"))
         unmounted = true
         do { try driver.unmount(drive: drive) }
         catch { result.warnings.append("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out, or LTFS's last index is not on it.") }

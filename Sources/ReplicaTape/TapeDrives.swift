@@ -181,6 +181,10 @@ public final class TapeDriveScheduler {
         update(id) { $0.holds = holds; $0.seen = date; $0.lookSoon = false; $0.problem = nil }
     }
     public func heldByOther(_ id: String, _ holder: DriveHolder?) { update(id) { $0.heldBy = holder } }
+    /// A look the app made itself failed (not an empty drive): tried again every `failedEvery`.
+    public func lookFailed(_ id: String, _ why: String, at date: Date = Date()) {
+        update(id) { $0.holds = .unknown; $0.seen = date; $0.problem = why; $0.lookSoon = false }
+    }
     /// Look again at the next chance: Check pressed, the planner's `recheck`, an eject by AlphaReplica.
     public func lookSoon(_ id: String) { update(id) { $0.lookSoon = true } }
 
