@@ -12,6 +12,7 @@ Read `SPEC.md` (product, decisions, milestones) and `README.md` (layout, command
 
 ```bash
 scripts/fetch-rclone.sh --native        # pinned rclone into build/rclone (cloud tests, swift run)
+scripts/build-ltfs.sh                   # AlphaReplica's own LTFS + ICU into build/ltfs (make-app.sh ships it)
 swift build
 swift test                              # run serially; media tests need ffmpeg, cloud tests rclone
 .build/debug/AlphaReplica --selftest    # drives the real app model end to end

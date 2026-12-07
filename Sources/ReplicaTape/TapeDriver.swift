@@ -136,24 +136,37 @@ public final class FolderTapeDriver: TapeDriver {
 
 // MARK: - LTFS (IBM / HPE / Quantum drives through the LTFS reference implementation)
 
-/// Drives real LTO through the installed LTFS command-line tools (`ltfs`, `mkltfs`) and macFUSE.
+/// Drives real LTO through the LTFS command-line tools (`ltfs`, `mkltfs`) and macFUSE.
 ///
-/// On the archive Mac (checked 2026-12-01): Hedge Canister installs its own LTFS 2.4.8.2 in
-/// `/usr/local/canister/bin` and mounts a tape with
+/// AlphaReplica ships its own LTFS (`scripts/build-ltfs.sh`: the open-source reference
+/// implementation, the same code Canister ships, built with its ICU) in
+/// `AlphaReplica.app/Contents/Helpers/LTFS`, and uses it first. It writes that LTFS's configuration
+/// itself (`ltfs.conf` in Application Support/AlphaReplica/LTFS, with the plugins' real path) and
+/// passes it to every call. Only macFUSE must be installed. Without its own LTFS (a build without
+/// it, an Intel Mac for now) it falls back to an installed one: Canister's 2.4.8.2 in
+/// `/usr/local/canister/bin`, a vendor's in /Library/Frameworks/LTFS.framework, Homebrew's.
+///
+/// Canister mounts a tape with
 /// `ltfs <~/Library/Application Support/Canister/.MountIndexData/<id>> -o devname=0 -o volname=<TAPE>
-///  -o sync_type=time@5 -o daemon_timeout=600 -f` (AlphaReplica writes the index less often, see `indexMinutes`); an older LTFS 2.4.6 sits in /Library/Frameworks/LTFS.framework.
-/// AlphaReplica prefers Canister's LTFS, mounts under its own Application Support folder (never
+///  -o sync_type=time@5 -o daemon_timeout=600 -f` (AlphaReplica writes the index less often, see `indexMinutes`).
+/// AlphaReplica mounts under its own Application Support folder (never
 /// /Volumes, which only root may write) and never touches a drive another program has mounted.
 /// Like Canister it runs `ltfs -f` and keeps it running for as long as the tape is mounted; ltfs's
 /// messages go to ~/Library/Logs/AlphaReplica/ltfs-drive<n>.log (a pipe nobody reads fills up at
 /// 16 KB and blocks ltfs mid-mount, as happened on the archive Mac on 2026-12-04; a pipe closed by a
 /// quitting app would kill ltfs with SIGPIPE in the middle of a write).
-/// Mounting read-only, unmounting, a blank tape and an empty drive were checked on the archive Mac on
-/// 2026-12-04 (two LTO-8 drives); **formatting and writing have not yet been run against a physical drive.**
+/// Mounting, formatting, writing and reading back were checked on the archive Mac's two LTO-8
+/// drives from 2026-12-04 with Canister's LTFS.
 public final class LTFSDriver: TapeDriver {
     public let name = "LTFS"
     public let ltfs: URL?
     public let mkltfs: URL?
+    /// The configuration file passed to every call: set for AlphaReplica's own LTFS, which has no
+    /// usable built-in path; nil for an installed LTFS, which finds its own.
+    public let config: URL?
+
+    /// The LTFS release `scripts/build-ltfs.sh` builds (its `ltfs -V` says "2.4.9.0 (Prelim)": upstream's VERSION file).
+    public static let ownVersion = "2.4.9.1"
 
     static let searchPaths = ["/usr/local/canister/bin",
                               "/Library/Frameworks/LTFS.framework/Versions/Current/usr/bin",
@@ -175,11 +188,19 @@ public final class LTFSDriver: TapeDriver {
     let logs: URL
 
     /// For tests: explicit tools and folders.
-    init(ltfs: URL?, mkltfs: URL?, mounts: URL, logs: URL) {
-        self.ltfs = ltfs; self.mkltfs = mkltfs; self.mounts = mounts; self.logs = logs
+    init(ltfs: URL?, mkltfs: URL?, config: URL? = nil, mounts: URL, logs: URL) {
+        self.ltfs = ltfs; self.mkltfs = mkltfs; self.config = config; self.mounts = mounts; self.logs = logs
     }
 
     public init() {
+        mounts = Self.mountRoot
+        logs = Self.logFolder
+        if let own = Self.ownLTFS(), let conf = try? Self.writeConfig(plugins: own.appendingPathComponent("lib/ltfs"), folder: Self.configFolder) {
+            ltfs = own.appendingPathComponent("bin/ltfs")
+            mkltfs = own.appendingPathComponent("bin/mkltfs")
+            config = conf
+            return
+        }
         // Fixed folders only, never $PATH: the tool that formats and mounts tapes must not depend on the environment.
         func find(_ tool: String) -> URL? {
             for dir in Self.searchPaths {
@@ -190,8 +211,82 @@ public final class LTFSDriver: TapeDriver {
         }
         ltfs = find("ltfs")
         mkltfs = find("mkltfs")
-        mounts = Self.mountRoot
-        logs = Self.logFolder
+        config = nil
+    }
+
+    // MARK: AlphaReplica's own LTFS
+
+    /// The folder holding AlphaReplica's own LTFS (`bin/`, `lib/`), in this order:
+    /// `$ALPHAREPLICA_LTFS`; inside the app (`Contents/Helpers/LTFS`, next to `Contents/MacOS`);
+    /// the repository's `build/ltfs` (`scripts/build-ltfs.sh`, for `swift run`).
+    public static func ownLTFS(environment env: [String: String] = ProcessInfo.processInfo.environment,
+                               executableURL: URL? = Bundle.main.executableURL) -> URL? {
+        func ok(_ root: URL) -> Bool {
+            FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("bin/ltfs").path)
+                && FileManager.default.fileExists(atPath: root.appendingPathComponent("lib/ltfs/libtape-iokit.so").path)
+        }
+        if let p = env["ALPHAREPLICA_LTFS"], !p.isEmpty {
+            let u = URL(fileURLWithPath: p, isDirectory: true)
+            return ok(u) ? u : nil                                    // asked for this one: never another
+        }
+        guard let exe = executableURL?.resolvingSymlinksInPath() else { return nil }
+        let dir = exe.deletingLastPathComponent()
+        var candidates = [dir.deletingLastPathComponent().appendingPathComponent("Helpers/LTFS", isDirectory: true)]
+        // .build/<config>/AlphaReplica → <repo>/build/ltfs
+        var up = dir
+        for _ in 0..<4 {
+            up = up.deletingLastPathComponent()
+            candidates.append(up.appendingPathComponent("build/ltfs", isDirectory: true))
+        }
+        return candidates.first(where: ok)
+    }
+
+    /// Where AlphaReplica keeps its LTFS's configuration.
+    public static var configFolder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AlphaReplica/LTFS", isDirectory: true)
+    }
+
+    /// LTFS's own `ltfs.conf`, pointing at `plugins` (the reference file with its paths filled in, a
+    /// test keeps the two in step). LTFS reads a plugin's path to the end of its line, so spaces are
+    /// fine there; it stops an `include` at the first space, and "Application Support" has one, so the
+    /// reference file's `include ltfs.conf.local` is left out (it only adds options of your own).
+    static func configText(plugins: String) -> String {
+        """
+        # Written by AlphaReplica for the LTFS it ships; rewritten when the app moves.
+        plugin tape iokit \(plugins)/libtape-iokit.so
+        plugin tape file \(plugins)/libtape-file.so
+        plugin tape itdtimg \(plugins)/libtape-itdtimg.so
+        plugin iosched unified \(plugins)/libiosched-unified.so
+        plugin iosched fcfs \(plugins)/libiosched-fcfs.so
+        plugin kmi flatfile \(plugins)/libkmi-flatfile.so
+        plugin kmi simple \(plugins)/libkmi-simple.so
+        default tape iokit
+        default iosched unified
+        default kmi none
+
+        """
+    }
+
+    /// Writes `folder/ltfs.conf` when it differs.
+    static func writeConfig(plugins: URL, folder: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let conf = folder.appendingPathComponent("ltfs.conf")
+        let text = configText(plugins: plugins.path)
+        if (try? String(contentsOf: conf, encoding: .utf8)) != text {
+            try Data(text.utf8).write(to: conf, options: .atomic)
+        }
+        return conf
+    }
+
+    /// `ltfs` arguments with the configuration, when there is one.
+    func ltfsArguments(_ args: [String]) -> [String] {
+        args + (config.map { ["-o", "config_file=\($0.path)"] } ?? [])
+    }
+
+    /// `mkltfs` arguments with the configuration first, when there is one.
+    func mkltfsArguments(_ args: [String]) -> [String] {
+        (config.map { ["--config=\($0.path)"] } ?? []) + args
     }
 
     public static var macFUSEVersion: String? {
@@ -202,8 +297,9 @@ public final class LTFSDriver: TapeDriver {
     }
     public static var macFUSEInstalled: Bool { macFUSEVersion != nil }
 
-    /// "2.4.8.2" from `ltfs -V`.
+    /// "2.4.8.2" from `ltfs -V`; for AlphaReplica's own, the release it was built from.
     public var version: String? {
+        if config != nil { return Self.ownVersion }
         guard let ltfs, let out = try? run(ltfs, ["-V"], timeout: 15) else { return nil }
         return out.range(of: #"LTFS version ([0-9.]+[0-9])"#, options: .regularExpression)
             .map { String(out[$0]).replacingOccurrences(of: "LTFS version ", with: "") }
@@ -226,7 +322,7 @@ public final class LTFSDriver: TapeDriver {
             guard let sp = line.firstIndex(of: " "), let pid = Int32(line[..<sp]) else { continue }
             let cmd = String(line[line.index(after: sp)...])
             guard cmd.contains("/ltfs "), cmd.contains("devname=\(drive) ") || cmd.hasSuffix("devname=\(drive)") else { continue }
-            // AlphaReplica runs Canister's own ltfs binary: tell them apart by the mount point.
+            // AlphaReplica may run Canister's ltfs binary: tell them apart by the mount point.
             let owner = cmd.contains("AlphaReplica/Mounts/") ? "AlphaReplica" : cmd.contains("/canister/") ? "Canister" : "another program"
             let tape = cmd.range(of: #"volname=[^ ]+"#, options: .regularExpression).map { String(cmd[$0].dropFirst(8)) }
             let afterTool = cmd.components(separatedBy: "/ltfs ").dropFirst().first ?? ""
@@ -240,12 +336,11 @@ public final class LTFSDriver: TapeDriver {
         var c: [PreflightCheck] = []
         if let ltfs {
             let v = version
-            let isCanister = ltfs.path.hasPrefix("/usr/local/canister/")
-            c.append(PreflightCheck(title: "LTFS \(v ?? "")", state: .ok,
-                                    detail: ltfs.path + (isCanister ? " (installed by Canister)" : "")))
+            let origin = config != nil ? " (AlphaReplica's own)" : ltfs.path.hasPrefix("/usr/local/canister/") ? " (installed by Canister)" : ""
+            c.append(PreflightCheck(title: "LTFS \(v ?? "")", state: .ok, detail: ltfs.path + origin))
         } else {
             c.append(PreflightCheck(title: "LTFS", state: .failed,
-                                    detail: "Not installed. Canister's installer provides it (LTFS 2.4.8.2), or the LTFS from your drive's vendor."))
+                                    detail: "Not found. AlphaReplica ships its own LTFS for Apple-silicon Macs; on this Mac, install the LTFS from your drive's vendor (or Canister's)."))
         }
         c.append(PreflightCheck(title: "mkltfs", state: mkltfs == nil ? .warning : .ok, detail: mkltfs?.path ?? "Needed only to format new tapes."))
         c.append(PreflightCheck(title: "macFUSE \(Self.macFUSEVersion ?? "")", state: Self.macFUSEInstalled ? .ok : .failed,
@@ -302,7 +397,7 @@ public final class LTFSDriver: TapeDriver {
     /// `ltfs -o device_list` prints one line per drive: "Device Name = 0, Vender ID = IBM, Product ID = ULTRIUM-HH8, Serial Number = …".
     /// LTFS 2.4.8 exits with 1 even when it lists drives (archive Mac, 2026-12-04): the lines decide.
     public func drives() throws -> [TapeDrive] {
-        Self.parseDeviceList(try run(ltfs, ["-o", "device_list"], timeout: 60, anyStatus: true))
+        Self.parseDeviceList(try run(ltfs, ltfsArguments(["-o", "device_list"]), timeout: 60, anyStatus: true))
     }
 
     static func parseDeviceList(_ text: String) -> [TapeDrive] {
@@ -382,8 +477,8 @@ public final class LTFSDriver: TapeDriver {
         if let why = format.problems.first { throw TapeError(why) }
         try refuseIfBusy(drive)
         try unmount(drive: drive)
-        guard mkltfs != nil else { throw TapeError("mkltfs is not installed on this Mac (Canister's installer provides it).") }
-        try run(mkltfs, format.mkltfsArguments(drive: drive), timeout: 3600)
+        guard mkltfs != nil else { throw TapeError("mkltfs is not installed on this Mac.") }
+        try run(mkltfs, mkltfsArguments(format.mkltfsArguments(drive: drive)), timeout: 3600)
     }
 
     public func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
@@ -409,7 +504,7 @@ public final class LTFSDriver: TapeDriver {
 
         let p = Process()
         p.executableURL = ltfs
-        p.arguments = Self.mountArguments(mountPoint: mp.path, drive: drive, readOnly: readOnly)
+        p.arguments = ltfsArguments(Self.mountArguments(mountPoint: mp.path, drive: drive, readOnly: readOnly))
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = fh
         p.standardError = fh

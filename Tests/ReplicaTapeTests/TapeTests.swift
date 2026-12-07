@@ -325,6 +325,87 @@ final class LegacyAndCanisterTests: XCTestCase {
         let drv = LTFSDriver(ltfs: tool, mkltfs: nil, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
         XCTAssertEqual(try drv.drives().map(\.serial), ["10WT000001"])
     }
+
+    // MARK: AlphaReplica's own LTFS
+
+    static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+
+    func testOwnLTFSConfigMatchesTheReferenceFile() throws {
+        let template = Self.repo.appendingPathComponent("build/ltfs/etc/ltfs.conf.template")
+        guard let ref = try? String(contentsOf: template, encoding: .utf8) else {
+            throw XCTSkip("scripts/build-ltfs.sh has not been run")
+        }
+        func lines(_ s: String) -> [String] {
+            s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("include ") }   // left out on purpose
+        }
+        XCTAssertEqual(lines(LTFSDriver.configText(plugins: "@LIB@")), lines(ref),
+                       "LTFS's ltfs.conf changed: update LTFSDriver.configText")
+    }
+
+    func testOwnVersionIsTheOneTheScriptBuilds() throws {
+        let script = try String(contentsOf: Self.repo.appendingPathComponent("scripts/build-ltfs.sh"), encoding: .utf8)
+        XCTAssertTrue(script.contains("\nVERSION=\(LTFSDriver.ownVersion)\n"))
+        if let built = try? String(contentsOf: Self.repo.appendingPathComponent("build/ltfs/VERSION"), encoding: .utf8) {
+            XCTAssertEqual(built.trimmingCharacters(in: .whitespacesAndNewlines), LTFSDriver.ownVersion, "build/ltfs is stale: run scripts/build-ltfs.sh")
+        }
+    }
+
+    func testOwnLTFSIsFoundInsideTheAppOrWhereAsked() throws {
+        let d = try tempDir()
+        let fm = FileManager.default
+        func install(_ root: URL) throws {
+            try fm.createDirectory(at: root.appendingPathComponent("bin"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: root.appendingPathComponent("lib/ltfs"), withIntermediateDirectories: true)
+            fm.createFile(atPath: root.appendingPathComponent("bin/ltfs").path, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: 0o755])
+            fm.createFile(atPath: root.appendingPathComponent("lib/ltfs/libtape-iokit.so").path, contents: Data())
+        }
+        let app = d.appendingPathComponent("Some Folder/AlphaReplica.app/Contents")
+        try fm.createDirectory(at: app.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
+        let exe = app.appendingPathComponent("MacOS/replica")
+        XCTAssertNil(LTFSDriver.ownLTFS(environment: [:], executableURL: exe))
+        try install(app.appendingPathComponent("Helpers/LTFS"))
+        XCTAssertEqual(LTFSDriver.ownLTFS(environment: [:], executableURL: exe)?.standardizedFileURL.path,
+                       app.appendingPathComponent("Helpers/LTFS").standardizedFileURL.path)
+        // Asked for another one: that one or none, never the app's.
+        let other = d.appendingPathComponent("other")
+        XCTAssertNil(LTFSDriver.ownLTFS(environment: ["ALPHAREPLICA_LTFS": other.path], executableURL: exe))
+        try install(other)
+        XCTAssertEqual(LTFSDriver.ownLTFS(environment: ["ALPHAREPLICA_LTFS": other.path], executableURL: exe)?.path, other.path)
+    }
+
+    func testOwnConfigFollowsTheApp() throws {
+        let d = try tempDir().appendingPathComponent("Application Support/AlphaReplica/LTFS")
+        let conf = try LTFSDriver.writeConfig(plugins: URL(fileURLWithPath: "/Applications/AlphaReplica.app/Contents/Helpers/LTFS/lib/ltfs"), folder: d)
+        var text = try String(contentsOf: conf, encoding: .utf8)
+        XCTAssertTrue(text.contains("plugin tape iokit /Applications/AlphaReplica.app/Contents/Helpers/LTFS/lib/ltfs/libtape-iokit.so\n"))
+        // LTFS cuts an include at the first space (archive Mac, 2026-12-07): none in a file under Application Support.
+        XCTAssertFalse(text.contains("include"))
+        _ = try LTFSDriver.writeConfig(plugins: URL(fileURLWithPath: "/Volumes/Other Disk/AlphaReplica.app/Contents/Helpers/LTFS/lib/ltfs"), folder: d)
+        text = try String(contentsOf: conf, encoding: .utf8)
+        XCTAssertTrue(text.contains("plugin tape iokit /Volumes/Other Disk/AlphaReplica.app/Contents/Helpers/LTFS/lib/ltfs/libtape-iokit.so\n"))
+        XCTAssertFalse(text.contains("/Applications/"))
+    }
+
+    func testOwnLTFSGetsItsConfigurationOnEveryCall() throws {
+        let d = try tempDir()
+        let record = d.appendingPathComponent("args")
+        let tool = d.appendingPathComponent("tool")
+        try "#!/bin/sh\necho \"$(basename \"$0\")\" >> '\(record.path)'\nfor a in \"$@\"; do echo \"$a\" >> '\(record.path)'; done\nexit 1\n"
+            .write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let conf = d.appendingPathComponent("Application Support/ltfs.conf")
+        let drv = LTFSDriver(ltfs: tool, mkltfs: tool, config: conf, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        _ = try drv.drives()
+        XCTAssertEqual(try String(contentsOf: record, encoding: .utf8).split(separator: "\n").dropFirst(),
+                       ["-o", "device_list", "-o", "config_file=\(conf.path)"])
+        try FileManager.default.removeItem(at: record)
+        XCTAssertThrowsError(try drv.format(drive: "1", TapeFormat(name: "TEST_01", serial: "261207")))   // the fake fails
+        XCTAssertEqual(try String(contentsOf: record, encoding: .utf8).split(separator: "\n").dropFirst().first, "--config=\(conf.path)")
+        XCTAssertEqual(drv.version, LTFSDriver.ownVersion)
+        XCTAssertEqual(drv.preflight().first?.detail, tool.path + " (AlphaReplica's own)")
+        XCTAssertEqual(LTFSDriver.mountArguments(mountPoint: "/m", drive: "0", readOnly: true).last, "-f")
+    }
 }
 
 final class TapeSessionTests: XCTestCase {

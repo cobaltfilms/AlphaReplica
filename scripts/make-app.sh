@@ -6,6 +6,13 @@
 # Contents/MacOS/rclone with its licence in Contents/Resources/ThirdParty/. It adds about 90 MB per
 # architecture. It is a separate program, never linked.
 #
+# LTFS (BSD, IBM's reference implementation, the file system tapes are mounted with) is built by
+# scripts/build-ltfs.sh from pinned, checked sources, with its own ICU, and shipped in
+# Contents/Helpers/LTFS (bin/, lib/), its licences in Contents/Resources/ThirdParty/. Apple silicon
+# only for now: on an Intel Mac AlphaReplica falls back to an installed LTFS. Its tools load
+# macFUSE's libfuse (signed by macFUSE's team), so they alone get disable-library-validation, as
+# Canister's do. It needs macFUSE's headers to build (see build-ltfs.sh).
+#
 # Signing
 #   With a "Developer ID Application" identity in the keychain, every Mach-O is signed
 #   inside-out (the `replica` CLI first, then the app) with the hardened runtime and a
@@ -37,6 +44,10 @@ ARCHS=(--arch arm64 --arch x86_64)
 RCLONE_ARGS=()
 [[ "${1:-}" == "--native" ]] && ARCHS=() && RCLONE_ARGS=(--native)
 scripts/fetch-rclone.sh ${RCLONE_ARGS[@]+"${RCLONE_ARGS[@]}"}
+LTFS_VERSION=$(sed -n 's/^VERSION=//p' scripts/build-ltfs.sh)
+if [[ "$(cat build/ltfs/VERSION 2>/dev/null)" != "$LTFS_VERSION" || ! -x build/ltfs/bin/ltfs ]]; then
+    scripts/build-ltfs.sh
+fi
 swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --product AlphaReplica
 swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --product replica
 BIN=$(swift build -c release ${ARCHS[@]+"${ARCHS[@]}"} --show-bin-path)
@@ -47,6 +58,9 @@ cp "$BIN/replica" "$APP/Contents/MacOS/replica"
 cp build/rclone/rclone "$APP/Contents/MacOS/rclone"
 mkdir -p "$APP/Contents/Resources/ThirdParty"
 cp Resources/ThirdParty/rclone-COPYING.txt "$APP/Contents/Resources/ThirdParty/rclone-COPYING.txt"
+mkdir -p "$APP/Contents/Helpers/LTFS"
+cp -R build/ltfs/bin build/ltfs/lib "$APP/Contents/Helpers/LTFS/"
+for l in ltfs uthash icu; do cp "build/ltfs/LICENSE-$l.txt" "$APP/Contents/Resources/ThirdParty/$l-LICENSE.txt"; done
 cp Resources/AlphaReplica.icns "$APP/Contents/Resources/AlphaReplica.icns"
 # The Blackmagic RAW plugin's source (MIT): RAW tools builds it on the user's Mac against Blackmagic's SDK.
 mkdir -p "$APP/Contents/Resources/Plugins/braw"
@@ -113,11 +127,26 @@ WARN
     SIGN=(codesign --force --sign - --options runtime)
 fi
 # Inside-out: the helper executables first, then the bundle (which signs the main executable).
+LTFS_ENT=build/ltfs.entitlements
+cat > "$LTFS_ENT" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- ltfs, mkltfs and ltfsck load macFUSE's libfuse, which another team signs. -->
+  <key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict></plist>
+ENT
+for f in "$APP"/Contents/Helpers/LTFS/lib/*.dylib "$APP"/Contents/Helpers/LTFS/lib/ltfs/*.so; do "${SIGN[@]}" "$f"; done
+for f in "$APP"/Contents/Helpers/LTFS/bin/*; do "${SIGN[@]}" --entitlements "$LTFS_ENT" "$f"; done
 "${SIGN[@]}" "$APP/Contents/MacOS/rclone"
 "${SIGN[@]}" "$APP/Contents/MacOS/replica"
 "${SIGN[@]}" "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 "$APP/Contents/MacOS/rclone" version >/dev/null || { echo "✗ the signed rclone does not run" >&2; exit 1; }
+# LTFS itself runs only where macFUSE is installed: here, check that it starts and finds its libraries.
+if [[ -f /usr/local/lib/libfuse.2.dylib ]]; then
+    "$APP/Contents/Helpers/LTFS/bin/ltfs" -V 2>&1 | grep -q "LTFS version" || { echo "✗ the signed ltfs does not run" >&2; exit 1; }
+fi
 codesign -dv "$APP" 2>&1 | grep -E "^(Authority|TeamIdentifier|Timestamp|CodeDirectory)" || true
 
 # ---- Notarizing (opt-in) ----------------------------------------------------

@@ -256,9 +256,19 @@ Source: ARRI's *ARRIRAW HDE Transcoder Quick Guide 1.6.4*.
   exactly this kind of batch or job use.
 
 ### 3.6 LTO — replaces Canister
-**Phase A: use the LTFS that is already installed.** The archive Mac already has Canister's
-cross-vendor LTFS 2.4.8.2 and macFUSE, so there are no new kexts.
-- AlphaReplica drives `ltfs`, `mkltfs` and `ltfsck` and writes through the mount point.
+**Phase A: the LTFS reference implementation, through macFUSE.** AlphaReplica drives `ltfs`,
+`mkltfs` and `ltfsck` and writes through the mount point.
+- **AlphaReplica ships its own LTFS** (2026-12-07, so that Canister can go): IBM's open-source
+  reference implementation (BSD-3, the code Canister ships too), 2.4.9.1, built by
+  `scripts/build-ltfs.sh` from pinned sources checked by SHA-256, with its own ICU 79.1 (PGP-checked),
+  for macOS 14+, in `Contents/Helpers/LTFS`. Two upstream bugs are patched in the script: the macOS
+  plugin's install ignores DESTDIR, and `arch_open` creates write-only files (open PR ltfs#612).
+  AlphaReplica writes its configuration (Application Support/AlphaReplica/LTFS/ltfs.conf, the
+  plugins' real path) and passes it to every call. Only macFUSE remains to install. It falls back
+  to an installed LTFS (Canister's 2.4.8.2, a vendor's) when its own is missing: Intel Macs for now
+  (the build is Apple silicon only). Checked on the archive Mac: a file-backed tape formatted,
+  written, remounted and compared, then read by Canister's LTFS; both LTO-8 drives listed and their
+  tapes named; a write session on the scratch tape (see Speed).
 - **Preflight panel:** drive visible (SAS/Thunderbolt), LTFS present, macFUSE present,
   firmware. Green/orange/red with fixes.
 - **Format:** name = physical label, following Cobalt's rule (`ARCLTO8_117`, numbers
@@ -330,7 +340,7 @@ does, without depending on Hedge's services:
   no LTFS mount or Canister is running, and the operator typed the drive model. The update is never
   killed half-way. **Not yet run on hardware** (both of the archive Mac's drives are already at the latest firmware).
 - **Software**: macFUSE (installed, loaded, waiting for approval), LTFS installations and
-  versions (Canister's 2.4.8.2 in `/usr/local/canister/bin`, the older 2.4.6.1 framework), ITDT;
+  versions (AlphaReplica's own, Canister's 2.4.8.2 in `/usr/local/canister/bin`, the older 2.4.6.1 framework), ITDT;
   latest macFUSE and open-source LTFS releases from their GitHub projects. Installing macFUSE
   needs the operator (kernel extension approval, Reduced Security on Apple silicon, restart):
   AlphaReplica links the signed release and reports the state; it does not script the approval.

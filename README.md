@@ -48,11 +48,12 @@ copy certificate and a picture report. GPL-3.0.
 
 ```bash
 scripts/fetch-rclone.sh --native  # rclone at the pinned version, checked (cloud tests and `swift run` use it)
+scripts/build-ltfs.sh           # AlphaReplica's own LTFS + ICU from pinned, checked sources → build/ltfs
 swift build
 swift test                      # run serially; media tests need ffmpeg, cloud tests rclone
 scripts/interop-ascmhl.sh       # cross-check with the ASC reference tool (needs uv)
 swift run AlphaReplica          # the app (or scripts/make-app.sh → build/AlphaReplica.app)
-scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning; ships rclone
+scripts/make-app.sh             # signed with your Developer ID (hardened runtime) or ad hoc, with a warning; ships rclone and LTFS
 NOTARIZE=1 scripts/make-app.sh  # notarize, staple, zip + SHA-256
 scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (local; --publish to publish)
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
@@ -62,7 +63,10 @@ scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (loca
 
 Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2). rclone 1.76.0 (MIT) is
 shipped inside the app as a separate program, fetched and checked by `scripts/fetch-rclone.sh`;
-its licence is in `Resources/ThirdParty/`.
+its licence is in `Resources/ThirdParty/`. LTFS 2.4.9.1 (BSD-3, IBM's reference implementation)
+and ICU 79.1 (Unicode licence) are built by `scripts/build-ltfs.sh` (needs Homebrew's autoconf,
+automake, libtool and pkgconf, and macFUSE's headers) and shipped in `Contents/Helpers/LTFS`, Apple
+silicon only for now; tapes need macFUSE installed.
 
 ## CLI
 
