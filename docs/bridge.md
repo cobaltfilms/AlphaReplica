@@ -138,6 +138,49 @@ Four routes, all under `{base}/api/replica/`:
 | `GET jobs/{id}/files` | AlphaReplica | the file list of a large restore, in pages |
 | `POST jobs/{id}/result` | AlphaReplica | what was done, per tape or per file |
 
+### The calls in detail
+
+Settled 2026-12-07 with Cockpit's implementation of version 2 (each rule says what a planner
+may also accept, so both sides stay compatible).
+
+- **Claim** — `POST jobs/{id}/claim` with
+  `{ "claim": "<claim id>", "agent": { "id": "…", "name": "…", "version": "…" } }`.
+  The claim id is chosen by AlphaReplica, 1 to 64 characters among `A–Z a–z 0–9 - _` (it sends a
+  UUID) and kept for the life of the job, across restarts. AlphaReplica always sends `agent`; a
+  planner accepts a claim without it. The answer is the whole job (§ 5 to § 7b) with
+  `"claim"` and `"leaseSeconds"`; a planner that leaves `leaseSeconds` out of it lets AlphaReplica
+  use the last `sync` answer's (AlphaReplica always syncs before it claims), else 120.
+- **The claim on `GET jobs/{id}/files`** — AlphaReplica sends it in the header
+  `X-Replica-Claim: <claim id>`; a planner may also accept `?claim=`. A planner answers 409 when the
+  claim named is not the one holding the job, and may serve a call that names none as long as the
+  job is held. A job not held (still queued) is answered 409, a cancelled or closed one 410.
+  AlphaReplica asks for pages only once it holds the job.
+- **`seq`** — one counter per job on AlphaReplica's side, raised for every new state sent by `sync`
+  and for every result, so a result's `seq` is always above the states before it. A planner may
+  keep the last `seq` of states and of results apart (Cockpit does): each channel only ever moves
+  forward. A state or result with a `seq` older than the last one received **renews the lease** of
+  its job (it proves the claim is alive) **and changes nothing else**.
+- **`final`** — a write sends a result when each tape's part is over (`"final": false`) and at the
+  end (`true`). A restore, an index and an eject send only their final result (their progress
+  goes by `sync`); a planner treats a result without `final` as final, and may still accept
+  `"final": false` from them as progress. In a result that is not final, the top-level `failed` is
+  empty and means nothing yet: an item not sealed on one tape may still be sealed on another before
+  the end. Only the final result's `failed` counts.
+- **`stop`** — `cancelled` for a job cancelled at the planner (§ 9). A job closed there for
+  another reason (a person closed a silent job, the planner lost it) is listed `unknown`;
+  `not_yours` when another claim holds it. For every reason AlphaReplica stops the job if it runs
+  (as § 9 says for a cancellation), drops it, and still sends its final result once, which the
+  planner may answer 410 and keep in its log.
+- **`recheck`** — one counter per agent, sent in that agent's `sync` answer. When somebody says
+  "the tape is in" without saying where, the planner may raise it on every agent.
+- **Text over its limit** (§ 11) — free text (`name`, `author`, `message`, `notes`, a file's
+  `message`) is cut to its limit by whoever receives it, never refused. Identifiers, paths and tape
+  names over their limit are not cut: a job carrying one is `refused` (`invalid`), a body carrying
+  one is answered 400.
+- **Job ids** — unique for ever at a planner within version 2. A planner may give a version 2 job
+  the id the same work had as a version 1 composition (Cockpit uses its batch id for both):
+  AlphaReplica keeps the two versions' ids apart.
+
 ## 3. Jobs
 
 A job is one thing to do with tapes. The planner creates it; it never changes afterwards (to
@@ -154,6 +197,7 @@ change it: cancel it and create another).
 - `id`: 1 to 64 characters among `A–Z a–z 0–9 - _`, unique for ever at that planner.
 - `kind`: `write` (§ 5), `restore` (§ 6), `eject` (§ 7) or `index` (§ 7b). A kind AlphaReplica
   does not know is never claimed.
+- `author` and `created` come with every job, whatever its kind.
 - `name`, `author`: shown to the operator, as plain text.
 - `expires` (optional date): the planner drops the job from the queue after it, and AlphaReplica
   does not start it past it.
@@ -333,6 +377,11 @@ The answer:
   "eject": false }
 ```
 
+A planner that does not plan tapes itself sends `"mode": "single", "tapes": [], "formatBlank": false,
+"eject": false` (Cockpit's batches today): AlphaReplica then fills the tape in the drive and asks
+for new ones as its TAPE pane does, and such a job always waits for the operator's click (§ 3:
+automatic start needs every tape named).
+
 Items are what version 1 called a composition's items, with the same rules:
 
 - `name` is unique in the job; results name items by it.
@@ -455,6 +504,15 @@ The planner then reads the new catalogue from the export (§ 1) as usual.
   `GET {base}/api/replica/jobs/{id}/files` → `{ "files": [ … up to 5,000 … ], "next": "opaque" }`,
   then `…/files?after=opaque`, until `"next": null`. At most 500,000 files per job.
 - `selection` (optional) is what the user picked, for display.
+- A file whose path a request cannot carry under the rules above (a name with a control
+  character, or a `/` inside one name, as some Canister-era catalogues hold) is left out of the
+  request by the planner, which tells its user how many were left out; AlphaReplica restores the
+  rest. AlphaReplica, for its part, refuses the whole job when a listed path breaks the rules
+  (`invalid_path`).
+- A planner may refuse a restore before queueing it when the agent's last `sync` is older than
+  120 s, when it reports `"accepting": false`, or when the destination is not inside the
+  `restoreRoots` it reported (Cockpit does all three); AlphaReplica checks the destination again in
+  any case.
 - AlphaReplica restores **the files listed and nothing else**, even when the tape holds more
   under the same folder.
 
@@ -549,13 +607,17 @@ whose catalogue was lost, one that comes back from elsewhere — without writing
   "author": "Alex", "created": "2026-12-07T15:05:00Z" }
 ```
 
-- `drive` (required): a drive AlphaReplica listed. `tape` (optional): the name expected; the job is
-  refused (`other_tape`) when the tape in the drive is another one. `hash` (default false): read
+- `drive` (required): a drive AlphaReplica listed, as a string, the `id` of `sync`'s `drives`
+  (`"1"`). `tape` (optional): the name expected; the job is refused (`other_tape`) when the tape
+  in the drive is another one. Like every job it carries `author` and `created`.
+- A planner offers an index only for a drive `sync` reports `idle` with a tape that is not blank
+  (Cockpit does); AlphaReplica checks again in any case. `hash` (default false): read
   every file as well. `eject` (default false): eject the tape once indexed (LTFS's eject option, § 7).
 - AlphaReplica **claims it only when that drive is available** (§ 10: no AlphaReplica job uses it,
   no other program has it mounted); until then it stays queued. It is looked at again when it
-  starts, and refused with `code` `in_use`, `busy`, `empty`, `blank` (no LTFS volume) or
-  `other_tape` if that no longer holds.
+  starts, and refused with a `code`: `in_use` (an AlphaReplica job uses the drive), `busy`
+  (another program has it mounted), `empty`, `blank` (no LTFS volume), `other_tape` (not the
+  `tape` named), `invalid` (no such drive, or a malformed job).
 
 What AlphaReplica does:
 
@@ -573,8 +635,11 @@ What AlphaReplica does:
    The export (§ 1) is written again at once.
 5. The tape is unmounted (and ejected when `eject` is true).
 
-Progress: phases `mounting`, `indexing`, `hashing`, then the result. **Cancellable** (§ 9): the
-list, once read, is recorded even if the hashing is cancelled, with the hashes read so far.
+Progress: phases `mounting`, `indexing`, `hashing`, then the result, with the fields of § 4:
+`fraction` (the whole job), `filesDone` (files listed while `indexing`, files read while
+`hashing`), `filesTotal`, `bytesDone` / `bytesTotal` (`hashing` only), `bytesPerSecond`,
+`secondsLeft`, `currentFile`. **Cancellable** (§ 9): the list, once read, is recorded even if the
+hashing is cancelled, with the hashes read so far. Only a final result is sent.
 
 Result:
 
