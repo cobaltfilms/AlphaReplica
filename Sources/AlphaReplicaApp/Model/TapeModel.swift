@@ -169,7 +169,7 @@ final class TapeModel: ObservableObject {
     // MARK: Drive
 
     func refreshDrive() {
-        // Reading the drive ends by unmounting it: never while a session writes to it.
+        // Never while this app writes, formats or restores: the drive is in use.
         guard session == nil, busy == nil else { return }
         let d = driver, drive = settings.drive, sim = isSimulated
         if let f = d as? FolderTapeDriver { f.load(simulatedLoad, in: drive) }
@@ -198,7 +198,7 @@ final class TapeModel: ObservableObject {
                 switch tape {
                 case .success(let t):
                     self.loadedTape = t?.name; self.loadedTapeFree = t?.usableFree; self.tapeInDrive = true
-                    self.driveStatus = t.map { "\($0.name) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
+                    self.driveStatus = t.map { "\($0.name) in drive \(drive)" } ?? "Blank or not LTFS in drive \(drive): formatting destroys it"
                 case .failure(let e): self.loadedTape = nil; self.loadedTapeFree = nil; self.driveStatus = "\(e)"
                 }
             }
@@ -238,7 +238,7 @@ final class TapeModel: ObservableObject {
                     done(nil)
                 case .failure(let e):
                     self.say("Format failed: \(e)", .error)
-                    if e is TapeFormatting.NotTheTapeConfirmed { self.refreshDrive() }
+                    self.refreshDrive()   // the screen may be showing an earlier tape: read the drive again
                     done(e)
                 }
             }
@@ -414,6 +414,8 @@ final class TapeModel: ObservableObject {
         switch r {
         case .failure(let e):
             say("\(a.tape): \(e)", .error)
+            reloadTapes()   // units sealed before the session stopped are in the catalogue
+            export()        // and Cockpit reads them from the export
             Notifier.post(title: "Tape session stopped", body: "\(e)", failure: true, settings: app.settings.notifications)
         case .success(let res):
             for (u, why) in res.failedUnits { say("\(u) not archived: \(why)", .error) }

@@ -534,3 +534,210 @@ final class CanisterRobustnessTests: XCTestCase {
         XCTAssertEqual(try cat.files(onTape: "T").count, 1)
     }
 }
+
+/// From 0.2.8: who holds an LTFS mount on AlphaReplica's own mount point, decided by the parent of its
+/// ltfs (`LTFSDriver.MountOwner`). A tape another living process mounted is never unmounted nor
+/// formatted; one left by this process or by an AlphaReplica that is gone (launchd adopted its ltfs)
+/// is read and released, as 0.2.7 did.
+final class MountOwnerTests: XCTestCase {
+    /// A fake drive: `mounted` (a file) says whether the tape is mounted on the driver's mount point;
+    /// the process list shows an ltfs for it (parent `ppid`) while `listed`; umount removes the file;
+    /// ltfs says "blank"; ltfs and mkltfs leave a marker when they run.
+    struct Fake {
+        let drv: LTFSDriver, mounted: URL, ranLTFS: URL, ranMkltfs: URL, ranUmount: URL
+        var mp: String { drv.mountPoint("1").path }
+    }
+
+    func fake(ppid: Int32, mounted: Bool, listed: ((URL) -> Bool)? = nil, mountPoint: String? = nil) throws -> Fake {
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("owner-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: d) }
+        func tool(_ name: String, _ body: String) throws -> URL {
+            let u = d.appendingPathComponent(name)
+            try "#!/bin/sh\n\(body)\n".write(to: u, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: u.path)
+            return u
+        }
+        let flag = d.appendingPathComponent("mounted"), lt = d.appendingPathComponent("ran-ltfs")
+        let mk = d.appendingPathComponent("ran-mkltfs"), um = d.appendingPathComponent("ran-umount")
+        if mounted { FileManager.default.createFile(atPath: flag.path, contents: nil) }
+        let ltfs = try tool("ltfs", "touch '\(lt.path)'\necho '103 LTFS17168E Cannot read volume: medium is not partitioned.' >&2\nexit 1")
+        let mkltfs = try tool("mkltfs", "touch '\(mk.path)'")
+        let drv = LTFSDriver(ltfs: ltfs, mkltfs: mkltfs, mounts: d.appendingPathComponent("Application Support/AlphaReplica/Mounts"), logs: d.appendingPathComponent("Logs"))
+        drv.umountTool = try tool("umount", "touch '\(um.path)'; rm -f '\(flag.path)'")
+        drv.mountStateOverride = { _ in FileManager.default.fileExists(atPath: flag.path) ? false : nil }
+        drv.parentOf = { $0 == 555 ? ppid : nil }
+        let mp = mountPoint ?? drv.mountPoint("1").path
+        let isListed = listed ?? { FileManager.default.fileExists(atPath: $0.path) }
+        drv.processList = { isListed(flag) ? "  555 \(ltfs.path) \(mp) -o devname=1 -o sync_type=time@30 -o daemon_timeout=600 -f\n" : "  1 /sbin/launchd\n" }
+        return Fake(drv: drv, mounted: flag, ranLTFS: lt, ranMkltfs: mk, ranUmount: um)
+    }
+
+    func exists(_ u: URL) -> Bool { FileManager.default.fileExists(atPath: u.path) }
+
+    /// Check the drive (tapeInfo) leaves another session's mount alone, and so does a format.
+    func testCheckLeavesAnotherSessionsTapeAlone() throws {
+        let f = try fake(ppid: 4242, mounted: true)
+        XCTAssertThrowsError(try f.drv.tapeInfo(in: "1")) {
+            XCTAssertTrue("\($0)".contains("another process (pid 4242)"), "\($0)")
+        }
+        XCTAssertThrowsError(try TapeFormatting.format(TapeFormat(name: "ARCLTO8_118", serial: "ABC118"), drive: "1", driver: f.drv,
+                                                       catalog: nil, generation: 8, confirmed: nil))
+        XCTAssertFalse(exists(f.ranUmount))
+        XCTAssertFalse(exists(f.ranMkltfs))
+        XCTAssertTrue(exists(f.mounted))
+    }
+
+    /// A leftover (its AlphaReplica is gone, or this process let it go) is read, then unmounted.
+    func testCheckReleasesALeftover() throws {
+        for parent in [Int32(1), getpid()] {
+            let f = try fake(ppid: parent, mounted: true)
+            XCTAssertNil(try f.drv.tapeInfo(in: "1"), "parent \(parent): no volume name there")
+            XCTAssertTrue(exists(f.ranUmount), "parent \(parent)")
+            XCTAssertFalse(exists(f.mounted))
+            XCTAssertFalse(exists(f.ranLTFS), "read as it was, not mounted again")
+            XCTAssertNil(try f.drv.tapeInfo(in: "1"), "then the tape itself is read: blank")
+            XCTAssertTrue(exists(f.ranLTFS))
+        }
+    }
+
+    func testFormatRefusesAnotherSessionsMount() throws {
+        let f = try fake(ppid: 4242, mounted: true)
+        XCTAssertThrowsError(try f.drv.format(drive: "1", TapeFormat(name: "ARCLTO8_118", serial: "ABC118"))) {
+            XCTAssertTrue("\($0)".contains("another process (pid 4242)"), "\($0)")
+            XCTAssertTrue("\($0)".contains("umount \"\(f.mp)\""), "names the last-resort command: \($0)")
+        }
+        XCTAssertFalse(exists(f.ranUmount))
+        XCTAssertFalse(exists(f.ranMkltfs))
+    }
+
+    func testFormatUnmountsALeftoverThenFormats() throws {
+        let f = try fake(ppid: 1, mounted: true)
+        try f.drv.format(drive: "1", TapeFormat(name: "ARCLTO8_118", serial: "ABC118"))
+        XCTAssertTrue(exists(f.ranUmount))
+        XCTAssertTrue(exists(f.ranMkltfs))
+    }
+
+    /// An ltfs runs for our mount point but nothing is mounted yet: no second ltfs, no mkltfs beside it,
+    /// whoever started it.
+    func testAnLTFSStillMountingIsRefused() throws {
+        for parent in [Int32(4242), getpid(), 1] {
+            let f = try fake(ppid: parent, mounted: false, listed: { _ in true })
+            XCTAssertThrowsError(try f.drv.tapeInfo(in: "1")) { XCTAssertTrue("\($0)".contains("being mounted"), "\($0)") }
+            XCTAssertThrowsError(try f.drv.format(drive: "1", TapeFormat(name: "ARCLTO8_118", serial: "ABC118"))) {
+                XCTAssertTrue("\($0)".contains("being mounted"), "\($0)")
+            }
+            XCTAssertFalse(exists(f.ranLTFS), "parent \(parent)")
+            XCTAssertFalse(exists(f.ranMkltfs), "parent \(parent)")
+        }
+    }
+
+    func testFormatRefusesAnotherProgramsMount() throws {
+        let f = try fake(ppid: 1, mounted: false, listed: { _ in true }, mountPoint: "/Users/x/Library/Application Support/Canister/.MountIndexData/1")
+        XCTAssertThrowsError(try f.drv.format(drive: "1", TapeFormat(name: "ARCLTO8_118", serial: "ABC118")))
+        XCTAssertFalse(exists(f.ranMkltfs))
+        XCTAssertFalse(exists(f.ranUmount))
+    }
+
+    func testFormatRefusesAMountNobodyOwns() throws {
+        // Mounted, but no ltfs in the process list: who holds it is unknown.
+        let f = try fake(ppid: 1, mounted: true, listed: { _ in false })
+        XCTAssertThrowsError(try f.drv.format(drive: "1", TapeFormat(name: "ARCLTO8_118", serial: "ABC118"))) {
+            XCTAssertTrue("\($0)".contains("cannot tell by whom"), "\($0)")
+            XCTAssertTrue("\($0)".contains("umount \"\(f.mp)\""), "\($0)")
+        }
+        XCTAssertFalse(exists(f.ranMkltfs))
+        XCTAssertFalse(exists(f.ranUmount))
+    }
+
+    /// Erasing needs the volume confirmed in the drive; a tape that reads blank has none (the CLI's
+    /// `--erase NAME` on a blank tape takes this path). The same tape formats as a blank one.
+    func testEraseOfATapeThatReadsBlankIsRefused() throws {
+        let f = try fake(ppid: 1, mounted: false)
+        XCTAssertThrowsError(try TapeFormatting.format(TapeFormat(name: "ARCLTO8_118", serial: "ABC118"), drive: "1", driver: f.drv,
+                                                       catalog: nil, generation: 8, confirmed: "ARCLTO8_117")) {
+            XCTAssertTrue($0 is TapeFormatting.NotTheTapeConfirmed, "\($0)")
+            XCTAssertTrue("\($0)".contains("blank now, not ARCLTO8_117"), "\($0)")
+        }
+        XCTAssertFalse(exists(f.ranMkltfs))
+        try TapeFormatting.format(TapeFormat(name: "ARCLTO8_118", serial: "ABC118"), drive: "1", driver: f.drv, catalog: nil, generation: 8, confirmed: nil)
+        XCTAssertTrue(exists(f.ranMkltfs))
+    }
+}
+
+/// From 0.2.8: a session whose tape goes away seals nothing after that; a failed index sync stops it
+/// before reading back; a restore checks its mount after copying.
+extension TapeSessionTests {
+    func runSession(_ driver: TapeDriver, _ cat: TapeCatalog, units: [TapeSession.Unit],
+                    onStatus: @escaping (String) -> Void) throws -> TapeSession.Result {
+        var o = CopyOptions(); o.bufferSize = 1 << 16
+        let s = TapeSession(driver: driver, catalog: cat)
+        s.holdFullSpeed = false
+        s.mountRetryPause = 0.01
+        let lock = NSLock()
+        return try s.write(units: units, to: "ARCLTO8_117", drive: "0", generation: 8, formatIfBlank: true, options: o) { e in
+            if case .status(let t) = e { lock.lock(); onStatus(t); lock.unlock() }
+        }
+    }
+
+    func threeUnits() throws -> [TapeSession.Unit] {
+        try ["A", "B", "C"].map { TapeSession.Unit(name: $0, source: try makeFilm($0, files: 2), pathOnTape: $0, bytes: 100_001) }
+    }
+
+    func testMountLostDuringReadBackKeepsOnlyWhatWasSealedBefore() throws {
+        let cat = try TapeCatalog(url: root.appendingPathComponent("tapes.sqlite"))
+        let driver = FolderTapeDriver(library: root.appendingPathComponent("library"))
+        driver.load(nil)
+        let r = try runSession(driver, cat, units: try threeUnits()) { s in
+            if s.hasPrefix("Reading back B") { driver.load("ARCLTO8_999") }   // another cartridge, as after an eject
+        }
+        XCTAssertNotNil(r.stopped)
+        XCTAssertEqual(r.sealedUnits, ["A"])
+        XCTAssertEqual(Set(r.failedUnits.map(\.unit)), ["B", "C"])
+        let files = try cat.files(onTape: "ARCLTO8_117")
+        XCTAssertEqual(Set(files.map { String($0.path.prefix(1)) }), ["A"], "only A, sealed before the mount was lost")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("library/ARCLTO8_117/AlphaReplica").path), "no tape index")
+    }
+
+    func testAFailedIndexSyncStopsBeforeReadingBack() throws {
+        final class NoSync: TapeDriver {
+            let inner: FolderTapeDriver
+            init(_ d: FolderTapeDriver) { inner = d }
+            var name: String { inner.name }
+            func drives() throws -> [TapeDrive] { try inner.drives() }
+            func tapeInfo(in drive: String) throws -> TapeInfo? { try inner.tapeInfo(in: drive) }
+            func format(drive: String, _ format: TapeFormat) throws { try inner.format(drive: drive, format) }
+            func mount(drive: String, readOnly: Bool) throws -> URL { try inner.mount(drive: drive, readOnly: readOnly) }
+            func unmount(drive: String) throws { try inner.unmount(drive: drive) }
+            func verifyMount(drive: String, root: URL, tape: String, writable: Bool) throws {
+                try inner.verifyMount(drive: drive, root: root, tape: tape, writable: writable)
+            }
+            func syncIndex(drive: String) throws { throw TapeError("Drive 0 is not mounted for writing.") }
+            func preflight() -> [PreflightCheck] { inner.preflight() }
+        }
+        let cat = try TapeCatalog(url: root.appendingPathComponent("tapes.sqlite"))
+        let folder = FolderTapeDriver(library: root.appendingPathComponent("library"))
+        folder.load(nil)
+        var statuses: [String] = []
+        let r = try runSession(NoSync(folder), cat, units: try threeUnits()) { statuses.append($0) }
+        XCTAssertTrue(r.stopped?.contains("LTFS did not write the index") == true, r.stopped ?? "not stopped")
+        XCTAssertFalse(statuses.contains { $0.hasPrefix("Reading back") }, "\(statuses)")
+        XCTAssertTrue(r.sealedUnits.isEmpty)
+        XCTAssertEqual(Set(r.failedUnits.map(\.unit)), ["A", "B", "C"])
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_117").count, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("library/ARCLTO8_117/AlphaReplica").path), "no tape index")
+    }
+
+    func testRestoreNoticesALostMount() throws {
+        let cat = try TapeCatalog(url: root.appendingPathComponent("tapes.sqlite"))
+        let driver = FolderTapeDriver(library: root.appendingPathComponent("library"))
+        driver.load(nil)
+        let units = [TapeSession.Unit(name: "A", source: try makeFilm("A", files: 2), pathOnTape: "A", bytes: 100_001)]
+        XCTAssertTrue(try runSession(driver, cat, units: units) { _ in }.isComplete)
+        XCTAssertThrowsError(try TapeRestore.restore(paths: ["A"], tape: "ARCLTO8_117", drive: "0", driver: driver, catalog: cat,
+                                                     destination: root.appendingPathComponent("RESTORE")) { _ in driver.load("ARCLTO8_999") }) {
+            XCTAssertTrue("\($0)".contains("no longer mounted"), "\($0)")
+            XCTAssertTrue("\($0)".contains("nothing it copied is verified"), "\($0)")
+        }
+    }
+}

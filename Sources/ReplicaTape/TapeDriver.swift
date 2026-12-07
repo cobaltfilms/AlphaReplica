@@ -480,6 +480,20 @@ public final class LTFSDriver: TapeDriver {
     /// The device of each mount this driver made (`stat`'s st_dev of the mount root): the quick check
     /// compares it, without asking LTFS anything.
     private var mountDevices: [String: dev_t] = [:]
+    /// Tests: the process list (`ps -o pid=,command=`), each process's parent, what is mounted
+    /// (`mountState`), the umount tool. Set before the driver is used.
+    var processList: (() -> String)?
+    var parentOf: ((Int32) -> Int32?)?
+    var mountStateOverride: ((URL) -> Bool?)?
+    var umountTool = URL(fileURLWithPath: "/sbin/umount")
+
+    /// `busy(drive:)` from the real process list, or the tests' one.
+    func busyNow(_ drive: String) -> Busy? { Self.busy(drive: drive, processList: processList?()) }
+    /// `mountState`, or the tests' one.
+    func state(_ mp: URL) -> Bool? {
+        if let f = mountStateOverride { return f(mp) }
+        return Self.mountState(mp)
+    }
 
     /// For tests: explicit tools and folders.
     init(ltfs: URL?, mkltfs: URL?, config: URL? = nil, mounts: URL, logs: URL) {
@@ -737,16 +751,16 @@ public final class LTFSDriver: TapeDriver {
 
     /// The owner of the ltfs mounted on this driver's mount point for `drive`.
     func ownerOfMount(_ drive: String) -> (owner: MountOwner, pid: Int32?) {
-        let b = Self.busy(drive: drive)
+        let b = busyNow(drive)
         let pid = b.flatMap { $0.mountPoint == mountPoint(drive).path ? $0.pid : nil }
-        return (Self.mountOwner(ltfsPID: pid, parent: pid.flatMap(Self.parentPID)), pid)
+        return (Self.mountOwner(ltfsPID: pid, parent: pid.flatMap(parentOf ?? Self.parentPID)), pid)
     }
 
     /// Another program's LTFS tool on the drive (an ltfs not on this driver's mount point, an mkltfs
     /// or ltfsck this driver did not start), else another AlphaReplica process holding the drive's
     /// lock. The drive itself is not opened.
     public func holder(of drive: String) -> DriveHolder? {
-        if let b = Self.busy(drive: drive), !isOurs(b, drive: drive) {
+        if let b = busyNow(drive), !isOurs(b, drive: drive) {
             return DriveHolder(owner: b.owner, pid: b.pid, tape: b.tape, mountPoint: b.mountPoint.isEmpty ? nil : b.mountPoint)
         }
         return locks.holder(drive)
@@ -776,7 +790,7 @@ public final class LTFSDriver: TapeDriver {
         c.append(PreflightCheck(title: "mkltfs", state: mkltfs == nil ? .warning : .ok, detail: mkltfs?.path ?? "Needed only to format new tapes."))
         c.append(PreflightCheck(title: "macFUSE \(Self.macFUSEVersion ?? "")", state: Self.macFUSEInstalled ? .ok : .failed,
                                 detail: Self.macFUSEInstalled ? "installed" : "LTFS mounts through macFUSE; it is not installed (macfuse.github.io)."))
-        let busy = Self.busyDrives()
+        let busy = Self.busyDrives(processList: processList?())
         for (id, b) in busy.sorted(by: { $0.key < $1.key }) {
             let ours = isOurs(b, drive: id)
             c.append(PreflightCheck(title: "Drive \(id)", state: ours ? .ok : .warning,
@@ -855,7 +869,7 @@ public final class LTFSDriver: TapeDriver {
 
     func refuseIfBusy(_ drive: String) throws {
         guard ltfs != nil else { throw TapeError("LTFS is not installed on this Mac.") }
-        if let b = Self.busy(drive: drive), !isOurs(b, drive: drive) {
+        if let b = busyNow(drive), !isOurs(b, drive: drive) {
             throw TapeError("Drive \(drive) is in use by \(b.owner)\(b.tape.map { " (\($0) mounted)" } ?? ""). Unmount it there first.")
         }
     }
@@ -870,7 +884,7 @@ public final class LTFSDriver: TapeDriver {
         // Already mounted here: by this driver, read as it is, writable or not, and left mounted; left
         // by an AlphaReplica that is gone (or by a driver of this process that let it go), read and
         // unmounted, as this driver now holds the drive; started by another living process, not touched.
-        let wasMounted = Self.mountState(mountPoint(drive)) != nil
+        let wasMounted = state(mountPoint(drive)) != nil
         stateLock.lock(); let heldHere = mountHeld.contains(drive); stateLock.unlock()
         var leftover = false
         if wasMounted && !heldHere {
@@ -914,7 +928,7 @@ public final class LTFSDriver: TapeDriver {
     /// The drive's mount point while nothing is mounted there.
     public func bareMountPointProblem(drive: String) -> String? {
         let mp = mountPoint(drive)
-        guard Self.mountState(mp) == nil else { return nil }
+        guard state(mp) == nil else { return nil }
         return Self.clearBareMountPoint(mp)
     }
 
@@ -992,14 +1006,46 @@ public final class LTFSDriver: TapeDriver {
 
     /// Formats the loaded tape like Canister does. Without `erase`, mkltfs refuses a tape that already
     /// holds an LTFS volume; with it (the operator typed that volume's name) the volume is destroyed.
+    ///
+    /// A mount on the drive's mount point is unmounted first only when this driver made it or it is a
+    /// leftover (`MountOwner`); one another living process started, or one whose ltfs is not found, is
+    /// refused: never pulled from under a session writing to it (the claim alone does not prove that
+    /// for a process that takes no lock, as AlphaReplica 0.2.8 and earlier).
     public func format(drive: String, _ format: TapeFormat) throws {
         if let why = format.problems.first { throw TapeError(why) }
         try refuseIfBusy(drive)
         try claim(drive: drive)
         defer { release(drive: drive) }
+        try refuseMountNotOurs(drive)
         try unmount(drive: drive)
         guard mkltfs != nil else { throw TapeError("mkltfs is not installed on this Mac.") }
         try run(mkltfs, mkltfsArguments(format.mkltfsArguments(drive: drive)), timeout: 3600)
+    }
+
+    /// Before a format: what is on the drive's mount point may be unmounted only when this driver
+    /// made it or it is a leftover; an ltfs there that has not mounted yet is never raced.
+    func refuseMountNotOurs(_ drive: String) throws {
+        let mp = mountPoint(drive)
+        stateLock.lock(); let heldHere = mountHeld.contains(drive); stateLock.unlock()
+        guard !heldHere else { return }
+        let lastResort = "Only if no AlphaReplica is using it any more, unmount it in Terminal as a last resort: umount \"\(mp.path)\""
+        guard state(mp) != nil else { return try refuseAnLTFSStillMounting(drive) }
+        let (owner, pid) = ownerOfMount(drive)
+        switch owner {
+        case .leftover: return
+        case .otherProcess(let parent):
+            throw TapeError("Drive \(drive) is mounted at \(mp.path) by an ltfs (pid \(pid ?? 0)) that another process (pid \(parent)) started, another AlphaReplica session perhaps. Nothing was formatted: wait for it to end. \(lastResort)")
+        case .unknown:
+            throw TapeError("Drive \(drive) is mounted at \(mp.path) and AlphaReplica cannot tell by whom. Nothing was formatted. \(lastResort)")
+        }
+    }
+
+    /// An ltfs runs for this drive's mount point but nothing is mounted there: another AlphaReplica
+    /// mounting it (one that takes no lock), or an ltfs writing its index on the way out. A second ltfs
+    /// or an mkltfs is not started beside it.
+    func refuseAnLTFSStillMounting(_ drive: String) throws {
+        guard let b = busyNow(drive), b.mountPoint == mountPoint(drive).path else { return }
+        throw TapeError("Drive \(drive) is being mounted, or unmounted, by an ltfs (pid \(b.pid)) that this AlphaReplica is not waiting for: try again in a minute.")
     }
 
     public func mount(drive: String, readOnly: Bool) throws -> URL { try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: false) }
@@ -1014,7 +1060,7 @@ public final class LTFSDriver: TapeDriver {
     public func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool, timeout: TimeInterval = 600) throws -> URL {
         try refuseIfBusy(drive)
         stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
-        if held, readOnly, Self.mountState(mountPoint(drive)) == false {
+        if held, readOnly, state(mountPoint(drive)) == false {
             throw TapeError("Drive \(drive) is mounted for writing by this AlphaReplica: it is not handed out read-only meanwhile.")
         }
         if !held { try claim(drive: drive) }
@@ -1022,7 +1068,7 @@ public final class LTFSDriver: TapeDriver {
             let mp = try mountClaimed(drive: drive, readOnly: readOnly, eject: ejectAtUnmount, timeout: timeout)
             // Asked for writing, mounted read-only by LTFS: a write-protected or full cartridge, or a
             // generation this drive only reads. Its own reason, from ltfs's messages.
-            if !readOnly, Self.mountState(mp) == true {
+            if !readOnly, state(mp) == true {
                 let why = Self.readOnlyReason(log: (try? String(contentsOf: logFile(drive), encoding: .utf8)) ?? "") ?? "LTFS mounted it read-only"
                 try? unmountClaimed(drive: drive)
                 throw TapeError("The tape in drive \(drive) cannot be written: \(why). Nothing was written.")
@@ -1042,7 +1088,7 @@ public final class LTFSDriver: TapeDriver {
 
     private func mountClaimed(drive: String, readOnly: Bool, eject: Bool, timeout: TimeInterval) throws -> URL {
         let mp = mountPoint(drive)
-        if let ro = Self.mountState(mp) {
+        if let ro = state(mp) {
             if case .otherProcess(let parent) = ownerOfMount(drive).owner {
                 throw TapeError("Drive \(drive) is mounted by an ltfs that another process (pid \(parent)) started: AlphaReplica leaves it alone.")
             }
@@ -1051,6 +1097,7 @@ public final class LTFSDriver: TapeDriver {
             try unmountClaimed(drive: drive)
         }
         guard let ltfs else { throw TapeError("LTFS is not installed on this Mac.") }
+        try refuseAnLTFSStillMounting(drive)
         // macFUSE mounts over a folder that is not empty and hides what it holds: what a write left on
         // the Mac's disk after a tape went away must be seen first.
         if let problem = Self.clearBareMountPoint(mp) { throw TapeError(problem) }
@@ -1071,7 +1118,7 @@ public final class LTFSDriver: TapeDriver {
         try p.run()
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if Self.mountState(mp) != nil { return mp }
+            if state(mp) != nil { return mp }
             if !p.isRunning {
                 let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
                 throw TapeError("LTFS could not mount drive \(drive): \(Self.errorSummary(text))")
@@ -1098,7 +1145,7 @@ public final class LTFSDriver: TapeDriver {
     /// Asks LTFS to write its index now (its `ltfs.sync` attribute on the volume's root).
     public func syncIndex(drive: String) throws {
         let mp = mountPoint(drive)
-        guard Self.mountState(mp) == false else { throw TapeError("Drive \(drive) is not mounted for writing.") }
+        guard state(mp) == false else { throw TapeError("Drive \(drive) is not mounted for writing.") }
         let one = Array("1".utf8)
         guard setxattr(mp.path, "ltfs.sync", one, one.count, 0, 0) == 0 else {
             throw TapeError("LTFS did not write its index: \(String(cString: strerror(errno)))")
@@ -1111,7 +1158,7 @@ public final class LTFSDriver: TapeDriver {
     public func unmount(drive: String) throws {
         stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
         guard held || locks.isClaimed(drive) else {
-            guard Self.mountState(mountPoint(drive)) != nil else { return }
+            guard state(mountPoint(drive)) != nil else { return }
             throw TapeError("Drive \(drive) is mounted by \(locks.holder(drive)?.owner ?? "another AlphaReplica process"): not unmounted.")
         }
         try unmountClaimed(drive: drive)
@@ -1125,9 +1172,9 @@ public final class LTFSDriver: TapeDriver {
     /// The unmount itself, the claims left as they are.
     private func unmountClaimed(drive: String) throws {
         let mp = mountPoint(drive)
-        guard Self.mountState(mp) != nil else { return }
+        guard state(mp) != nil else { return }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/sbin/umount")
+        p.executableURL = umountTool
         p.arguments = [mp.path]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
@@ -1136,7 +1183,7 @@ public final class LTFSDriver: TapeDriver {
             throw TapeError("Drive \(drive) could not be unmounted (a file on the tape may still be open).")
         }
         let deadline = Date().addingTimeInterval(600)
-        while let b = Self.busy(drive: drive), b.mountPoint == mp.path, Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+        while let b = busyNow(drive), b.mountPoint == mp.path, Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
     }
 
     /// The mount point is still an LTFS mount (statfs: mounted there, from `ltfs`), writable when
@@ -1145,7 +1192,7 @@ public final class LTFSDriver: TapeDriver {
         let mp = mountPoint(drive)
         guard root.standardizedFileURL.path == mp.standardizedFileURL.path else { throw TapeError.mountGone(drive, tape, "\(root.path) is not its mount point") }
         guard locks.isClaimed(drive) else { throw TapeError.mountGone(drive, tape, "this AlphaReplica no longer holds the drive") }
-        guard let ro = Self.mountState(mp) else { throw TapeError.mountGone(drive, tape, "LTFS is not mounted there any more") }
+        guard let ro = state(mp) else { throw TapeError.mountGone(drive, tape, "LTFS is not mounted there any more") }
         if writable && ro {
             let why = Self.readOnlyReason(log: (try? String(contentsOf: logFile(drive), encoding: .utf8)) ?? "")
             throw why.map { TapeError("\(tape) in drive \(drive) can no longer be written: \($0); nothing more is written.") }

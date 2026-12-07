@@ -305,7 +305,7 @@ struct PlanView: View {
                     HStack {
                         Text(a.tape).font(Theme.mono(11.5, .semibold))
                         if a.isNew { Pill(text: "New", style: .neutral) }
-                        if now { Pill(text: tape.loadedTape == nil ? "Blank tape in drive" : "In drive", style: .warn) }
+                        if now { Pill(text: tape.loadedTape == nil ? "Blank or not LTFS in drive" : "In drive", style: .warn) }
                         Spacer()
                         Text(ByteCount.format(a.bytes)).font(Theme.mono(11)).foregroundStyle(Theme.t2)
                     }
@@ -538,12 +538,12 @@ struct FormatTapeSheet: View {
     var format: TapeFormat {
         TapeFormat(name: name.trimmingCharacters(in: .whitespaces), serial: serial, discovery: discovery, netflix: netflix, erase: erasing != nil)
     }
-    var ready: Bool { !running && format.problems.isEmpty && (erasing == nil || confirm == erasing) }
+    var ready: Bool { !running && tape.tapeInDrive && format.problems.isEmpty && (erasing == nil || confirm == erasing) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(erasing.map { "Erase \($0)?" } ?? "Format the blank tape").font(Theme.ui(15, .semibold))
-            Text(erasing == nil ? "The tape in drive \(tape.settings.drive) becomes an LTFS tape with this name."
+            Text(erasing.map { "Erase \($0)?" } ?? "Format the tape").font(Theme.ui(15, .semibold))
+            Text(erasing == nil ? "The tape in drive \(tape.settings.drive) reads as blank or not LTFS: formatting destroys whatever is on it and makes it an LTFS tape with this name."
                                 : "Everything on this tape is deleted. This cannot be undone.")
                 .font(Theme.ui(11.5)).foregroundStyle(erasing == nil ? Theme.t2 : Theme.warn).fixedSize(horizontal: false, vertical: true)
             Form {

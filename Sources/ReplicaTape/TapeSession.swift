@@ -231,10 +231,18 @@ public final class TapeSession {
         // The index of what was just written goes to the tape now, while the drive stands at the end of
         // the data: left to LTFS's timer, it would be written in the middle of the read-back, and the
         // drive would wind to the end of the data and back for it.
+        // It is also what makes an item sealed below durable: an item is read back only once the index
+        // naming its files is on the tape. If it cannot be written, the session stops before reading
+        // back: nothing written in this session is sealed or catalogued yet, so nothing true is lost;
+        // the files stay on the tape (LTFS writes its index again at the unmount) and the next session
+        // writes and verifies them.
+        if !written.isEmpty && !cancelled { checkBeforeNext() }
         if !written.isEmpty && !cancelled && result.stopped == nil {
             onEvent(.status("Writing the LTFS index"))
             do { try driver.syncIndex(drive: drive) }
-            catch { onEvent(.status("The index was not written now (\(error)); LTFS writes it later")) }
+            catch {
+                stop(TapeError("LTFS did not write the index of what was just written (\(error)). The session stopped before reading back: nothing written in it is sealed or catalogued. Write it again."))
+            }
         }
 
         for (u, spec, dest) in written {
@@ -366,6 +374,9 @@ public enum TapeRestore {
         if expected.contains(where: { $0.xxh128 == nil && $0.xxh64 != nil }) { algos.append(.xxh64) }
         var o = CopyOptions(); o.algorithms = algos
         let r = try CopyEngine(journal: nil).run(CopyJobSpec(source: root, destinations: [destination], options: o, include: paths), onEvent: onEvent)
+        // Files read from a mount point the tape has left would come from a folder on the Mac's disk.
+        do { try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false) }
+        catch { throw TapeError("The restore stopped and nothing it copied is verified: \(error)") }
         var mismatches: [String] = []
         for (path, h) in r.sourceHashes {
             guard let row = byPath[TapeCatalog.key(path)] else { continue }
