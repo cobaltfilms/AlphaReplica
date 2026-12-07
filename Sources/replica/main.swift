@@ -617,6 +617,10 @@ func main() -> Int32 {
             let drive = a.value("--drive") ?? "0"
             if let b = LTFSDriver.busy(drive: drive) {
                 print("✗ drive \(t(drive)) is in use by \(t(b.owner)) (\(t(b.mountPoint))); nothing was done")
+                if b.owner == "AlphaReplica" {
+                    print("  If no AlphaReplica is using it (the app's Check the drive releases a mount an AlphaReplica that quit left behind),")
+                    print("  as a last resort: umount \"\(t(b.mountPoint))\"")
+                }
                 return 1
             }
             let d = LTFSDriver()
@@ -630,6 +634,11 @@ func main() -> Int32 {
                     return 1
                 }
                 format.erase = true
+                format.current = current
+            } else if let e = a.value("--erase") {
+                // As in the app: an erase destroys only the volume named, and a tape that reads blank has none.
+                print("✗ drive \(t(drive)) holds a tape that reads blank or not LTFS, not \(t(e)); nothing was done (a format without --erase destroys whatever is on it)")
+                return 1
             }
             print("Formatting drive \(t(drive)) as \(t(name)) (serial \(format.serial)\(format.erase ? ", erasing the volume on it" : ""))")
             let start = Date()

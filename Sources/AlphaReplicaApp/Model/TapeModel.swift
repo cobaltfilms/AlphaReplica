@@ -128,24 +128,32 @@ final class TapeModel: ObservableObject {
     // MARK: Drive
 
     func refreshDrive() {
-        // Reading the drive ends by unmounting it: never while a session writes to it.
+        // Never while this app writes, formats or restores: the drive is in use.
         guard session == nil, busy == nil else { return }
-        let d = driver, drive = settings.drive, sim = isSimulated
+        let d = driver, drive = settings.drive
         if let f = d as? FolderTapeDriver { f.load(simulatedLoad) }
         driveStatus = "Checking…"
         tapeInDrive = false
         Task.detached(priority: .userInitiated) {
             let checks = d.preflight()
             let list = (try? d.drives()) ?? []
-            let tape: Result<String?, Error> = Result { try d.loadedTape(in: drive) }
-            if !sim { try? d.unmount(drive: drive) }
+            // A tape this app left mounted (a failed unmount) or one an AlphaReplica that quit or crashed
+            // left is unmounted first, as 0.2.7 did. One another running session holds (`replica` in
+            // Terminal) is never touched: loadedTape refuses it, "in use by another AlphaReplica session".
+            var released = false
+            let tape: Result<String?, Error> = Result {
+                released = try d.releaseLeftover(drive: drive)
+                return try d.loadedTape(in: drive)
+            }
+            let wasReleased = released
             await MainActor.run {
                 self.preflight = checks
                 self.drives = list
+                if wasReleased { self.say("Drive \(drive): unmounted a tape an earlier AlphaReplica left mounted.", .warning) }
                 switch tape {
                 case .success(let t):
                     self.loadedTape = t; self.tapeInDrive = true
-                    self.driveStatus = t.map { "\($0) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
+                    self.driveStatus = t.map { "\($0) in drive \(drive)" } ?? "Blank or not LTFS in drive \(drive): formatting destroys it"
                 case .failure(let e): self.loadedTape = nil; self.driveStatus = "\(e)"
                 }
             }
@@ -164,13 +172,14 @@ final class TapeModel: ObservableObject {
     /// old catalogue entries are dropped: its files are gone.
     func format(_ f: TapeFormat, done: @escaping (Error?) -> Void) {
         guard busy == nil, session == nil else { return }
-        let d = driver, drive = settings.drive, gen = settings.generation, old = loadedTape, catalog = catalog
-        busy = f.erase ? "Erasing \(old ?? "the tape")" : "Formatting \(f.name)"
-        say(f.erase ? "Erasing \(old ?? "the tape") in drive \(drive) as \(f.name)…" : "Formatting the tape in drive \(drive) as \(f.name)…")
+        let d = driver, drive = settings.drive, gen = settings.generation, catalog = catalog
+        busy = f.erase ? "Erasing \(f.current ?? "the tape")" : "Formatting \(f.name)"
+        say(f.erase ? "Erasing \(f.current ?? "the tape") in drive \(drive) as \(f.name)…" : "Formatting the tape in drive \(drive) as \(f.name)…")
         Task.detached(priority: .userInitiated) {
             let r = Result {
                 try d.format(drive: drive, f)
-                if f.erase, let old { try catalog?.removeTape(old) }
+                // The volume the driver checked was in the drive and has just destroyed.
+                if f.erase, let old = f.current { try catalog?.removeTape(old) }
                 try catalog?.upsertTape(f.name, generation: gen, capacity: LTOGeneration.capacity[gen] ?? 0, origin: "replica")
             }
             await MainActor.run {
@@ -184,6 +193,7 @@ final class TapeModel: ObservableObject {
                     done(nil)
                 case .failure(let e):
                     self.say("Format failed: \(e)", .error)
+                    self.refreshDrive()   // the screen may be showing an earlier tape: read the drive again
                     done(e)
                 }
             }
@@ -355,6 +365,8 @@ final class TapeModel: ObservableObject {
         switch r {
         case .failure(let e):
             say("\(a.tape): \(e)", .error)
+            reloadTapes()   // units sealed before the session stopped are in the catalogue
+            export()        // and Cockpit reads them from the export
             Notifier.post(title: "Tape session stopped", body: "\(e)", failure: true, settings: app.settings.notifications)
         case .success(let res):
             for (u, why) in res.failedUnits { say("\(u) not archived: \(why)", .error) }

@@ -92,6 +92,23 @@ public final class TapeSession {
         onEvent(.status("Mounting \(tape)"))
         let root = try driver.mount(drive: drive)
         defer { try? driver.unmount(drive: drive) }
+        // The tape mounted must be the one checked above (reading the name of a mounted tape costs nothing).
+        let mounted = try driver.loadedTape(in: drive)
+        guard mounted == tape else {
+            throw TapeError("Drive \(drive) now holds \(mounted ?? "a blank tape"), not \(tape). Nothing was written.")
+        }
+        // The mounted volume's identity: if the tape is unmounted behind the session's back (ltfs killed,
+        // `umount` by hand, another AlphaReplica), the mount point becomes a plain folder on the Mac's
+        // disk and anything "written" or "read back" there is not on the tape. Checked before every step.
+        let device = driver.mountIdentity(root)
+        var sealedSoFar: [String] = []
+        func requireMount(_ step: String) throws {
+            guard let device, driver.mountIdentity(root) == device else {
+                let sealed = sealedSoFar.isEmpty ? "Nothing was sealed in this session."
+                    : "Sealed before that, and catalogued: \(sealedSoFar.joined(separator: ", ")). Nothing after it is."
+                throw MountLost("\(tape) is no longer mounted (\(root.path)), noticed before \(step). The session stopped. \(sealed)")
+            }
+        }
 
         var opts = options
         opts.verification = .readBack
@@ -128,6 +145,7 @@ public final class TapeSession {
         if hold?.start() == true { onEvent(.status("Keeping the Mac at full speed while writing")) }
         for u in units {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            try requireMount("writing \(u.name)")
             let dest: URL
             do { dest = try TapePath.destination(for: u.pathOnTape, root: root) }
             catch { result.failedUnits.append((u.name, "\(error)")); continue }
@@ -152,14 +170,23 @@ public final class TapeSession {
         // The index of what was just written goes to the tape now, while the drive stands at the end of
         // the data: left to LTFS's timer, it would be written in the middle of the read-back, and the
         // drive would wind to the end of the data and back for it.
+        // It is also what makes a unit sealed below durable: a unit is read back only once the index
+        // naming its files is on the tape. If it cannot be written, the session stops before reading
+        // back: nothing of this session has been verified or catalogued yet, so nothing true is lost;
+        // the files stay on the tape (LTFS writes its index again when the tape is unmounted) and
+        // running the session again writes and verifies them.
         if !written.isEmpty && !cancelled {
+            try requireMount("writing the LTFS index")
             onEvent(.status("Writing the LTFS index"))
             do { try driver.syncIndex(drive: drive) }
-            catch { onEvent(.status("The index was not written now (\(error)); LTFS writes it later")) }
+            catch {
+                throw TapeError("LTFS did not write the index of what was just written (\(error)). The session stopped before reading back: nothing from it is sealed or catalogued. Write it again.")
+            }
         }
 
         for (u, spec, dest) in written {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            try requireMount("reading back \(u.name)")
             onEvent(.status("Reading back \(u.name) from \(tape)"))
             let engine = CopyEngine(journal: jobs)
             self.engine = engine
@@ -173,22 +200,39 @@ public final class TapeSession {
                                         xxh64: h[.xxh64], xxh128: h[.xxh128])
                 }
                 if r.isSealed {
+                    try requireMount("cataloguing \(u.name)")   // read back from the tape, not from a folder left behind
                     try catalog.addFiles(rows)
                     result.sealedUnits.append(u.name)
+                    sealedSoFar.append(u.name)
                 } else {
                     result.failedUnits.append((u.name, r.destinations.first?.failures.first?.description ?? "not sealed"))
                 }
+            } catch let e as MountLost {
+                throw e
             } catch {
                 result.failedUnits.append((u.name, "\(error)"))
             }
         }
         self.engine = nil
 
-        // The tape's own index of everything AlphaReplica knows is on it.
-        onEvent(.status("Writing the tape index"))
-        try? CatalogExport.writeJSONL(tape: tape, catalog: catalog,
-                                      to: root.appendingPathComponent("AlphaReplica", isDirectory: true).appendingPathComponent("\(TapeName.safeFileName(tape)).jsonl"))
+        // The tape's own index of everything AlphaReplica knows is on it. Every unit sealed above was
+        // read back from the tape after LTFS's index named it, so a mount lost only now changes none
+        // of that: the file is not written (it would land in a folder on the Mac's disk), and the session says so.
+        do {
+            try requireMount("writing the tape index")
+            onEvent(.status("Writing the tape index"))
+            try? CatalogExport.writeJSONL(tape: tape, catalog: catalog,
+                                          to: root.appendingPathComponent("AlphaReplica", isDirectory: true).appendingPathComponent("\(TapeName.safeFileName(tape)).jsonl"))
+        } catch {
+            onEvent(.status("\(tape) is no longer mounted: its own index (AlphaReplica/\(TapeName.safeFileName(tape)).jsonl) was not written on it"))
+        }
         return result
+    }
+
+    /// The tape's mount went away during a session: it stops, and nothing is sealed after that point.
+    public struct MountLost: Error, CustomStringConvertible {
+        public let description: String
+        init(_ d: String) { description = d }
     }
 
     /// LTFS volume serial: 6 characters. Digits of the tape number, padded with the label's letters.
@@ -214,6 +258,16 @@ public enum TapeRestore {
         guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
         let root = try driver.mount(drive: drive)
         defer { try? driver.unmount(drive: drive) }
+        let mounted = try driver.loadedTape(in: drive)
+        guard mounted == tape else { throw TapeError("Drive \(drive) now holds \(mounted ?? "a blank tape"), not \(tape). Nothing was restored.") }
+        // Files copied from a mount point the tape has left would come from a folder on the Mac's disk.
+        let device = driver.mountIdentity(root)
+        func requireMount() throws {
+            guard let device, driver.mountIdentity(root) == device else {
+                throw TapeError("\(tape) is no longer mounted (\(root.path)): the restore stopped and nothing it copied is verified.")
+            }
+        }
+        try requireMount()
         let expected = try catalog.files(onTape: tape)
         let byPath = Dictionary(expected.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
         // Hash with what the catalogue has: xxh128 for our tapes, xxh64 for Canister's.
@@ -221,6 +275,7 @@ public enum TapeRestore {
         if expected.contains(where: { $0.xxh128 == nil && $0.xxh64 != nil }) { algos.append(.xxh64) }
         var o = CopyOptions(); o.algorithms = algos
         let r = try CopyEngine(journal: nil).run(CopyJobSpec(source: root, destinations: [destination], options: o, include: paths), onEvent: onEvent)
+        try requireMount()
         var mismatches: [String] = []
         for (path, h) in r.sourceHashes {
             guard let row = byPath[path] else { continue }
