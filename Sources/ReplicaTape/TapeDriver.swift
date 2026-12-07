@@ -6,8 +6,9 @@ import Foundation
 public protocol TapeDriver: AnyObject {
     var name: String { get }
     func drives() throws -> [TapeDrive]
-    /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
-    func loadedTape(in drive: String) throws -> String?
+    /// The LTFS volume in `drive` (name, free space), nil when the tape is blank or not LTFS.
+    /// Throws when the drive is empty or another program holds it.
+    func tapeInfo(in drive: String) throws -> TapeInfo?
     func format(drive: String, _ format: TapeFormat) throws
     func mount(drive: String) throws -> URL
     func unmount(drive: String) throws
@@ -18,6 +19,8 @@ public protocol TapeDriver: AnyObject {
 
 public extension TapeDriver {
     func syncIndex(drive: String) throws {}
+    /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
+    func loadedTape(in drive: String) throws -> String? { try tapeInfo(in: drive)?.name }
     /// The defaults Canister uses (Discovery Channel layout, compression on), on a tape that holds no LTFS volume.
     func format(drive: String, name: String, serial: String) throws {
         try format(drive: drive, TapeFormat(name: name, serial: serial))
@@ -70,6 +73,26 @@ public struct TapeFormat: Equatable, Sendable {
     }
 }
 
+/// What a drive holds, read from the tape itself in one mount.
+public struct TapeInfo: Equatable, Sendable {
+    /// The LTFS volume name (outside input: compared, never used as a path).
+    public var name: String
+    public var volumeUUID: String?
+    /// Free and total space LTFS reports for the volume, when it does.
+    public var free: UInt64?
+    public var total: UInt64?
+    public init(name: String, volumeUUID: String? = nil, free: UInt64? = nil, total: UInt64? = nil) {
+        self.name = name; self.volumeUUID = volumeUUID; self.free = free; self.total = total
+    }
+
+    /// What can still be planned onto the tape: its free space less the index reserve (5 % of the tape).
+    public var usableFree: UInt64? {
+        guard let free else { return nil }
+        let reserve = UInt64(Double(total ?? 0) * LTOGeneration.indexReserve)
+        return free > reserve ? free - reserve : 0
+    }
+}
+
 public struct TapeDrive: Equatable, Sendable, Codable {
     public var id: String
     public var model: String
@@ -110,11 +133,34 @@ public final class FolderTapeDriver: TapeDriver {
     public func load(_ tape: String?) { loaded = tape }
 
     public func drives() throws -> [TapeDrive] { [TapeDrive(id: "0", model: "Simulated LTO", serial: "SIM0001")] }
-    public func loadedTape(in drive: String) throws -> String? { loaded.flatMap { formatted.contains($0) ? $0 : nil } }
+    /// Native capacity of a simulated tape: its generation's, else LTO-8's.
+    public var capacity: (String) -> UInt64 = { LTOGeneration.capacity[TapeName.generation($0) ?? 8] ?? 12_000_000_000_000 }
 
+    public func tapeInfo(in drive: String) throws -> TapeInfo? {
+        guard let t = loaded, formatted.contains(t) else { return nil }
+        let cap = capacity(t)
+        let used = Self.bytes(in: library.appendingPathComponent(t, isDirectory: true))
+        return TapeInfo(name: t, free: cap > used ? cap - used : 0, total: cap)
+    }
+
+    static func bytes(in folder: URL) -> UInt64 {
+        var total: UInt64 = 0
+        let e = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+        while let u = e?.nextObject() as? URL {
+            if let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), v.isRegularFile == true { total += UInt64(v.fileSize ?? 0) }
+        }
+        return total
+    }
+
+    /// As mkltfs: a tape that holds a volume is only reformatted with `erase`, and then its files are gone.
     public func format(drive: String, _ format: TapeFormat) throws {
         let name = format.name
         guard TapeName.isSafe(name) else { throw TapeError("“\(TapeName.safeFileName(name))” is not a usable tape name.") }
+        if let current = loaded, formatted.contains(current) {
+            guard format.erase else { throw TapeError("The tape in drive \(drive) holds the LTFS volume \(current); erase it to format it again.") }
+            try? FileManager.default.removeItem(at: library.appendingPathComponent(current))
+            formatted.remove(current)
+        }
         let u = library.appendingPathComponent(name)
         try? FileManager.default.removeItem(at: u)
         try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
@@ -425,9 +471,10 @@ public final class LTFSDriver: TapeDriver {
         }
     }
 
-    /// Mounts the tape read-only to read its name (unless it is already mounted here), then leaves it as it found it.
+    /// Mounts the tape read-only to read its name, volume UUID and free space (unless it is already
+    /// mounted here), then leaves it as it found it.
     /// nil: a blank tape (never partitioned, or wiped). An empty drive throws "No tape in drive …".
-    public func loadedTape(in drive: String) throws -> String? {
+    public func tapeInfo(in drive: String) throws -> TapeInfo? {
         try refuseIfBusy(drive)
         let wasMounted = Self.mountState(mountPoint(drive)) != nil
         let mp: URL
@@ -437,15 +484,21 @@ public final class LTFSDriver: TapeDriver {
             throw e
         }
         defer { if !wasMounted { try? unmount(drive: drive) } }
-        return Self.volumeName(mp)
+        guard let name = Self.volumeName(mp) else { return nil }
+        var s = statfs()
+        let space = statfs(mp.path, &s) == 0 ? (free: UInt64(s.f_bavail) * UInt64(s.f_bsize), total: UInt64(s.f_blocks) * UInt64(s.f_bsize)) : nil
+        return TapeInfo(name: name, volumeUUID: Self.attribute(mp, "ltfs.volumeUUID"), free: space?.free, total: space?.total)
     }
 
     /// LTFS 2.4 messages: "Cannot read volume: medium is not partitioned" (a blank tape), "No medium present".
     static let notPartitioned = "LTFS17168E", noMedium = "LTFS12016E"
 
     /// LTFS exposes the volume name as an extended attribute on the mount root ("ltfs.volumeName" with LTFS 2.4.8).
-    static func volumeName(_ mp: URL) -> String? {
-        for key in ["ltfs.volumeName", "user.ltfs.volumeName"] {
+    static func volumeName(_ mp: URL) -> String? { attribute(mp, "ltfs.volumeName") }
+
+    /// One of LTFS's volume attributes (`ltfs.volumeName`, `ltfs.volumeUUID`…), under either prefix.
+    static func attribute(_ mp: URL, _ name: String) -> String? {
+        for key in [name, "user." + name] {
             let n = getxattr(mp.path, key, nil, 0, 0, 0)
             if n > 0 {
                 var buf = [UInt8](repeating: 0, count: n)

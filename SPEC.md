@@ -488,7 +488,14 @@ production tape without Paul.
    how long `ltfs` takes to answer for an empty drive and for a loaded one; whether LTFS's `eject`
    mount option ejects the tape at unmount on these drives. Decides how much *spread* is worth,
    how often drives can be looked at, and whether eject goes through LTFS.
-1. **Catalogue: two writers, and the review's fixes.**
+1. **Catalogue: two writers, and the review's fixes.** — **done 2026-12-07** (simulated; the
+   archive Mac check below remains). As planned, plus: `TapeDriver.tapeInfo(in:)` (name, volume
+   UUID, free space in one mount) came forward from step 3, since the plan needs the tape's own free
+   space; formatting is one call for the pane, the CLI and a session (`TapeFormatting.format`), which
+   refuses a name the catalogue lists files under for another tape; rows a session could not add wait
+   in `tapes-pending/` beside the catalogue and go in at the next session, export or start; a
+   Canister import skips a tape AlphaReplica formatted after Canister catalogued it, and never touches
+   a file AlphaReplica wrote (it has an xxh128); `replica tape format` takes `--catalog`.
    - `TapeCatalog.swift`: `sqlite3_busy_timeout`, write transactions opened `BEGIN IMMEDIATE`;
      a `formatted` date per tape (new column, added to an existing file when missing) and
      `Tape.formatted`; `upsertTape` turns `origin` to `replica` when AlphaReplica writes;

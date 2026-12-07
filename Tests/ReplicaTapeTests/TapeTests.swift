@@ -428,7 +428,7 @@ final class TapeSessionTests: XCTestCase {
             init(_ d: FolderTapeDriver) { inner = d }
             var name: String { inner.name }
             func drives() throws -> [TapeDrive] { try inner.drives() }
-            func loadedTape(in drive: String) throws -> String? { try inner.loadedTape(in: drive) }
+            func tapeInfo(in drive: String) throws -> TapeInfo? { try inner.tapeInfo(in: drive) }
             func format(drive: String, _ format: TapeFormat) throws { try inner.format(drive: drive, format) }
             func mount(drive: String) throws -> URL { try inner.mount(drive: drive) }
             func unmount(drive: String) throws { try inner.unmount(drive: drive) }

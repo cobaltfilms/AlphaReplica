@@ -19,6 +19,8 @@ public enum CanisterImport {
         public var files = 0
         public var filesWithoutSize = 0
         public var hashLists = 0
+        /// Tapes AlphaReplica formatted or erased after Canister catalogued them: their Canister files are gone.
+        public var skipped: [String] = []
     }
 
     static let noise: Set<String> = ["Icon", "Icon\r", ".DS_Store", ".neofinder.abemeda.volinfo.xml"]
@@ -73,7 +75,14 @@ public enum CanisterImport {
             for t in tapes { listsOf[t, default: []].append(u) }
         }
 
+        let formatted = Dictionary(((try? catalog.tapes()) ?? []).compactMap { t in t.formatted.map { (t.name, $0) } }, uniquingKeysWith: { a, _ in a })
         for (tape, c) in chosen.sorted(by: { $0.key < $1.key }) {
+          // A catalogue older than AlphaReplica's format of that tape lists files the format destroyed.
+          if let f = formatted[tape], catalogueDate(c.date, folder: catalogs.appendingPathComponent(c.folder)) < f {
+              summary.skipped.append(tape)
+              progress?("\(tape): skipped, formatted by AlphaReplica after this catalogue")
+              continue
+          }
           // Foundation temporaries (mapped lists, bridged strings) are released after each tape,
           // not at the end of a 190-tape import.
           try autoreleasepool {
@@ -95,14 +104,26 @@ public enum CanisterImport {
                                                 xxh64: e?.xxh64, xxh128: nil))
             }
             let gen = TapeName.generation(tape)
+            // A tape AlphaReplica has written to stays AlphaReplica's, and the sizes and hashes it
+            // recorded are never replaced by Canister's (which may have none).
             try catalog.upsertTape(tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "canister")
-            try catalog.addFiles(rows)
+            try catalog.addFiles(rows, mode: .keepKnown)
             summary.tapes.append(tape)
             summary.files += rows.count
             progress?("\(tape): \(rows.count) files, \((listsOf[tape] ?? []).count) hash lists")
           }
         }
         return summary
+    }
+
+    /// When Canister made a catalogue: the " (YYMMDD)" of its folder name, else the folder's date.
+    static func catalogueDate(_ suffix: String, folder: URL) -> Date {
+        let digits = suffix.filter(\.isNumber)
+        if digits.count == 6 {
+            let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyMMdd"
+            if let d = f.date(from: digits) { return d }
+        }
+        return (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
     }
 }
 

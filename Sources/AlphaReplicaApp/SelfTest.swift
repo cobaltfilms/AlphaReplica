@@ -4,6 +4,7 @@ import ReplicaMHL
 import ReplicaEngine
 import ReplicaMedia
 import ReplicaCloud
+import ReplicaTape
 
 /// `AlphaReplica --selftest`: drives the real model end to end — source,
 /// destinations, Start, queue, engine, certificate, history — on a generated
@@ -453,6 +454,36 @@ enum SelfTest {
         wait(m, seconds: 30) { t.busy == nil && t.log.last.map { $0.text.contains("Restored") || $0.level == .error } == true }
         ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("ProjetExemple/MASTER/reel1.mov").path)
                    && t.log.last?.text.contains("verified against the catalogue") == true, "restore from tape verified against the catalogue") && ok
+
+        // The export says when each tape was formatted: the blank tape the session formatted, a tape
+        // formatted from the pane, and one erased under another name (whose entries and .jsonl go).
+        let export = tmp.appendingPathComponent("Export")
+        func exported() -> [String: [String: Any]] {
+            guard let d = try? Data(contentsOf: export.appendingPathComponent("tapes.json")),
+                  let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return [:] }
+            return Dictionary(a.compactMap { o in (o["name"] as? String).map { ($0, o) } }, uniquingKeysWith: { a, _ in a })
+        }
+        ok = check(exported()["ARCLTO8_001"]?["formatted"] is String, "tapes.json: the blank tape the session formatted has its format date") && ok
+        func format(_ f: TapeFormat) -> Bool {
+            var done = false, failed = false
+            t.format(f) { e in done = true; failed = e != nil }
+            wait(m, seconds: 30) { done }
+            wait(m, seconds: 10) { t.busy == nil && !t.driveStatus.hasPrefix("Checking") }
+            return done && !failed
+        }
+        t.simulatedLoad = nil
+        t.refreshDrive()
+        wait(m, seconds: 10) { t.driveStatus.hasPrefix("Blank") }
+        let formatted = format(TapeFormat(name: "ARCLTO8_002", serial: "261207"))
+        wait(m, seconds: 10) { exported()["ARCLTO8_002"] != nil }
+        ok = check(formatted && exported()["ARCLTO8_002"]?["formatted"] is String && t.loadedTape == "ARCLTO8_002",
+                   "a tape formatted from the pane is exported with its format date") && ok
+        let erased = format(TapeFormat(name: "ARCLTO8_003", serial: "261207", erase: true))
+        wait(m, seconds: 10) { exported()["ARCLTO8_003"] != nil }
+        ok = check(erased && exported()["ARCLTO8_002"] == nil && exported()["ARCLTO8_003"]?["formatted"] is String
+                   && !FileManager.default.fileExists(atPath: export.appendingPathComponent("tapes/ARCLTO8_002.jsonl").path)
+                   && t.tapes.contains { $0.name == "ARCLTO8_001" && $0.fileCount == 3 },
+                   "an erased tape leaves the catalogue and the export; the others stay") && ok
         if !ok { for l in t.log { print("   log: \(l.text)") } }
         return ok
     }

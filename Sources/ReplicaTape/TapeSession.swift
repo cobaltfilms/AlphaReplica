@@ -29,6 +29,8 @@ public final class TapeSession {
         public var sealedUnits: [String]
         public var failedUnits: [(unit: String, why: String)]
         public var copyResults: [CopyResult]
+        /// Sealed on tape, but something to know (rows kept to be catalogued later…).
+        public var warnings: [String] = []
         public var isComplete: Bool { failedUnits.isEmpty }
     }
 
@@ -78,20 +80,40 @@ public final class TapeSession {
         }
         onEvent(.status("Checking the tape in drive \(drive)"))
         let loaded = try driver.loadedTape(in: drive)
+        let gen = generation ?? TapeName.generation(tape)
+        var blank = false
         if loaded == nil {
             guard formatIfBlank else { throw TapeError("The tape in the drive is blank. Format it as \(tape) first.") }
             onEvent(.status("Formatting \(tape)"))
-            try driver.format(drive: drive, name: tape, serial: Self.serial(for: tape))
+            try TapeFormatting.format(TapeFormat(name: tape, serial: Self.serial(for: tape)), drive: drive, driver: driver,
+                                      catalog: catalog, generation: gen, current: nil)
+            blank = true
         } else if loaded != tape {
             // The loaded name comes from the tape itself; it is only compared, never used as a path.
             throw TapeError("The drive holds \(loaded!), not \(tape). Insert \(tape).")
         }
-        let gen = generation ?? TapeName.generation(tape)
         try catalog.upsertTape(tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
+        var result = Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
+        if let n = try? catalog.addPending(), n > 0 { onEvent(.status("\(n) files sealed in an earlier session added to the catalogue")) }
 
         onEvent(.status("Mounting \(tape)"))
         let root = try driver.mount(drive: drive)
         defer { try? driver.unmount(drive: drive) }
+
+        // A tape that holds files the catalogue does not know (written by Canister, by another Mac, or
+        // catalogued in a file since lost): its file list is read from the LTFS index first, so the
+        // catalogue and the export describe the whole tape, not only what this session adds.
+        if !blank, try catalog.files(onTape: tape).isEmpty {
+            let before = TapeContents.list(root: root, tape: tape)
+            if !before.isEmpty {
+                onEvent(.status("\(tape) holds \(before.count) file\(before.count == 1 ? "" : "s") the catalogue does not know: reading them from its index"))
+                do { try catalog.addFiles(before, mode: .keepKnown) }
+                catch {
+                    try? catalog.keepForLater(before)
+                    result.warnings.append("The files already on \(tape) could not be catalogued now (\(error)); they are kept and added later.")
+                }
+            }
+        }
 
         var opts = options
         opts.verification = .readBack
@@ -102,7 +124,6 @@ public final class TapeSession {
         // A folder of mid-size files on a share comes one round trip per file: read four ahead at once.
         opts.prefetchFiles = max(opts.prefetchFiles, 4)
         if !opts.algorithms.contains(.xxh64) { opts.algorithms.append(.xxh64) }   // what Cockpit and Canister catalogues read
-        var result = Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
 
         // One queue for the whole batch: every item is written first, one after the other, so the drive
         // streams from the first byte to the last; then everything is read back in one pass, in the order
@@ -173,7 +194,17 @@ public final class TapeSession {
                                         xxh64: h[.xxh64], xxh128: h[.xxh128])
                 }
                 if r.isSealed {
-                    try catalog.addFiles(rows)
+                    // Sealed on tape is sealed: rows the catalogue cannot take now (another program
+                    // holds it too long, the disk is full) are kept beside it and added later.
+                    do { try catalog.addFiles(rows) }
+                    catch {
+                        do {
+                            try catalog.keepForLater(rows)
+                            result.warnings.append("\(u.name) is sealed on \(tape), but the catalogue could not take its files now (\(error)); they are kept and added at the next session or export.")
+                        } catch let kept {
+                            result.warnings.append("\(u.name) is sealed on \(tape), but its files are not in the catalogue (\(error); \(kept)). The tape's own index lists them.")
+                        }
+                    }
                     result.sealedUnits.append(u.name)
                 } else {
                     result.failedUnits.append((u.name, r.destinations.first?.failures.first?.description ?? "not sealed"))
@@ -183,6 +214,7 @@ public final class TapeSession {
             }
         }
         self.engine = nil
+        try? catalog.touch(tape)
 
         // The tape's own index of everything AlphaReplica knows is on it.
         onEvent(.status("Writing the tape index"))
@@ -249,13 +281,31 @@ public enum CatalogExport {
         try out.write(to: url, options: .atomic)
     }
 
-    /// `<folder>/tapes/<TAPE>.jsonl` for every tape plus `<folder>/tapes.json` (the list).
+    /// `<folder>/tapes/<TAPE>.jsonl` for every tape, then `<folder>/tapes.json` (the list, with each
+    /// tape's `formatted` date when known), then the `.jsonl` no tape claims any more (a tape erased
+    /// or removed) are deleted. One export at a time, app and CLI alike (`<folder>/.export.lock`).
     public static func exportAll(catalog: TapeCatalog, to folder: URL) throws -> Int {
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("tapes", isDirectory: true), withIntermediateDirectories: true)
+        let fd = open(folder.appendingPathComponent(".export.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw TapeError("Cannot open the export lock in \(folder.path): \(String(cString: strerror(errno)))") }
+        defer { close(fd) }   // closing releases the lock
+        while flock(fd, LOCK_EX) != 0 { guard errno == EINTR else { throw TapeError("Cannot lock the export: \(String(cString: strerror(errno)))") } }
+
+        _ = try? catalog.addPending()
         let tapes = try catalog.tapes()
         // Names come from tapes and Canister catalogues: one safe file name each, never a path.
-        for t in tapes { try writeJSONL(tape: t.name, catalog: catalog, to: folder.appendingPathComponent("tapes/\(TapeName.safeFileName(t.name)).jsonl")) }
+        var claimed: Set<String> = []
+        for t in tapes {
+            let name = "\(TapeName.safeFileName(t.name)).jsonl"
+            claimed.insert(name)
+            try writeJSONL(tape: t.name, catalog: catalog, to: folder.appendingPathComponent("tapes/\(name)"))
+        }
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
         try e.encode(tapes).write(to: folder.appendingPathComponent("tapes.json"), options: .atomic)
+        let dir = folder.appendingPathComponent("tapes", isDirectory: true)
+        for n in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where n.hasSuffix(".jsonl") && !claimed.contains(n) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(n))
+        }
         return tapes.count
     }
 }

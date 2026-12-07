@@ -64,7 +64,20 @@ public final class TapeCatalog {
         /// "replica" when AlphaReplica wrote it, "canister" when imported.
         public var origin: String
         public var location: String
+        /// When the tape was formatted, imported, or last written to (a session's start and end).
         public var updated: Date
+        /// When AlphaReplica last formatted or erased the tape; nil when it does not know (formatted by
+        /// another tool, or before 0.3). Everything the tape held before is gone.
+        public var formatted: Date?
+    }
+
+    /// How `addFiles` treats a path the catalogue already lists.
+    public enum AddMode: Sendable {
+        /// The new row replaces the old one (AlphaReplica wrote and verified the file).
+        case replace
+        /// A Canister import, or a tape's file list read from its LTFS index: a known size, date or
+        /// hash is never replaced by nothing, and a file AlphaReplica wrote (it has an xxh128) is left as it is.
+        case keepKnown
     }
 
     public struct FileRow: Equatable, Sendable, Codable {
@@ -82,51 +95,105 @@ public final class TapeCatalog {
     private var db: OpaquePointer?
     private let lock = NSLock()
     public let url: URL
+    /// Tests only: `addFiles` throws this instead of writing (a catalogue another program keeps locked).
+    var addFilesFailure: Error?
+
+    /// How long a write waits for another writer (the app and `replica` share the file) before it fails.
+    public static let busyTimeout: TimeInterval = 30
 
     public static var defaultURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AlphaReplica/tapes.sqlite")
     }
 
-    public init(url: URL = TapeCatalog.defaultURL) throws {
+    /// Opens (or creates) the catalogue. The app and `replica` may write to it at the same time:
+    /// a writer waits up to `busyTimeout` for the other. A file from an earlier version gets the
+    /// columns it lacks. Rows a session could not add earlier (`keepForLater`) are added now when
+    /// they can be.
+    public init(url: URL = TapeCatalog.defaultURL, busyTimeout: TimeInterval = TapeCatalog.busyTimeout) throws {
         self.url = url
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             throw CatalogError("cannot open \(url.path)")
         }
-        try exec("""
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
-            origin TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', updated REAL NOT NULL);
-        CREATE TABLE IF NOT EXISTS files(tape TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL,
-            xxh64 TEXT, xxh128 TEXT, PRIMARY KEY(tape, path));
-        CREATE INDEX IF NOT EXISTS files_name ON files(path COLLATE NOCASE);
-        """)
+        sqlite3_busy_timeout(db, Int32(clamping: Int(busyTimeout * 1000)))
+        try exec("PRAGMA journal_mode=WAL;")
+        try transaction {
+            try execLocked("""
+            CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
+                origin TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, formatted REAL);
+            CREATE TABLE IF NOT EXISTS files(tape TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL,
+                xxh64 TEXT, xxh128 TEXT, PRIMARY KEY(tape, path));
+            CREATE INDEX IF NOT EXISTS files_name ON files(path COLLATE NOCASE);
+            """)
+            // Before 0.3 the tapes table had no format date.
+            var columns: Set<String> = []
+            let st = try prepare("PRAGMA table_info(tapes)", [])
+            defer { sqlite3_finalize(st) }
+            while sqlite3_step(st) == SQLITE_ROW { if let n = Self.text(st, 1) { columns.insert(n) } }
+            if !columns.contains("formatted") { try execLocked("ALTER TABLE tapes ADD COLUMN formatted REAL") }
+        }
+        _ = try? addPending()
     }
 
     deinit { sqlite3_close(db) }
 
     // MARK: write
 
+    /// Adds the tape, or updates what is known of it. `origin` "replica" (AlphaReplica writes to it)
+    /// wins over "canister": a tape first imported from Canister becomes AlphaReplica's at its first
+    /// write, and an import run again never turns it back.
     public func upsertTape(_ name: String, generation: Int?, capacity: UInt64, origin: String, location: String? = nil) throws {
         try run("""
             INSERT INTO tapes(name, generation, capacity, origin, location, updated) VALUES(?,?,?,?,?,?)
             ON CONFLICT(name) DO UPDATE SET generation=COALESCE(excluded.generation, generation),
               capacity=MAX(excluded.capacity, capacity), updated=excluded.updated,
+              origin=CASE WHEN excluded.origin = 'replica' OR origin = 'replica' THEN 'replica' ELSE excluded.origin END,
               location=CASE WHEN excluded.location <> '' THEN excluded.location ELSE location END
             """, [.text(name), generation.map { .int(Int64($0)) } ?? .null, .int(Int64(clamping: capacity)), .text(origin), .text(location ?? ""),
                   .real(Date().timeIntervalSince1970)])
+    }
+
+    /// AlphaReplica formatted (or erased) a tape as `name` at `date`: whatever the catalogue listed
+    /// under that name, and under `erased` (the volume the format destroyed), is gone.
+    public func recordFormat(_ name: String, generation: Int?, capacity: UInt64, erased: String? = nil, at date: Date = Date()) throws {
+        try transaction {
+            for gone in Set([name] + (erased.map { [$0] } ?? [])) {
+                try runLocked("DELETE FROM files WHERE tape=?", [.text(gone)])
+                if gone != name { try runLocked("DELETE FROM tapes WHERE name=?", [.text(gone)]) }
+            }
+            try runLocked("""
+                INSERT INTO tapes(name, generation, capacity, origin, location, updated, formatted) VALUES(?,?,?,'replica','',?,?)
+                ON CONFLICT(name) DO UPDATE SET generation=COALESCE(excluded.generation, generation),
+                  capacity=MAX(excluded.capacity, capacity), origin='replica', updated=excluded.updated, formatted=excluded.formatted
+                """, [.text(name), generation.map { .int(Int64($0)) } ?? .null, .int(Int64(clamping: capacity)),
+                      .real(date.timeIntervalSince1970), .real(date.timeIntervalSince1970)])
+        }
+    }
+
+    /// The tape changed now (a write session ended).
+    public func touch(_ name: String, at date: Date = Date()) throws {
+        try run("UPDATE tapes SET updated=? WHERE name=?", [.real(date.timeIntervalSince1970), .text(name)])
     }
 
     public func setLocation(_ tape: String, _ location: String) throws {
         try run("UPDATE tapes SET location=? WHERE name=?", [.text(location), .text(tape)])
     }
 
-    /// Add or replace file rows for a tape, in one transaction.
-    public func addFiles(_ rows: [FileRow]) throws {
-        lock.lock(); defer { lock.unlock() }
-        try execLocked("BEGIN")
-        do {
-            let st = try prepare("INSERT OR REPLACE INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)", [])
+    /// Add file rows for a tape, in one transaction (see `AddMode` for rows already there).
+    public func addFiles(_ rows: [FileRow], mode: AddMode = .replace) throws {
+        if let e = addFilesFailure { throw e }
+        let sql: String
+        switch mode {
+        case .replace: sql = "INSERT OR REPLACE INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)"
+        case .keepKnown: sql = """
+            INSERT INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(tape, path) DO UPDATE SET size=CASE WHEN excluded.size > 0 THEN excluded.size ELSE size END,
+              mtime=COALESCE(excluded.mtime, mtime), xxh64=COALESCE(excluded.xxh64, xxh64), xxh128=COALESCE(excluded.xxh128, xxh128)
+            WHERE files.xxh128 IS NULL
+            """
+        }
+        try transaction {
+            let st = try prepare(sql, [])
             defer { sqlite3_finalize(st) }
             for r in rows {
                 sqlite3_reset(st)
@@ -134,13 +201,48 @@ public final class TapeCatalog {
                           r.xxh64.map { .text($0) } ?? .null, r.xxh128.map { .text($0) } ?? .null])
                 guard sqlite3_step(st) == SQLITE_DONE else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
             }
-            try execLocked("COMMIT")
-        } catch { try? execLocked("ROLLBACK"); throw error }
+        }
     }
 
     public func removeTape(_ name: String) throws {
-        try run("DELETE FROM files WHERE tape=?", [.text(name)])
-        try run("DELETE FROM tapes WHERE name=?", [.text(name)])
+        try transaction {
+            try runLocked("DELETE FROM files WHERE tape=?", [.text(name)])
+            try runLocked("DELETE FROM tapes WHERE name=?", [.text(name)])
+        }
+    }
+
+    // MARK: rows kept for later
+
+    /// Where rows wait that a session sealed on tape but could not add (the catalogue was locked,
+    /// the disk full…): beside the catalogue, one JSON file per batch.
+    public var pendingFolder: URL {
+        url.deletingLastPathComponent().appendingPathComponent(url.deletingPathExtension().lastPathComponent + "-pending", isDirectory: true)
+    }
+
+    /// Keeps rows that could not be added now; `addPending` adds them later.
+    public func keepForLater(_ rows: [FileRow]) throws {
+        try FileManager.default.createDirectory(at: pendingFolder, withIntermediateDirectories: true)
+        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601
+        try e.encode(rows).write(to: pendingFolder.appendingPathComponent("\(UUID().uuidString).json"), options: .atomic)
+    }
+
+    /// Adds the rows kept for later, oldest first, and forgets each batch once it is in. Returns the rows added.
+    @discardableResult
+    public func addPending() throws -> Int {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: pendingFolder.path) else { return 0 }
+        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
+        let files = names.filter { $0.hasSuffix(".json") }.map { pendingFolder.appendingPathComponent($0) }
+            .sorted { ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+                    < ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+        var added = 0
+        for f in files {
+            guard let rows = try? d.decode([FileRow].self, from: Data(contentsOf: f)) else { continue }   // left for a person to look at
+            try addFiles(rows)
+            try? fm.removeItem(at: f)
+            added += rows.count
+        }
+        return added
     }
 
     // MARK: read
@@ -148,13 +250,14 @@ public final class TapeCatalog {
     public func tapes() throws -> [Tape] {
         var out: [Tape] = []
         try query("""
-            SELECT t.name, t.generation, t.capacity, t.origin, t.location, t.updated, COALESCE(SUM(f.size),0), COUNT(f.path)
+            SELECT t.name, t.generation, t.capacity, t.origin, t.location, t.updated, COALESCE(SUM(f.size),0), COUNT(f.path), t.formatted
             FROM tapes t LEFT JOIN files f ON f.tape = t.name GROUP BY t.name ORDER BY t.name
             """, []) { st in
             out.append(Tape(name: Self.text(st, 0) ?? "", generation: sqlite3_column_type(st, 1) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(st, 1)),
                             capacity: UInt64(sqlite3_column_int64(st, 2)), used: UInt64(sqlite3_column_int64(st, 6)),
                             fileCount: Int(sqlite3_column_int64(st, 7)), origin: Self.text(st, 3) ?? "", location: Self.text(st, 4) ?? "",
-                            updated: Date(timeIntervalSince1970: sqlite3_column_double(st, 5))))
+                            updated: Date(timeIntervalSince1970: sqlite3_column_double(st, 5)),
+                            formatted: sqlite3_column_type(st, 8) == SQLITE_NULL ? nil : Date(timeIntervalSince1970: sqlite3_column_double(st, 8))))
         }
         return out
     }
@@ -241,9 +344,22 @@ public final class TapeCatalog {
 
     private func run(_ sql: String, _ values: [Value]) throws {
         lock.lock(); defer { lock.unlock() }
+        try runLocked(sql, values)
+    }
+
+    private func runLocked(_ sql: String, _ values: [Value]) throws {
         let st = try prepare(sql, values)
         defer { sqlite3_finalize(st) }
         guard sqlite3_step(st) == SQLITE_DONE else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
+    }
+
+    /// A write transaction taken at once (`BEGIN IMMEDIATE`): another writer — the CLI beside the app —
+    /// waits on the busy timeout here, instead of failing half-way when a read turns into a write.
+    private func transaction(_ body: () throws -> Void) throws {
+        lock.lock(); defer { lock.unlock() }
+        try execLocked("BEGIN IMMEDIATE")
+        do { try body(); try execLocked("COMMIT") }
+        catch { try? execLocked("ROLLBACK"); throw error }
     }
 
     private func query(_ sql: String, _ values: [Value], row: (OpaquePointer) -> Void) throws {

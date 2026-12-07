@@ -700,7 +700,9 @@ planner and AlphaReplica need not be updated the same day.
 ## Status
 
 - Catalogue export (§ 1): implemented (`CatalogExport`); Cockpit imports it since 2026-12-07.
-  The precisions marked "from 0.3" are part of the plan in `SPEC.md` § 3.8.
+  The precisions marked "from 0.3" (`formatted`, `origin`, `updated` at a session's end, stale
+  `.jsonl` deleted, a tape described whole before an append) are implemented on `main` since
+  2026-12-07 (`SPEC.md` § 3.8, step 1) and ship with 0.3.
 - Version 1 (§ 12): implemented on both sides (`ReplicaTape/CockpitBridge.swift`; Cockpit's two
   routes), in use since 2026-12-04.
 - Version 2 (§ 2 to § 11): **designed, to do** on both sides. Still to check on real drives

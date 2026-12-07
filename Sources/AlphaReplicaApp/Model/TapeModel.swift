@@ -20,6 +20,9 @@ final class TapeModel: ObservableObject {
     @Published var fromComposition: CockpitBridge.Composition?
     @Published var preflight: [PreflightCheck] = []
     @Published var loadedTape: String?
+    /// What the loaded tape itself says it has room for (its free space less the index reserve),
+    /// when it was read; the plan uses it rather than the catalogue, which may not know the tape.
+    @Published var loadedTapeFree: UInt64?
     /// The drives LTFS lists (empty with the simulated library).
     @Published var drives: [TapeDrive] = []
     /// A tape the drive can format: blank, or an LTFS volume (`loadedTape`).
@@ -137,16 +140,16 @@ final class TapeModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let checks = d.preflight()
             let list = (try? d.drives()) ?? []
-            let tape: Result<String?, Error> = Result { try d.loadedTape(in: drive) }
+            let tape: Result<TapeInfo?, Error> = Result { try d.tapeInfo(in: drive) }
             if !sim { try? d.unmount(drive: drive) }
             await MainActor.run {
                 self.preflight = checks
                 self.drives = list
                 switch tape {
                 case .success(let t):
-                    self.loadedTape = t; self.tapeInDrive = true
-                    self.driveStatus = t.map { "\($0) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
-                case .failure(let e): self.loadedTape = nil; self.driveStatus = "\(e)"
+                    self.loadedTape = t?.name; self.loadedTapeFree = t?.usableFree; self.tapeInDrive = true
+                    self.driveStatus = t.map { "\($0.name) in drive \(drive)" } ?? "Blank tape in drive \(drive)"
+                case .failure(let e): self.loadedTape = nil; self.loadedTapeFree = nil; self.driveStatus = "\(e)"
                 }
             }
         }
@@ -168,11 +171,8 @@ final class TapeModel: ObservableObject {
         busy = f.erase ? "Erasing \(old ?? "the tape")" : "Formatting \(f.name)"
         say(f.erase ? "Erasing \(old ?? "the tape") in drive \(drive) as \(f.name)…" : "Formatting the tape in drive \(drive) as \(f.name)…")
         Task.detached(priority: .userInitiated) {
-            let r = Result {
-                try d.format(drive: drive, f)
-                if f.erase, let old { try catalog?.removeTape(old) }
-                try catalog?.upsertTape(f.name, generation: gen, capacity: LTOGeneration.capacity[gen] ?? 0, origin: "replica")
-            }
+            // The catalogue gets the tape and its format date; an erased tape's entries go.
+            let r = Result { try TapeFormatting.format(f, drive: drive, driver: d, catalog: catalog, generation: gen, current: old) }
             await MainActor.run {
                 self.busy = nil
                 switch r {
@@ -180,6 +180,7 @@ final class TapeModel: ObservableObject {
                     self.say("\(f.name) formatted (serial \(f.serial)\(f.netflix ? ", no compression" : "")).")
                     self.simulatedLoad = f.name
                     self.reloadTapes()
+                    self.export()
                     self.refreshDrive()
                     done(nil)
                 case .failure(let e):
@@ -277,10 +278,14 @@ final class TapeModel: ObservableObject {
         return prefix + String(format: "%0\(digits)d", next)
     }
 
-    /// The loaded tape first (if it has room), then new tapes.
+    /// The loaded tape first (if it has room), then new tapes. The loaded tape's room is what the
+    /// tape itself reported when it was read; the catalogue's count only when the tape was not read
+    /// (a tape the catalogue does not know may be full).
     var plan: TapePlanner.Plan {
         var available: [TapePlanner.Tape] = []
-        if let t = loadedTape, let known = tapes.first(where: { $0.name == t }) {
+        if let t = loadedTape, let free = loadedTapeFree {
+            available.append(.init(name: t, free: free))
+        } else if let t = loadedTape, let known = tapes.first(where: { $0.name == t }) {
             let usable = UInt64(Double(known.capacity > 0 ? known.capacity : LTOGeneration.capacity[settings.generation] ?? 0) * (1 - LTOGeneration.indexReserve))
             available.append(.init(name: t, free: usable > known.used ? usable - known.used : 0))
         } else if let t = loadedTape {
@@ -358,6 +363,7 @@ final class TapeModel: ObservableObject {
             Notifier.post(title: "Tape session stopped", body: "\(e)", failure: true, settings: app.settings.notifications)
         case .success(let res):
             for (u, why) in res.failedUnits { say("\(u) not archived: \(why)", .error) }
+            for w in res.warnings { say(w, .warning) }
             say(res.isComplete ? "\(a.tape) sealed: \(res.sealedUnits.joined(separator: ", "))" : "\(a.tape): \(res.sealedUnits.count) of \(a.units.count) archived",
                 res.isComplete ? .info : .error)
             units.removeAll { res.sealedUnits.contains($0.name) }
@@ -365,6 +371,7 @@ final class TapeModel: ObservableObject {
             export()
             writeLabel(a.tape)
             loadedTape = a.tape
+            loadedTapeFree = nil   // read again with the drive; the catalogue knows the whole tape now
             Notifier.post(title: res.isComplete ? "\(a.tape) written and verified" : "\(a.tape) needs attention",
                           body: "\(res.sealedUnits.count) of \(a.units.count) items archived.", failure: !res.isComplete, settings: app.settings.notifications)
             if let c = composition, units.isEmpty, let bridge = cockpit {

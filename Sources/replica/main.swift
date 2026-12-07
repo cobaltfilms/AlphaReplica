@@ -87,11 +87,13 @@ USAGE
       state while writing (to compare: an Apple-silicon Mac feeds a Thunderbolt SAS adapter faster
       while its GPU works, so a tiny GPU task runs during the write).
 
-  replica tape format --name NAME [--drive N] [--serial XXXXXX] [--no-compression] [--no-discovery] [--erase CURRENT]
+  replica tape format --name NAME [--drive N] [--serial XXXXXX] [--no-compression] [--no-discovery] [--erase CURRENT] [--catalog PATH]
       Format the tape in drive N (default 0) as AlphaReplica's TAPE pane does: LTFS, Discovery layout
       (metadata.xml in the index partition) unless --no-discovery, compression on unless
       --no-compression, serial = today (yyMMdd) unless given. A tape that already holds an LTFS volume
       is destroyed only with --erase and that volume's exact name. Never opens a drive another program holds.
+      The catalogue records the tape and its format date (tapes.json's "formatted"); an erased tape's
+      entries are removed. Refused when the catalogue lists files under NAME on another tape.
 
   replica drive [--json]
       Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
@@ -624,7 +626,8 @@ func main() -> Int32 {
                                     discovery: !a.flags.contains("--no-discovery"), netflix: a.flags.contains("--no-compression"))
             if let why = format.problems.first { throw UsageError(why) }
             print("Checking the tape in drive \(t(drive))")
-            if let current = try d.loadedTape(in: drive) {
+            let current = try d.loadedTape(in: drive)
+            if let current {
                 guard a.value("--erase") == current else {
                     print("✗ drive \(t(drive)) holds the LTFS volume \(t(current)): to destroy it, add --erase \(t(current)); nothing was done")
                     return 1
@@ -633,10 +636,15 @@ func main() -> Int32 {
             }
             print("Formatting drive \(t(drive)) as \(t(name)) (serial \(format.serial)\(format.erase ? ", erasing the volume on it" : ""))")
             let start = Date()
-            try d.format(drive: drive, format)
+            // As the TAPE pane: the catalogue records the tape and its format date, and an erased
+            // tape's entries go (its files are gone).
+            let catalog = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
+            try TapeFormatting.format(format, drive: drive, driver: d, catalog: catalog, generation: nil, current: current)
             let now = try d.loadedTape(in: drive)
             guard now == name else { print("✗ after formatting, drive \(t(drive)) reads \(t(now ?? "a blank tape"))"); return 1 }
             print("✓ \(t(name)) formatted in \(Int(Date().timeIntervalSince(start))) s and mounted back")
+            if format.erase, let current, current != name { print("  \(t(current)) removed from the catalogue (its files are gone)") }
+            print("  recorded in the catalogue (\(t(catalog.url.path)))")
             return 0
 
         case "tape":
@@ -683,6 +691,7 @@ func main() -> Int32 {
                 print(String(format: "%@: %.0f MB/s on average, peak %.0f, standing still %.0f s", pass ? "read back" : "written", st.average / 1e6, st.peak / 1e6, st.stalled))
             }
             for u in r.sealedUnits { print("✓ \(t(u)) sealed on \(t(tape))") }
+            for w in r.warnings { print("! \(t(w))") }
             for f in r.failedUnits { print("✗ \(t(f.unit)): \(t(f.why))") }
             return r.isComplete ? 0 : 1
 
