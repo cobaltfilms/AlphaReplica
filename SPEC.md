@@ -815,11 +815,62 @@ production tape without Paul.
    empties the slot; `LTFSDriver` mounts read-only with `-o eject` and unmounts (docs/bridge.md § 7)
    — **not yet tried on a real drive** (step 0), and a blank tape cannot be ejected that way (the
    card says to use the drive's button). Drivers without eject throw « not available yet ».
+   Since the review below: claimed exclusively, looked at after (« ejected » only when the drive
+   answers empty), one mount when a look named the tape under two minutes ago.
    `replica tape eject --drive N [--tape NAME]`. Tests: `EjectTests`, `LTFSEjectTests` (the
    arguments; a held or claimed drive refused before ltfs runs).
    Later, a small SCSI helper (TEST UNIT READY, READ ATTRIBUTE for the volume name, UNLOAD,
    through IOKit) would see a tape arrive and read its name without mounting it, and eject a
    blank tape; it belongs with phase B.
+   **Review of the two-drive code** (steps 4–6 and 9, 2026-12-07; fixed the same day, simulated and
+   with a fake `ltfs` — the LTFS parts are unchecked on real drives):
+   - Duplicate (`TapeDuplicate.swift`). Only the drives the session mounted are unmounted on an early
+     throw (a mount that was refused may be another process's: its `defer` used to unmount it). A
+     blank tape is checked against its generation's nominal room before any is formatted, and a
+     refusal after a format names the tapes formatted (new, empty volumes in the catalogue). The room
+     is counted whole, and the message says so: LTFS gives no room back, so what a stopped attempt
+     left on a tape still counts (a retry may be refused though a file already there at full size
+     would not be written again — kept on the safe side). Two generations (by name) are refused
+     unless `mixedGenerations`; each tape is catalogued with its own. A stop says
+     `TapeSession.stoppedWhy`. The gate asks the mount watch too (at an item's first ask, then once a
+     second): the read-back reads no source chunk, so a tape that left during it was seen only after
+     the engine had written its seal. Not done: `write` still has no such gate (a tape that leaves
+     during its read-back makes the reads fail; only the instant between the last read and the seal
+     is uncovered), and `write` and `writeDuplicate` are still two calls.
+   - `Result.unresolved` (also in `warnings`): a failed final unmount, bytes a stop left on the Mac's
+     disk, sealed rows kept nowhere. `replica tape write` prints every warning per tape and exits 1 on
+     these (single and duplicate; rows kept for later are not one), refuses `--tape`/`--drive` twice
+     without `--duplicate`, and the duplicate prints its progress per tape.
+   - Claims and ejects. `DriveLocks` has an exclusive claim, taken only when this driver holds none
+     (in one step), during which only its own thread nests claims; ejects use it
+     (`TapeDriver.claimExclusively`), so neither a session of the same driver slips in nor an eject
+     runs under a session's claim. `TapeEject.ejectAndLook`: after an eject the drive is looked at,
+     « ejected » only when it answers empty (no mount then), else the tape still in it is named
+     (app, CLI exit 1). `eject(drive:tape:identified:)`: a tape a look named under two minutes ago is
+     ejected with one `-o ro -o eject` mount (the name checked on it; a different volume comes out all
+     the same and the error says so), otherwise read first as before. `mount(drive:readOnly:
+     ejectAtUnmount:)` joined the protocol; a restore that ejects (`TapeRestore.restore(eject:
+     identified:)`) restores from one read-only mount that ejects at its unmount, instead of mount,
+     unmount, and a mount to eject. docs/bridge.md § 10 says every mount may let LTFS write an index.
+   - The app (`TapeModel`). A job on a drive mounted read-only to browse takes the mount over
+     (`TapeDriveScheduler.take(handingOver:)`, `TapeDriver.takeOverBrowseMount`: unmounted under the
+     job's own claim) instead of failing on "runs another job (mount)"; a waiting restore says a
+     refusal once. A composition (bridge v1) is reported once no job of it runs or waits and every
+     item still listed has been tried, with each tape's items from all its jobs (a Spread is two) and
+     `failed` = what no job archived (a duplicate's: not sealed on both) — one report, the v1 shape
+     carries several tapes (`CockpitBridge.Archived.report`); only jobs writing its items carry it,
+     and `fromComposition` is cleared only if still that composition. A finished session marks its
+     drive as holding its tape only when it ended with it identified and unmounted. `nextNewTapeName`
+     skips erased names. `checkDrives` asks again who holds a drive another program held (it was
+     skipped as "in use", so a drive let go stayed "held").
+   - Smaller: `checkSpread` rounds sizes as `spread`; the default serial of `replica tape format` and
+     of the format sheet comes from the name (`TapeFormat.serial(forName:)`), not the date.
+   - Tests: `TwoDriveReviewTests`, `TwoDriveEjectReviewTests`, `TapeModelLogicTests` (the reviewer's
+     probes D1–D6, D8, D11, L1, L2, S1, M1, E1 among them; D6, D8, D11, L1 and E1 failed on the code
+     before the fixes); `DuplicateSessionTests`' gate test now makes a tape leave, and the too-small
+     test asserts nothing was formatted. Self-test: a restore from a tape mounted to browse.
+   - On the archive Mac, still to see: LTFS's `eject` option (step 0), how long an empty drive takes
+     to answer, and a named eject and a restore with one mount each.
 
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),
