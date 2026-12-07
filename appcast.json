@@ -1,7 +1,7 @@
 {
-  "version": "0.2.5",
-  "build": "0.2.5",
-  "notes": "**LTO tape on real drives.** TAPE mounts tapes the way Canister does, lets you pick the drive, and\nformats or erases a tape (Discovery layout, compression on or off).\n\n**Faster, steadier tape sessions.** A batch is now written in one go, then read back in one pass and\nsealed: the drive no longer rewinds after every item. Files are no longer flushed one by one, and\nthe source is read up to 512 MB ahead, so the drive keeps streaming through small files and slow\nmoments of the share. Every file is still read back from the tape and checked against its\nchecksum before anything is sealed.\n\n**Progress for the whole session.** The tape's space bar shows what is already on the tape, what\nthe session adds, what is written and what is verified, with the current file, speed and time left.\nThe tape log is also kept in ~/Library/Logs/AlphaReplica.\n\n**Fixes.** The drive is never read while a session writes to it. Cockpit compositions with\nfractional-second dates are accepted. Media tools: a vendor package can be installed from Settings.",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.5/AlphaReplica-0.2.5.zip",
+  "version": "0.2.4",
+  "build": "0.2.4",
+  "notes": "**Project files.** Each project is now an `.arproj` file named after the project, in\n*Projects*. Double-click one to open it; a project file from another Mac brings its destinations\nwith it (never a password). Your existing projects are converted at the first launch.\n\n**Two kinds of settings.** The pane on the right in OFFLOAD now holds only the project's settings,\nunder *Project*. Everything about the app itself (operator, notifications, cloud accounts, media\ntools, tape drive, updates) is in **AlphaReplica › Settings… (⌘,)**.\n\nNew Project is **⌘N**, Open Project **⇧⌘O**.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.4/AlphaReplica-0.2.4.zip",
   "minimumSystemVersion": "14.0"
 }
