@@ -651,7 +651,7 @@ func main() -> Int32 {
             // The volume to destroy is the one named after --erase, checked against the tape itself
             // under the drive's claim, right before mkltfs: nothing read earlier is trusted.
             let confirmed = a.value("--erase")
-            let catalog = try TapeCatalog(url: catalogURL(a))
+            let catalog = try openCatalog(a)
             print("Formatting drive \(t(drive)) as \(t(name)) (serial \(format.serial)\(confirmed.map { ", erasing the volume \(t($0))" } ?? ""))")
             let start = Date()
             // As the TAPE pane: the catalogue records the tape and its format date, and an erased
@@ -685,7 +685,7 @@ func main() -> Int32 {
                 print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
-            let catalog = try TapeCatalog(url: catalogURL(a))
+            let catalog = try openCatalog(a)
             var opt = CopyOptions()
             if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
             opt.incremental = true
@@ -795,7 +795,7 @@ func main() -> Int32 {
             return 0
 
         case "catalog":
-            let cat = try TapeCatalog(url: catalogURL(a))
+            let cat = try openCatalog(a)
             let sub = a.positional.first ?? "list"
             switch sub {
             case "import-canister":
@@ -834,6 +834,15 @@ func main() -> Int32 {
     } catch {
         stderr("replica: \(t("\(error)"))"); return 1
     }
+}
+
+/// The catalogue, said when opening it brought an earlier file's paths to NFC (once, 0.3).
+func openCatalog(_ a: Args) throws -> TapeCatalog {
+    let c = try TapeCatalog(url: catalogURL(a))
+    if c.migratedPaths > 0 {
+        stderr("replica: \(c.migratedPaths) catalogue paths were stored decomposed and are now in Unicode NFC (one row per file); the file as it was is kept at \(t(c.beforeNFCURL.path)). Write the export again (replica catalog export) so readers see the same paths.")
+    }
+    return c
 }
 
 /// `--catalog FILE`; else, with `--simulated LIBRARY`, the library's own catalogue

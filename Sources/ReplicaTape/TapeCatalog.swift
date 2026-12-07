@@ -101,6 +101,17 @@ public final class TapeCatalog {
     /// How long a write waits for another writer (the app and `replica` share the file) before it fails.
     public static let busyTimeout: TimeInterval = 30
 
+    /// The catalogue's schema (`PRAGMA user_version`): 2 since paths are kept in NFC (0.3). A file of
+    /// an earlier version is brought up to date once, when it is opened.
+    static let schemaVersion: Int32 = 2
+
+    /// Rows whose path the opening of this catalogue turned into NFC (0 when there was nothing to do):
+    /// the export should be written again.
+    public private(set) var migratedPaths = 0
+
+    /// The copy of the catalogue taken before its paths were turned into NFC (made once).
+    public var beforeNFCURL: URL { URL(fileURLWithPath: url.path + ".before-nfc") }
+
     public static var defaultURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("AlphaReplica/tapes.sqlite")
     }
@@ -125,6 +136,12 @@ public final class TapeCatalog {
             try query("PRAGMA journal_mode", []) { mode = Self.text($0, 0) ?? "" }
             if mode.lowercased() != "wal" { try exec("PRAGMA journal_mode=WAL;") }
             if try schemaIsOld() {
+                // Paths stored before 0.3 kept whatever form the tool gave (LTFS and Canister's folders
+                // list names decomposed): a copy of the file first, once, when any row will change.
+                let version = try userVersion()
+                if version < 2, try !decomposedRows().isEmpty, !FileManager.default.fileExists(atPath: beforeNFCURL.path) {
+                    try exec("VACUUM INTO '\(beforeNFCURL.path.replacingOccurrences(of: "'", with: "''"))'")
+                }
                 try transaction {
                     try execLocked("""
                     CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
@@ -136,6 +153,8 @@ public final class TapeCatalog {
                     """)
                     // Before 0.3 the tapes table had no format date.
                     if !(try columnsLocked("tapes")).contains("formatted") { try execLocked("ALTER TABLE tapes ADD COLUMN formatted REAL") }
+                    if version < 2 { migratedPaths = try migrateToNFCLocked() }
+                    try execLocked("PRAGMA user_version = \(Self.schemaVersion)")
                 }
             }
         } catch {
@@ -145,13 +164,82 @@ public final class TapeCatalog {
         sqlite3_busy_timeout(db, Int32(clamping: Int(busyTimeout * 1000)))
     }
 
-    /// Whether the file lacks a table or column this version uses (read only).
+    /// Whether the file lacks a table or column this version uses, or is of an earlier schema (read only).
     private func schemaIsOld() throws -> Bool {
         var tables: Set<String> = []
         try query("SELECT name FROM sqlite_master WHERE type IN ('table','index')", []) { if let n = Self.text($0, 0) { tables.insert(n) } }
         guard tables.isSuperset(of: ["tapes", "files", "files_name", "erased"]) else { return true }
+        guard try userVersion() >= Self.schemaVersion else { return true }
         lock.lock(); defer { lock.unlock() }
         return !(try columnsLocked("tapes")).contains("formatted")
+    }
+
+    private func userVersion() throws -> Int32 {
+        var v: Int32 = 0
+        try query("PRAGMA user_version", []) { v = sqlite3_column_int($0, 0) }
+        return v
+    }
+
+    /// Rows whose path is not in NFC (read only; none when there is no files table yet).
+    private func decomposedRows() throws -> [FileRow] {
+        var exists = false
+        try query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='files'", []) { _ in exists = true }
+        guard exists else { return [] }
+        var out: [FileRow] = []
+        try query("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files", []) { st in
+            let r = Self.row(st)
+            if !Self.isNFC(r.path) { out.append(r) }
+        }
+        return out
+    }
+
+    /// Every path in NFC: a row stored decomposed takes its composed path; where the catalogue holds
+    /// the same file under both, the two become one row (`merged`). Inside the opening's transaction.
+    private func migrateToNFCLocked() throws -> Int {
+        var moved: [FileRow] = []
+        do {
+            let st = try prepare("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files", [])
+            defer { sqlite3_finalize(st) }
+            while sqlite3_step(st) == SQLITE_ROW {
+                let r = Self.row(st)
+                if !Self.isNFC(r.path) { moved.append(r) }
+            }
+        }
+        for old in moved {
+            var mine = old
+            mine.path = Self.key(old.path)
+            var there: FileRow?
+            do {
+                let st = try prepare("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE tape=? AND path=?", [.text(old.tape), .text(mine.path)])
+                defer { sqlite3_finalize(st) }
+                if sqlite3_step(st) == SQLITE_ROW { there = Self.row(st) }
+            }
+            let row = there.map { Self.merged($0, mine) } ?? mine
+            try runLocked("DELETE FROM files WHERE tape=? AND path=?", [.text(old.tape), .text(old.path)])
+            try runLocked("INSERT OR REPLACE INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)",
+                          [.text(row.tape), .text(row.path), .int(Int64(clamping: row.size)), row.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
+                           row.xxh64.map { .text($0) } ?? .null, row.xxh128.map { .text($0) } ?? .null])
+        }
+        return moved.count
+    }
+
+    /// One file catalogued twice (two Unicode forms of its path): the row with the most hashes (an
+    /// xxh128 over an xxh64 alone, a hash over none) wins, then the latest modification date, then
+    /// `a`; what it lacks comes from the other — its size when it has none, the other's hashes only
+    /// when both say the same size (else they may describe another version of the file).
+    static func merged(_ a: FileRow, _ b: FileRow) -> FileRow {
+        func score(_ r: FileRow) -> Int { (r.xxh128 != nil ? 2 : 0) + (r.xxh64 != nil ? 1 : 0) }
+        let aWins = score(a) != score(b) ? score(a) > score(b)
+                  : (a.modified ?? .distantPast) >= (b.modified ?? .distantPast)
+        var m = aWins ? a : b
+        let other = aWins ? b : a
+        if m.size == 0 { m.size = other.size }
+        if m.size == other.size {
+            m.xxh128 = m.xxh128 ?? other.xxh128
+            m.xxh64 = m.xxh64 ?? other.xxh64
+        }
+        m.modified = m.modified ?? other.modified
+        return m
     }
 
     private func columnsLocked(_ table: String) throws -> Set<String> {
@@ -165,6 +253,9 @@ public final class TapeCatalog {
     /// Paths are kept in Unicode's composed form (NFC, as LTFS stores names): one file named in
     /// either form is one row.
     static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping }
+
+    /// Whether `path` is stored as its NFC form, byte for byte (Swift's `==` takes both forms as equal).
+    static func isNFC(_ path: String) -> Bool { key(path).utf8.elementsEqual(path.utf8) }
 
     /// Format dates are kept to the second, as exported: the value read back is the value written.
     static func second(_ d: Date) -> Date { Date(timeIntervalSince1970: d.timeIntervalSince1970.rounded(.down)) }

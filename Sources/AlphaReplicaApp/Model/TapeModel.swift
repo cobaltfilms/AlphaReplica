@@ -62,6 +62,11 @@ final class TapeModel: ObservableObject {
         self.catalogURL = catalogURL
         self.driver = Self.makeDriver(app.settings.tape)
         reloadTapes()
+        // An earlier catalogue whose paths were just brought to NFC: the export says the same paths.
+        if let c = catalog, c.migratedPaths > 0 {
+            say("The catalogue's paths are now in one Unicode form (\(c.migratedPaths) rows); the earlier file is kept as \(c.beforeNFCURL.lastPathComponent).")
+            export()
+        }
         // Rows a session sealed but could not catalogue are added now, away from the main thread
         // (the CLI may hold the catalogue for a while).
         if let c = catalog {

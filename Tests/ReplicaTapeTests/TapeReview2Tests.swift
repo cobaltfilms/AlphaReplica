@@ -229,4 +229,99 @@ final class TapeReview2Tests: XCTestCase {
         XCTAssertTrue(LTFSDriver.readOnlyReason(log: "LTFS14078I Medium is Read-Only in this device.")?.contains("only reads") == true)
         XCTAssertNil(LTFSDriver.readOnlyReason(log: "LTFS11031I Volume mounted successfully."))
     }
+
+    // MARK: N2. paths stored decomposed before 0.3
+
+    /// A catalogue of the previous build (schema 0) holding rows written decomposed, as LTFS and
+    /// Canister's folders list names, inserted directly.
+    func oldCatalogue(_ rows: [TapeCatalog.FileRow]) throws -> URL {
+        let url = root.appendingPathComponent("tapes.sqlite")
+        do { let c = try TapeCatalog(url: url); try c.upsertTape("ARCLTO8_410", generation: 8, capacity: 0, origin: "canister") }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        for r in rows {
+            var st: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, "INSERT INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)", -1, &st, nil), SQLITE_OK)
+            let tr = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            sqlite3_bind_text(st, 1, r.tape, -1, tr); sqlite3_bind_text(st, 2, r.path, -1, tr)
+            sqlite3_bind_int64(st, 3, Int64(r.size))
+            if let m = r.modified { sqlite3_bind_double(st, 4, m.timeIntervalSince1970) } else { sqlite3_bind_null(st, 4) }
+            if let h = r.xxh64 { sqlite3_bind_text(st, 5, h, -1, tr) } else { sqlite3_bind_null(st, 5) }
+            if let h = r.xxh128 { sqlite3_bind_text(st, 6, h, -1, tr) } else { sqlite3_bind_null(st, 6) }
+            XCTAssertEqual(sqlite3_step(st), SQLITE_DONE)
+            sqlite3_finalize(st)
+        }
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA user_version = 0", nil, nil, nil), SQLITE_OK)
+        return url
+    }
+
+    func userVersion(_ url: URL) -> Int32 {
+        var db: OpaquePointer?; sqlite3_open(url.path, &db); defer { sqlite3_close(db) }
+        var st: OpaquePointer?; sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &st, nil); defer { sqlite3_finalize(st) }
+        return sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1
+    }
+
+    /// One file catalogued under both forms (an import read it decomposed, a session wrote it
+    /// composed): one row, with the best of both; a row only decomposed takes the composed path;
+    /// the file as it was is copied once beside it.
+    func testDecomposedRowsAreMergedOnceAtOpen() throws {
+        let nfd = "Sce\u{0300}ne", nfc = "Sc\u{00E8}ne"
+        let t0 = Date(timeIntervalSince1970: 1_790_000_000)
+        let url = try oldCatalogue([
+            row("ARCLTO8_410", "\(nfd)/a.mov", size: 1000, modified: t0, xxh64: "00000000000000aa"),
+            row("ARCLTO8_410", "\(nfc)/a.mov", size: 1000, modified: t0, xxh64: "00000000000000aa", xxh128: "0000000000000000000000000000bbbb"),
+            row("ARCLTO8_410", "\(nfd)/b.mov", size: 2000, modified: t0, xxh64: nil, xxh128: "0000000000000000000000000000cccc"),
+            row("ARCLTO8_410", "\(nfc)/b.mov", size: 2000, modified: t0.addingTimeInterval(60), xxh64: "00000000000000dd"),
+            row("ARCLTO8_410", "\(nfd)/c.mov", size: 3000, modified: nil),
+            row("ARCLTO8_410", "Plain/d.mov", size: 4000, modified: t0),
+        ])
+        let cat = try TapeCatalog(url: url)
+        XCTAssertEqual(cat.migratedPaths, 3)
+        let rows = try cat.files(onTape: "ARCLTO8_410")
+        XCTAssertEqual(rows.map(\.path), ["Plain/d.mov", "\(nfc)/a.mov", "\(nfc)/b.mov", "\(nfc)/c.mov"])
+        let a = rows.first { $0.path == "\(nfc)/a.mov" }, b = rows.first { $0.path == "\(nfc)/b.mov" }
+        XCTAssertEqual(a?.xxh128, "0000000000000000000000000000bbbb", "the row with the xxh128 wins")
+        XCTAssertEqual(b?.xxh128, "0000000000000000000000000000cccc", "hashes present over absent")
+        XCTAssertEqual(b?.xxh64, "00000000000000dd", "what the winner lacks comes from the other (same size)")
+        XCTAssertEqual(try cat.tape("ARCLTO8_410")?.used, 10_000, "each file counted once")
+        XCTAssertEqual(try cat.tape("ARCLTO8_410")?.fileCount, 4)
+        XCTAssertEqual(userVersion(url), TapeCatalog.schemaVersion)
+
+        // The copy of the file before: the decomposed rows are in it.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cat.beforeNFCURL.path))
+        let before = try TapeCatalog(url: cat.beforeNFCURL)   // opening it migrates the copy, fine for a look
+        XCTAssertEqual(before.migratedPaths, 3)
+
+        // Opened again: nothing to do, and nothing written (another writer holding the file does not
+        // make it wait).
+        var other: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &other), SQLITE_OK)
+        defer { sqlite3_close(other) }
+        XCTAssertEqual(sqlite3_exec(other, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let start = Date()
+        let again = try TapeCatalog(url: url, openTimeout: 0.2)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.15)
+        XCTAssertEqual(again.migratedPaths, 0)
+        sqlite3_exec(other, "COMMIT", nil, nil, nil)
+    }
+
+    /// The copy taken before the migration is made once: a second old file does not replace it.
+    func testTheCopyBeforeNFCIsMadeOnce() throws {
+        let url = try oldCatalogue([row("ARCLTO8_410", "Sce\u{0300}ne/a.mov", size: 1)])
+        let copy = URL(fileURLWithPath: url.path + ".before-nfc")
+        try Data("earlier copy".utf8).write(to: copy)
+        let cat = try TapeCatalog(url: url)
+        XCTAssertEqual(cat.migratedPaths, 1)
+        XCTAssertEqual(try String(contentsOf: copy, encoding: .utf8), "earlier copy")
+    }
+
+    /// A catalogue with nothing decomposed is not copied, and gets the new schema.
+    func testNothingDecomposedNoCopy() throws {
+        let url = try oldCatalogue([row("ARCLTO8_410", "Plain/a.mov", size: 1)])
+        let cat = try TapeCatalog(url: url)
+        XCTAssertEqual(cat.migratedPaths, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cat.beforeNFCURL.path))
+        XCTAssertEqual(userVersion(url), TapeCatalog.schemaVersion)
+    }
 }
