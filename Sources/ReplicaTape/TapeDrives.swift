@@ -19,15 +19,24 @@ public struct DriveHolder: Equatable, Sendable, Codable {
 /// One lock file per drive (`flock`), so two AlphaReplica processes — or two drivers in one — never
 /// use a drive at once. The lock goes with the process: a crash frees the drive. A driver claims
 /// a drive for a whole session and for each look at it; claims nest (counted). An exclusive claim
-/// (an eject) is taken only when this driver holds no claim on the drive, atomically, and while it
-/// lasts only its own thread may nest claims: a session of the same driver cannot slip in.
+/// (an eject) is taken only when this driver holds no claim on the drive, atomically, and returns a
+/// token: the exclusive window is the token's, from `claim(exclusive:)` to `release(_:)` of that
+/// token — whatever claims nested inside it still hold the drive then (a mount whose unmount failed
+/// keeps its own claim, never the window). While the window is open only the thread that opened it
+/// may nest claims: a session of the same driver cannot slip in.
+public struct ExclusiveClaim: Equatable, Sendable {
+    public let drive: String
+    let token: UUID
+    public init(drive: String) { self.drive = drive; token = UUID() }
+}
+
 final class DriveLocks {
     let folder: URL
     private let lock = NSLock()
     private var fds: [String: Int32] = [:]
     private var counts: [String: Int] = [:]
-    /// The thread that holds an exclusive claim on a drive.
-    private var exclusive: [String: pthread_t] = [:]
+    /// The open exclusive window on a drive: its token, and the thread that may nest claims in it.
+    private var exclusive: [String: (token: UUID, thread: pthread_t)] = [:]
 
     init(folder: URL) { self.folder = folder }
 
@@ -45,15 +54,23 @@ final class DriveLocks {
         var description: String { "Drive \(drive) is in use by this AlphaReplica." }
     }
 
-    /// Takes the drive (or counts one more claim when this driver already has it). `exclusive`: only
-    /// when this driver holds no claim on it (else `HeldHere`), checked and taken in one step.
-    func claim(_ drive: String, exclusive wanted: Bool = false) throws {
+    /// Takes the drive (or counts one more claim when this driver already has it). Refused
+    /// (`HeldHere`) from any thread but the window's while an exclusive window is open on it.
+    func claim(_ drive: String) throws { _ = try claim(drive, exclusive: false) }
+
+    /// Takes the drive only when this driver holds no claim on it (else `HeldHere`), checked and
+    /// taken in one step, and opens the exclusive window: closed by `release(_:)` of the token.
+    func claimExclusively(_ drive: String) throws -> ExclusiveClaim {
+        try claim(drive, exclusive: true)!
+    }
+
+    private func claim(_ drive: String, exclusive wanted: Bool) throws -> ExclusiveClaim? {
         lock.lock(); defer { lock.unlock() }
         if let n = counts[drive], n > 0 {
             if wanted { throw HeldHere(drive: drive) }
-            if let owner = exclusive[drive], pthread_equal(owner, pthread_self()) == 0 { throw HeldHere(drive: drive) }
+            if let w = exclusive[drive], pthread_equal(w.thread, pthread_self()) == 0 { throw HeldHere(drive: drive) }
             counts[drive] = n + 1
-            return
+            return nil
         }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let fd = open(url(drive).path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
@@ -72,11 +89,34 @@ final class DriveLocks {
         _ = me.withCString { pwrite(fd, $0, strlen($0), 0) }
         fds[drive] = fd
         counts[drive] = 1
-        if wanted { exclusive[drive] = pthread_self() }
+        guard wanted else { return nil }
+        let c = ExclusiveClaim(drive: drive)
+        exclusive[drive] = (c.token, pthread_self())
+        return c
     }
 
     func release(_ drive: String) {
         lock.lock(); defer { lock.unlock() }
+        releaseLocked(drive)
+    }
+
+    /// Closes the exclusive window of `claim` and gives back the claim it took, whatever nested
+    /// claims still hold the drive (they now nest from any thread). A token that is not the open
+    /// window's does nothing.
+    func release(_ claim: ExclusiveClaim) {
+        lock.lock(); defer { lock.unlock() }
+        guard let w = exclusive[claim.drive], w.token == claim.token else { return }
+        exclusive[claim.drive] = nil
+        releaseLocked(claim.drive)
+    }
+
+    /// Whether an exclusive window is open on the drive.
+    func isExclusive(_ drive: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return exclusive[drive] != nil
+    }
+
+    private func releaseLocked(_ drive: String) {
         guard let n = counts[drive], n > 0 else { return }
         if n > 1 { counts[drive] = n - 1; return }
         counts[drive] = 0

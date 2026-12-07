@@ -392,7 +392,7 @@ final class SpreadReviewTests: ReviewCase {
 final class FakeLTFS {
     let dir: URL
     let drv: LTFSDriver
-    let flag: URL, ranLTFS: URL, ranUmount: URL, ejected: URL, keepsTape: URL
+    let flag: URL, ranLTFS: URL, ranUmount: URL, ejected: URL, keepsTape: URL, failUmount: URL
     /// The ltfs on the mount point belongs to another living process (pid 4242) when true.
     let foreign = ReviewBox(false)
     var mp: URL { drv.mountPoint("1") }
@@ -403,6 +403,7 @@ final class FakeLTFS {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         flag = dir.appendingPathComponent("mounted-1"); ranLTFS = dir.appendingPathComponent("ran-ltfs"); ranUmount = dir.appendingPathComponent("ran-umount")
         ejected = dir.appendingPathComponent("ejected"); keepsTape = dir.appendingPathComponent("keeps-tape")
+        failUmount = dir.appendingPathComponent("fail-umount")
         func tool(_ name: String, _ body: String) throws -> URL {
             let u = dir.appendingPathComponent(name)
             try "#!/bin/sh\n\(body)\n".write(to: u, atomically: true, encoding: .utf8)
@@ -418,7 +419,12 @@ final class FakeLTFS {
         exit 0
         """)
         drv = LTFSDriver(ltfs: ltfs, mkltfs: nil, mounts: dir.appendingPathComponent("Application Support/AlphaReplica/Mounts"), logs: dir.appendingPathComponent("Logs"))
-        drv.umountTool = try tool("umount", "echo \"$@\" >> '\(ranUmount.path)'\nrm -f '\(flag.path)'\nsleep 0.2")
+        drv.umountTool = try tool("umount", """
+        echo "$@" >> '\(ranUmount.path)'
+        if [ -f '\(failUmount.path)' ]; then rm -f '\(failUmount.path)'; exit 1; fi
+        rm -f '\(flag.path)'
+        sleep 0.2
+        """)
         let flagPath = flag.path
         drv.mountStateOverride = { _ in fm.fileExists(atPath: flagPath) ? false : nil }
         drv.deviceStateOverride = { _ in fm.fileExists(atPath: flagPath) ? .mounted : .folder }
@@ -437,6 +443,8 @@ final class FakeLTFS {
     func otherProcessMounts() { foreign.value = true; FileManager.default.createFile(atPath: flag.path, contents: nil) }
     /// The drive keeps its cartridge though LTFS was asked to eject it.
     func keepTape() { FileManager.default.createFile(atPath: keepsTape.path, contents: nil) }
+    /// The next umount fails (a file still open on the tape).
+    func failNextUmount() { FileManager.default.createFile(atPath: failUmount.path, contents: nil) }
 }
 
 /// Drive 0 is a simulated folder tape, drive 1 the fake LTFS drive.
