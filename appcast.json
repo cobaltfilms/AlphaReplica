@@ -1,7 +1,7 @@
 {
-  "version": "0.2.7",
-  "build": "0.2.7",
-  "notes": "**AlphaReplica's own LTFS.** TAPE no longer needs Canister: AlphaReplica now ships LTFS, the\nfile system LTO tapes are written with (IBM's open-source reference implementation, version\n2.4.9.1, the same code Canister uses, here in a newer release). Only macFUSE remains to install.\nIt formats, writes, reads back and seals tapes at the same speed as Canister's LTFS, and tapes\nwritten by one read with the other. On Apple-silicon Macs; an Intel Mac keeps using an installed\nLTFS (Canister's or your drive vendor's) for now. Settings › Tape's checks say which LTFS is in use.\n\n**Command line.** `replica tape format --name NAME --drive N` formats a tape from Terminal, as the\nTAPE pane does. A tape that already holds an LTFS volume is erased only with `--erase` and that\nvolume's exact name.",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.7/AlphaReplica-0.2.7.zip",
+  "version": "0.2.8",
+  "build": "0.2.8",
+  "notes": "**Tape safety fixes.** Formatting reads the tape in the drive again first: it erases only the\nvolume whose name you typed, and never formats a tape holding an LTFS volume you did not ask to\nerase. Check the drive no longer unmounts a tape another AlphaReplica session is writing (`replica`\nin Terminal); it still releases one left mounted by an AlphaReplica that quit or crashed. A session\nwhose tape is unmounted behind its back stops and seals nothing more. `replica tape format --erase`\nrefuses a tape that reads blank. A session now also stops before the read-back when LTFS cannot write its index, so nothing is sealed before the index naming it is on tape. A drive held by another AlphaReplica session shows an error in the TAPE pane instead of its tape.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.2.8/AlphaReplica-0.2.8.zip",
   "minimumSystemVersion": "14.0"
 }
