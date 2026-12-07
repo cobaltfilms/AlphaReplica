@@ -1,4 +1,5 @@
 import Foundation
+import ReplicaEngine
 
 /// A tape drive as AlphaReplica uses it: what is loaded, format it, mount it as
 /// a folder (LTFS), unmount. Writing and verifying go through the normal copy
@@ -10,15 +11,32 @@ public protocol TapeDriver: AnyObject {
     /// Throws when the drive is empty or another program holds it.
     func tapeInfo(in drive: String) throws -> TapeInfo?
     func format(drive: String, _ format: TapeFormat) throws
-    func mount(drive: String) throws -> URL
+    /// Mounts the tape as a folder (read-only when asked). The drive stays claimed until `unmount`.
+    func mount(drive: String, readOnly: Bool) throws -> URL
     func unmount(drive: String) throws
     /// Writes the tape's index now (the tape is mounted for writing). A driver that cannot does nothing.
     func syncIndex(drive: String) throws
     func preflight() -> [PreflightCheck]
+    /// Another program, or another AlphaReplica process, holds the drive: it must not be opened.
+    /// Answered without opening the drive.
+    func holder(of drive: String) -> DriveHolder?
+    /// Takes the drive for this driver (a session claims it from its first look to its last write),
+    /// so no other AlphaReplica process uses it meanwhile. Claims nest; each needs its `release`.
+    func claim(drive: String) throws
+    func release(drive: String)
+    /// What the copy engine should do on these drives besides writing (a simulated drive's speed or
+    /// failure); nil for a real drive.
+    func copyHooks(for drives: [String]) -> CopyTestHooks?
 }
 
 public extension TapeDriver {
     func syncIndex(drive: String) throws {}
+    func holder(of drive: String) -> DriveHolder? { nil }
+    func claim(drive: String) throws {}
+    func release(drive: String) {}
+    func copyHooks(for drives: [String]) -> CopyTestHooks? { nil }
+    /// Mounted for writing.
+    func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
     /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
     func loadedTape(in drive: String) throws -> String? { try tapeInfo(in: drive)?.name }
     /// The defaults Canister uses (Discovery Channel layout, compression on), on a tape that holds no LTFS volume.
@@ -111,36 +129,118 @@ public struct PreflightCheck: Equatable, Sendable {
 public struct TapeError: Error, CustomStringConvertible {
     public let description: String
     public init(_ d: String) { description = d }
+    /// The drive holds no cartridge.
+    public static func noTape(_ drive: String) -> TapeError { TapeError("No tape in drive \(drive).") }
+    public var isNoTape: Bool { description.hasPrefix("No tape in drive ") }
 }
 
 // MARK: - Simulated tapes (tests, demos, dry runs)
 
-/// A "library" folder where each sub-folder is a tape and one drive slot holds one of them.
-/// Lets the whole write → verify → catalogue → restore path run without hardware.
+/// A simulated library: a folder where each sub-folder is a tape, and `driveCount` drives that each
+/// hold one tape, a blank one, or nothing. Lets the whole write → verify → catalogue → restore path
+/// run without hardware, with several drives.
+///
+/// What each drive holds, and which drive "another program" holds, is kept in the library
+/// (`.drives.json`), so the app and `replica --simulated` see the same library, as they would see
+/// real drives; each drive has a lock file (`.drives/`) like LTFS's. A drive never loaded holds a
+/// blank tape. Speed and failures (`simulate`) belong to one driver object.
 public final class FolderTapeDriver: TapeDriver {
     public let name = "Simulated tape library"
     public let library: URL
-    public private(set) var loaded: String?
-    private var formatted: Set<String> = []
+    public let driveCount: Int
 
-    public init(library: URL) {
-        self.library = library
-        try? FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
-        formatted = Set((try? FileManager.default.contentsOfDirectory(atPath: library.path))?.filter { !$0.hasPrefix(".") } ?? [])
+    public enum Slot: Codable, Equatable, Sendable {
+        case empty, blank
+        case tape(String)
     }
 
-    /// Put a tape in the drive (`nil` = blank tape).
-    public func load(_ tape: String?) { loaded = tape }
+    struct State: Codable {
+        var slots: [String: Slot] = [:]
+        var holders: [String: DriveHolder] = [:]
+    }
 
-    public func drives() throws -> [TapeDrive] { [TapeDrive(id: "0", model: "Simulated LTO", serial: "SIM0001")] }
     /// Native capacity of a simulated tape: its generation's, else LTO-8's.
     public var capacity: (String) -> UInt64 = { LTOGeneration.capacity[TapeName.generation($0) ?? 8] ?? 12_000_000_000_000 }
 
+    private let lock = NSLock()
+    private let locks: DriveLocks
+    private var mountHeld: Set<String> = []
+    private var mounted: [String: URL] = [:]
+    /// How many times each drive was opened (a look, a mount, a format): a drive another program holds stays at 0.
+    public private(set) var opens: [String: Int] = [:]
+
+    struct Simulation { var bytesPerSecond: Double?; var failAfterBytes: UInt64?; var written: UInt64 = 0; var started: Date? }
+    private var simulations: [String: Simulation] = [:]
+
+    public init(library: URL, driveCount: Int = 1) {
+        self.library = library
+        self.driveCount = max(1, driveCount)
+        locks = DriveLocks(folder: library.appendingPathComponent(".drives", isDirectory: true))
+        try? FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+    }
+
+    var stateURL: URL { library.appendingPathComponent(".drives.json") }
+
+    func readState() -> State {
+        (try? JSONDecoder().decode(State.self, from: Data(contentsOf: stateURL))) ?? State()
+    }
+
+    func changeState(_ f: (inout State) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        var s = readState()
+        f(&s)
+        if let d = try? JSONEncoder().encode(s) { try? d.write(to: stateURL, options: .atomic) }
+    }
+
+    func isFormatted(_ tape: String) -> Bool {
+        var dir: ObjCBool = false
+        return TapeName.isSafe(tape) && FileManager.default.fileExists(atPath: library.appendingPathComponent(tape).path, isDirectory: &dir) && dir.boolValue
+    }
+
+    public func slot(_ drive: String) -> Slot { readState().slots[drive] ?? .blank }
+
+    /// Put a tape in `drive` (`nil` = a blank tape). A name the library has no folder for is a blank tape.
+    public func load(_ tape: String?, in drive: String = "0") { changeState { $0.slots[drive] = tape.map { .tape($0) } ?? .blank } }
+    /// Take the tape out: the drive is empty.
+    public func unload(_ drive: String) { changeState { $0.slots[drive] = .empty } }
+    /// Another program (Canister…) mounts `drive`: AlphaReplica must not open it. nil gives it back.
+    public func holdByOtherProgram(_ drive: String, owner: String?, tape: String? = nil) {
+        changeState { $0.holders[drive] = owner.map { DriveHolder(owner: $0, tape: tape) } }
+    }
+    /// The drive writes at `bytesPerSecond` at most, and/or loses every file once `failAfterBytes` are written.
+    public func simulate(drive: String, bytesPerSecond: Double? = nil, failAfterBytes: UInt64? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        simulations[drive] = (bytesPerSecond == nil && failAfterBytes == nil) ? nil : Simulation(bytesPerSecond: bytesPerSecond, failAfterBytes: failAfterBytes)
+    }
+
+    public func drives() throws -> [TapeDrive] {
+        (0..<driveCount).map { TapeDrive(id: "\($0)", model: "Simulated LTO", serial: String(format: "SIM%04d", $0 + 1)) }
+    }
+
+    func check(_ drive: String) throws {
+        guard let n = Int(drive), (0..<driveCount).contains(n), String(n) == drive else { throw TapeError("There is no drive \(drive) in the simulated library.") }
+        if let h = readState().holders[drive] { throw TapeError("Drive \(drive) is in use by \(h.description). AlphaReplica leaves it alone until it is unmounted.") }
+    }
+
+    func opened(_ drive: String) { lock.lock(); opens[drive, default: 0] += 1; lock.unlock() }
+
+    public func holder(of drive: String) -> DriveHolder? { readState().holders[drive] ?? locks.holder(drive) }
+    public func claim(drive: String) throws { try check(drive); try locks.claim(drive) }
+    public func release(drive: String) { locks.release(drive) }
+
     public func tapeInfo(in drive: String) throws -> TapeInfo? {
-        guard let t = loaded, formatted.contains(t) else { return nil }
-        let cap = capacity(t)
-        let used = Self.bytes(in: library.appendingPathComponent(t, isDirectory: true))
-        return TapeInfo(name: t, free: cap > used ? cap - used : 0, total: cap)
+        try claim(drive: drive)
+        defer { release(drive: drive) }
+        opened(drive)
+        switch slot(drive) {
+        case .empty: throw TapeError.noTape(drive)
+        case .blank: return nil
+        case .tape(let t):
+            guard isFormatted(t) else { return nil }
+            let cap = capacity(t)
+            let used = Self.bytes(in: library.appendingPathComponent(t, isDirectory: true))
+            return TapeInfo(name: t, free: cap > used ? cap - used : 0, total: cap)
+        }
     }
 
     static func bytes(in folder: URL) -> UInt64 {
@@ -156,27 +256,75 @@ public final class FolderTapeDriver: TapeDriver {
     public func format(drive: String, _ format: TapeFormat) throws {
         let name = format.name
         guard TapeName.isSafe(name) else { throw TapeError("“\(TapeName.safeFileName(name))” is not a usable tape name.") }
-        if let current = loaded, formatted.contains(current) {
+        try claim(drive: drive)
+        defer { release(drive: drive) }
+        opened(drive)
+        let s = slot(drive)
+        if s == .empty { throw TapeError.noTape(drive) }
+        if case .tape(let current) = s, isFormatted(current) {
             guard format.erase else { throw TapeError("The tape in drive \(drive) holds the LTFS volume \(current); erase it to format it again.") }
             try? FileManager.default.removeItem(at: library.appendingPathComponent(current))
-            formatted.remove(current)
         }
         let u = library.appendingPathComponent(name)
         try? FileManager.default.removeItem(at: u)
         try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
-        formatted.insert(name)
-        loaded = name
+        load(name, in: drive)
     }
 
-    public func mount(drive: String) throws -> URL {
-        guard let t = loaded, formatted.contains(t) else { throw TapeError("No LTFS tape in the drive.") }
-        return library.appendingPathComponent(t, isDirectory: true)
+    public func mount(drive: String, readOnly: Bool) throws -> URL {
+        lock.lock(); let held = mountHeld.contains(drive); lock.unlock()
+        if !held { try claim(drive: drive) }
+        opened(drive)
+        guard case .tape(let t) = slot(drive), isFormatted(t) else {
+            if !held { release(drive: drive) }
+            throw TapeError(slot(drive) == .empty ? "No tape in drive \(drive)." : "No LTFS tape in drive \(drive).")
+        }
+        let root = library.appendingPathComponent(t, isDirectory: true)
+        lock.lock(); mountHeld.insert(drive); mounted[drive] = root; lock.unlock()
+        return root
     }
 
-    public func unmount(drive: String) throws {}
+    public func unmount(drive: String) throws {
+        lock.lock(); let held = mountHeld.remove(drive) != nil; mounted[drive] = nil; lock.unlock()
+        if held { release(drive: drive) }
+    }
 
     public func preflight() -> [PreflightCheck] {
-        [PreflightCheck(title: "Simulated library", state: .ok, detail: library.path)]
+        var c = [PreflightCheck(title: "Simulated library", state: .ok, detail: library.path)]
+        for (d, h) in readState().holders.sorted(by: { $0.key < $1.key }) {
+            c.append(PreflightCheck(title: "Drive \(d)", state: .warning, detail: "In use by \(h.description). AlphaReplica leaves it alone until it is unmounted."))
+        }
+        return c
+    }
+
+    /// A drive's speed is kept file by file (the engine waits after each file written there), and a
+    /// failing drive loses every file written once its limit is passed (the file is emptied: the
+    /// write's own check sees it).
+    public func copyHooks(for drives: [String]) -> CopyTestHooks? {
+        lock.lock(); let any = drives.contains { simulations[$0] != nil }; lock.unlock()
+        guard any else { return nil }
+        var h = CopyTestHooks()
+        h.afterFileWritten = { [weak self] _, _, url in self?.written(url) }
+        return h
+    }
+
+    func written(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        lock.lock()
+        guard let (drive, _) = mounted.first(where: { path.hasPrefix($0.value.standardizedFileURL.path + "/") }), var sim = simulations[drive] else { lock.unlock(); return }
+        let size = UInt64((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)??.uint64Value ?? 0)
+        let start = sim.started ?? Date()
+        sim.started = start
+        sim.written += size
+        simulations[drive] = sim
+        lock.unlock()
+        if let limit = sim.failAfterBytes, sim.written > limit, let h = FileHandle(forWritingAtPath: path) {
+            try? h.truncate(atOffset: 0); try? h.close()
+        }
+        if let speed = sim.bytesPerSecond, speed > 0 {
+            let due = start.addingTimeInterval(Double(sim.written) / speed).timeIntervalSinceNow
+            if due > 0 { Thread.sleep(forTimeInterval: due) }
+        }
     }
 }
 
@@ -232,15 +380,22 @@ public final class LTFSDriver: TapeDriver {
     /// Where this driver mounts tapes and keeps ltfs's messages (the static folders, except in tests).
     let mounts: URL
     let logs: URL
+    /// One lock file per drive beside the mount points: two AlphaReplica processes (the app and
+    /// `replica`) never use one drive at once.
+    let locks: DriveLocks
+    private let stateLock = NSLock()
+    private var mountHeld: Set<String> = []
 
     /// For tests: explicit tools and folders.
     init(ltfs: URL?, mkltfs: URL?, config: URL? = nil, mounts: URL, logs: URL) {
         self.ltfs = ltfs; self.mkltfs = mkltfs; self.config = config; self.mounts = mounts; self.logs = logs
+        locks = DriveLocks(folder: mounts)
     }
 
     public init() {
         mounts = Self.mountRoot
         logs = Self.logFolder
+        locks = DriveLocks(folder: Self.mountRoot)
         if let own = Self.ownLTFS(), let conf = try? Self.writeConfig(plugins: own.appendingPathComponent("lib/ltfs"), folder: Self.configFolder) {
             ltfs = own.appendingPathComponent("bin/ltfs")
             mkltfs = own.appendingPathComponent("bin/mkltfs")
@@ -355,29 +510,50 @@ public final class LTFSDriver: TapeDriver {
     public struct Busy: Equatable, Sendable { public var pid: Int32; public var owner: String; public var tape: String?; public var mountPoint: String }
 
     public static func busy(drive: String, processList: String? = nil) -> Busy? {
+        busyDrives(processList: processList)[drive]
+    }
+
+    /// Every drive an ltfs process holds, by device name, read from the process list only.
+    public static func busyDrives(processList: String? = nil) -> [String: Busy] {
         let text: String
         if let processList { text = processList } else {
             let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-axww", "-o", "pid=,command="]
             let out = Pipe(); p.standardOutput = out
-            guard (try? p.run()) != nil else { return nil }
+            guard (try? p.run()) != nil else { return [:] }
             text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
         }
+        var found: [String: Busy] = [:]
         for raw in text.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard let sp = line.firstIndex(of: " "), let pid = Int32(line[..<sp]) else { continue }
             let cmd = String(line[line.index(after: sp)...])
-            guard cmd.contains("/ltfs "), cmd.contains("devname=\(drive) ") || cmd.hasSuffix("devname=\(drive)") else { continue }
+            guard cmd.contains("/ltfs "), let r = cmd.range(of: #"devname=[^ ]+"#, options: .regularExpression) else { continue }
+            let drive = String(cmd[r].dropFirst(8))
             // AlphaReplica may run Canister's ltfs binary: tell them apart by the mount point.
             let owner = cmd.contains("AlphaReplica/Mounts/") ? "AlphaReplica" : cmd.contains("/canister/") ? "Canister" : "another program"
             let tape = cmd.range(of: #"volname=[^ ]+"#, options: .regularExpression).map { String(cmd[$0].dropFirst(8)) }
             let afterTool = cmd.components(separatedBy: "/ltfs ").dropFirst().first ?? ""
             let mp = afterTool.components(separatedBy: " -o ").first ?? ""
-            return Busy(pid: pid, owner: owner, tape: tape, mountPoint: mp)
+            if found[drive] == nil { found[drive] = Busy(pid: pid, owner: owner, tape: tape, mountPoint: mp) }
         }
-        return nil
+        return found
     }
 
+    /// Another program's ltfs on the drive (not on this driver's mount point), else another
+    /// AlphaReplica process holding the drive's lock. The drive itself is not opened.
+    public func holder(of drive: String) -> DriveHolder? {
+        if let b = Self.busy(drive: drive), b.mountPoint != mountPoint(drive).path {
+            return DriveHolder(owner: b.owner, pid: b.pid, tape: b.tape, mountPoint: b.mountPoint)
+        }
+        return locks.holder(drive)
+    }
+
+    public func claim(drive: String) throws { try locks.claim(drive) }
+    public func release(drive: String) { locks.release(drive) }
+
+    /// LTFS, mkltfs, macFUSE, then every drive: one another program holds is only named (from the
+    /// process list); the drives are listed by LTFS only when no ltfs process holds any of them.
     public func preflight() -> [PreflightCheck] {
         var c: [PreflightCheck] = []
         if let ltfs {
@@ -391,14 +567,18 @@ public final class LTFSDriver: TapeDriver {
         c.append(PreflightCheck(title: "mkltfs", state: mkltfs == nil ? .warning : .ok, detail: mkltfs?.path ?? "Needed only to format new tapes."))
         c.append(PreflightCheck(title: "macFUSE \(Self.macFUSEVersion ?? "")", state: Self.macFUSEInstalled ? .ok : .failed,
                                 detail: Self.macFUSEInstalled ? "installed" : "LTFS mounts through macFUSE; it is not installed (macfuse.github.io)."))
-        if let b = Self.busy(drive: "0") {
-            c.append(PreflightCheck(title: "Drive 0", state: .warning,
-                                    detail: "In use by \(b.owner)\(b.tape.map { ": \($0) is mounted" } ?? ""). AlphaReplica leaves it alone until it is unmounted."))
-        } else if ltfs != nil {
+        let busy = Self.busyDrives()
+        for (id, b) in busy.sorted(by: { $0.key < $1.key }) {
+            let ours = b.mountPoint == mountPoint(id).path
+            c.append(PreflightCheck(title: "Drive \(id)", state: ours ? .ok : .warning,
+                                    detail: ours ? "Mounted by AlphaReplica\(b.tape.map { ": \($0)" } ?? "")."
+                                                 : "In use by \(b.owner)\(b.tape.map { ": \($0) is mounted" } ?? ""). AlphaReplica leaves it alone until it is unmounted."))
+        }
+        if busy.isEmpty && ltfs != nil {
             let d = (try? drives()) ?? []
             c.append(PreflightCheck(title: "Drives", state: d.isEmpty ? .warning : .ok,
                                     detail: d.isEmpty ? "No tape drive answered. Check the SAS/Thunderbolt adapter and power."
-                                                      : d.map { "\($0.model) (\($0.id))" }.joined(separator: ", ")))
+                                                      : d.map { "\($0.model) (\($0.id))" + (locks.holder($0.id).map { ", in use by \($0.owner)" } ?? "") }.joined(separator: ", ")))
         }
         c.append(PreflightCheck(title: "Firmware", state: .ok,
                                 detail: "Drive firmware updates: use Canister's LTO maintenance or the vendor tool (HPE L&TT, IBM ITDT) for now."))
@@ -476,11 +656,13 @@ public final class LTFSDriver: TapeDriver {
     /// nil: a blank tape (never partitioned, or wiped). An empty drive throws "No tape in drive …".
     public func tapeInfo(in drive: String) throws -> TapeInfo? {
         try refuseIfBusy(drive)
+        try claim(drive: drive)
+        defer { release(drive: drive) }
         let wasMounted = Self.mountState(mountPoint(drive)) != nil
         let mp: URL
         do { mp = try mount(drive: drive, readOnly: true) } catch let e as TapeError {
             if e.description.contains(Self.notPartitioned) { return nil }
-            if e.description.contains(Self.noMedium) { throw TapeError("No tape in drive \(drive).") }
+            if e.description.contains(Self.noMedium) { throw TapeError.noTape(drive) }
             throw e
         }
         defer { if !wasMounted { try? unmount(drive: drive) } }
@@ -529,18 +711,39 @@ public final class LTFSDriver: TapeDriver {
     public func format(drive: String, _ format: TapeFormat) throws {
         if let why = format.problems.first { throw TapeError(why) }
         try refuseIfBusy(drive)
+        try claim(drive: drive)
+        defer { release(drive: drive) }
         try unmount(drive: drive)
         guard mkltfs != nil else { throw TapeError("mkltfs is not installed on this Mac.") }
         try run(mkltfs, mkltfsArguments(format.mkltfsArguments(drive: drive)), timeout: 3600)
     }
 
-    public func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
+    public func mount(drive: String, readOnly: Bool) throws -> URL { try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: false) }
 
     /// Starts `ltfs -f` (it stays running while the tape is mounted) and waits until the mount
     /// point is an LTFS volume, ltfs gives up, or `timeout` passes. A writable mount already in
-    /// place is reused; a read-only one is unmounted first when writing is asked for.
-    func mount(drive: String, readOnly: Bool, timeout: TimeInterval = 600) throws -> URL {
+    /// place is reused; a read-only one is unmounted first when writing is asked for. The drive is
+    /// claimed until `unmount`. `ejectAtUnmount`: LTFS's `eject` option, the cartridge comes out
+    /// once unmounted (to confirm on the archive Mac's drives, SPEC § 3.8 step 0).
+    public func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool, timeout: TimeInterval = 600) throws -> URL {
         try refuseIfBusy(drive)
+        stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
+        if !held { try claim(drive: drive) }
+        do {
+            let mp = try mountClaimed(drive: drive, readOnly: readOnly, eject: ejectAtUnmount, timeout: timeout)
+            stateLock.lock(); mountHeld.insert(drive); stateLock.unlock()
+            return mp
+        } catch {
+            if !held { release(drive: drive) }
+            throw error
+        }
+    }
+
+    func mount(drive: String, readOnly: Bool, timeout: TimeInterval) throws -> URL {
+        try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: false, timeout: timeout)
+    }
+
+    private func mountClaimed(drive: String, readOnly: Bool, eject: Bool, timeout: TimeInterval) throws -> URL {
         let mp = mountPoint(drive)
         if let ro = Self.mountState(mp) {
             if readOnly || !ro { return mp }
@@ -557,7 +760,7 @@ public final class LTFSDriver: TapeDriver {
 
         let p = Process()
         p.executableURL = ltfs
-        p.arguments = ltfsArguments(Self.mountArguments(mountPoint: mp.path, drive: drive, readOnly: readOnly))
+        p.arguments = ltfsArguments(Self.mountArguments(mountPoint: mp.path, drive: drive, readOnly: readOnly, eject: eject))
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = fh
         p.standardError = fh
@@ -583,9 +786,9 @@ public final class LTFSDriver: TapeDriver {
     public static let indexMinutes = 30
 
     /// Canister's options, with the index written less often; read-only when only the name is needed.
-    static func mountArguments(mountPoint: String, drive: String, readOnly: Bool) -> [String] {
+    static func mountArguments(mountPoint: String, drive: String, readOnly: Bool, eject: Bool = false) -> [String] {
         [mountPoint, "-o", "devname=\(drive)", "-o", "sync_type=time@\(indexMinutes)", "-o", "daemon_timeout=600"]
-            + (readOnly ? ["-o", "ro"] : []) + ["-f"]
+            + (readOnly ? ["-o", "ro"] : []) + (eject ? ["-o", "eject"] : []) + ["-f"]
     }
 
     /// Asks LTFS to write its index now (its `ltfs.sync` attribute on the volume's root).
@@ -598,9 +801,14 @@ public final class LTFSDriver: TapeDriver {
         }
     }
 
-    /// Unmounts and waits for ltfs to write its index and exit.
+    /// Unmounts and waits for ltfs to write its index and exit; the mount's claim on the drive ends.
     public func unmount(drive: String) throws {
         let mp = mountPoint(drive)
+        defer {
+            stateLock.lock(); let held = mountHeld.remove(drive) != nil; stateLock.unlock()
+            if held && Self.mountState(mp) == nil { release(drive: drive) }
+            else if held { stateLock.lock(); mountHeld.insert(drive); stateLock.unlock() }
+        }
         guard Self.mountState(mp) != nil else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/sbin/umount")

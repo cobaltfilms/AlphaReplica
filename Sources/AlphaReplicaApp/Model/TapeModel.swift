@@ -134,7 +134,7 @@ final class TapeModel: ObservableObject {
         // Reading the drive ends by unmounting it: never while a session writes to it.
         guard session == nil, busy == nil else { return }
         let d = driver, drive = settings.drive, sim = isSimulated
-        if let f = d as? FolderTapeDriver { f.load(simulatedLoad) }
+        if let f = d as? FolderTapeDriver { f.load(simulatedLoad, in: drive) }
         driveStatus = "Checking…"
         tapeInDrive = false
         Task.detached(priority: .userInitiated) {

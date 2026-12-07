@@ -78,6 +78,11 @@ public final class TapeSession {
         if units.isEmpty && !refused.isEmpty {
             return Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
         }
+        // The drive is this session's from the first look to the last write: no other AlphaReplica
+        // process (the CLI beside the app) can take it in between.
+        try driver.claim(drive: drive)
+        defer { driver.release(drive: drive) }
+        let hooks = driver.copyHooks(for: [drive])
         onEvent(.status("Checking the tape in drive \(drive)"))
         let loaded = try driver.loadedTape(in: drive)
         let gen = generation ?? TapeName.generation(tape)
@@ -154,6 +159,7 @@ public final class TapeSession {
             catch { result.failedUnits.append((u.name, "\(error)")); continue }
             onEvent(.status("Writing \(u.name) to \(tape)/\(u.pathOnTape)"))
             let engine = CopyEngine(journal: jobs)
+            if let hooks { engine.hooks = hooks }
             self.engine = engine
             var spec = CopyJobSpec(source: u.source, destinations: [dest], options: writeOnly)
             do {
@@ -183,6 +189,7 @@ public final class TapeSession {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
             onEvent(.status("Reading back \(u.name) from \(tape)"))
             let engine = CopyEngine(journal: jobs)
+            if let hooks { engine.hooks = hooks }
             self.engine = engine
             do {
                 let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }
@@ -242,6 +249,8 @@ public enum TapeRestore {
     /// `paths` are relative to the tape root (files or folders). They land under `destination` with the same structure.
     public static func restore(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
                                destination: URL, onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
+        try driver.claim(drive: drive)
+        defer { driver.release(drive: drive) }
         let loaded = try driver.loadedTape(in: drive)
         guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
         let root = try driver.mount(drive: drive)

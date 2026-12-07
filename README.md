@@ -78,7 +78,9 @@ replica verify /Volumes/RAID/PEX/DAY04/A012_SXS
 replica hash clip.mov --hash xxh64,xxh128
 replica copy … --certificate ~/Reports --project "Projet Exemple" --author "A. Dupont" --pictures
 replica copy /Volumes/NAVETTE_03 /Volumes/RAID --incremental   # shuttle: only what is not sealed yet
-replica tapes [--loaded]                                        # LTFS drives + preflight; --loaded names each tape (read-only mount)
+replica tapes [--loaded]                                        # LTFS drives, who holds each, preflight; --loaded names each tape (read-only mount)
+replica tape format --name ARCLTO8_118 --drive 1                # LTFS format, recorded in the catalogue with its date
+replica tapes --simulated ~/SimLibrary --drives 2 --loaded      # the tape commands on a simulated library (no drive)
 replica tape write /Volumes/RAID/PEX --tape TAPE_001 --drive 0   # archive to the loaded tape: write, read back, seal; prints both speeds
 replica catalog import-canister "<Canister data folder>" --pad 3
 replica catalog search A009C014

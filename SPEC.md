@@ -524,7 +524,21 @@ production tape without Paul.
    Canister's catalogues…*, the export folder, *Export now*). `TapeModel.importCanister` and
    `replica catalog import-canister` unchanged. Checked with `--snapshot --tape` and
    `--snapshot-settings --tab tape`.
-3. **Drives: a simulated library with several drives, one lock per drive, a scheduler.**
+3. **Drives: a simulated library with several drives, one lock per drive, a scheduler.** — **done
+   2026-12-07** (simulated; the archive Mac check below remains). `FolderTapeDriver(library:driveCount:)`
+   keeps what each drive holds, and which one "another program" holds, in the library
+   (`.drives.json`), so the app and `replica --simulated LIBRARY` see one library; a speed is kept
+   file by file and a failure empties every file written once the limit is passed (`copyHooks`). Each
+   driver claims a drive through a lock file (`flock`, LTFS: beside the mount points) for each look,
+   mount and format, and a session for its whole length (claims nest); `holder(of:)` names another
+   program (process list) or another AlphaReplica process (the lock's pid) without opening the drive.
+   `TapeDriveScheduler` (`TapeDrives.swift`): the § 10 decision table (plus *look first* while a
+   drive's content is unknown), when to look again, jobs started as their tapes arrive. `replica
+   tapes` lists every drive and who holds it (`heldBy` in `--json`; `busy` kept for 0.2 readers).
+   Found on the way: `TapePath.destination` refused every item on a tape under `/private/tmp`
+   (Foundation drops "/private" only from paths that exist); `TapeFormatting` now refuses any name
+   the catalogue knows (two cartridges, one name), not only one with files. Not wired into the app
+   yet (step 4): it still works with one drive.
    - `TapeDriver.swift`: `FolderTapeDriver` with N drives (`load(_:in:)`, an optional speed, a
      failure injected on one drive after so many bytes, a drive "held by another program");
      the protocol gains `mount(drive:readOnly:)` and `tapeInfo(in:)` (name, volume UUID, free

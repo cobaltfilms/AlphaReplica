@@ -30,7 +30,10 @@ public enum TapePath {
     public static func destination(for path: String, root: URL) throws -> URL {
         let rel = try validate(path)
         let base = root.standardizedFileURL.path
-        let dest = root.appendingPathComponent(rel, isDirectory: true).standardizedFileURL
+        // Built from `base`, not standardized again: Foundation drops "/private" from a path that
+        // exists (the tape's root) and keeps it on one that does not yet (the item's folder), so a
+        // tape under /private/tmp looked like it led outside itself. `rel` is plain (validated).
+        let dest = URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(rel, isDirectory: true)
         guard inside(dest.path, base) else { throw Refusal("The tape path “\(printable(path))” leads outside the tape.") }
         // A folder already on the tape may be a symbolic link: what exists of the path must resolve inside the tape too.
         var existing = dest

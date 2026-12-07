@@ -77,8 +77,9 @@ USAGE
       Print checksums.
 
   replica tapes [--json] [--loaded]
-      LTFS drives and the preflight checks (ltfs, mkltfs, macFUSE). --loaded also names the tape in
-      each free drive: it mounts it read-only (about 30 s per drive) and unmounts it.
+      LTFS drives, who holds each one (another program's LTFS mount, or another AlphaReplica process),
+      and the preflight checks (ltfs, mkltfs, macFUSE). --loaded also names the tape in each free
+      drive: it mounts it read-only (about 30 s per drive) and unmounts it. A held drive is never opened.
 
   replica tape write <folder>... --tape NAME [--drive N] [--hash LIST] [--catalog PATH] [--no-full-speed]
       Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
@@ -94,6 +95,10 @@ USAGE
       is destroyed only with --erase and that volume's exact name. Never opens a drive another program holds.
       The catalogue records the tape and its format date (tapes.json's "formatted"); an erased tape's
       entries are removed. Refused when the catalogue lists files under NAME on another tape.
+
+  The tape commands take --simulated LIBRARY [--drives N] to work on a simulated library (a folder
+  per tape, N drives, default 2; what each drive holds is kept in LIBRARY/.drives.json), to try
+  them without a drive. One AlphaReplica process uses a drive at a time, app and CLI alike.
 
   replica drive [--json]
       Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
@@ -120,7 +125,7 @@ struct Args {
     var flags: Set<String> = []
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
                                       "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
-                                      "--tape", "--drive", "--name", "--serial", "--erase"]
+                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -587,15 +592,20 @@ func main() -> Int32 {
             return 0
 
         case "tapes":
-            let d = LTFSDriver()
+            let d = try tapeDriver(a)
             let checks = d.preflight()
-            // Never query a drive another program has mounted (Canister on the archive Mac): read the process list instead.
-            let busy = LTFSDriver.busy(drive: "0")
-            let drives = busy == nil ? ((try? d.drives()) ?? []) : []
-            // A drive another program holds is never opened; a free one is mounted read-only to read the tape's name.
+            // Never query a drive another program has mounted (Canister on the archive Mac): the process
+            // list (LTFS) or the library (simulated) says who holds it. LTFS lists the drives only when
+            // no ltfs process holds one; a held drive is still reported, from the process list.
+            let busy = d is LTFSDriver ? LTFSDriver.busyDrives() : [:]
+            var drives = busy.isEmpty || !(d is LTFSDriver) ? ((try? d.drives()) ?? []) : []
+            for id in busy.keys.sorted() where !drives.contains(where: { $0.id == id }) { drives.append(TapeDrive(id: id, model: "", serial: "")) }
+            var holders: [String: DriveHolder] = [:]
+            for dr in drives { if let h = d.holder(of: dr.id) { holders[dr.id] = h } }
+            // A free drive is mounted read-only to read the tape's name, never one somebody holds.
             var loaded: [String: String] = [:]
             if a.flags.contains("--loaded") {
-                for dr in drives where LTFSDriver.busy(drive: dr.id) == nil {
+                for dr in drives where holders[dr.id] == nil {
                     do { loaded[dr.id] = try d.loadedTape(in: dr.id) ?? "(blank or not LTFS)" } catch { loaded[dr.id] = "✗ \(error)" }
                 }
             }
@@ -603,25 +613,35 @@ func main() -> Int32 {
                 var obj: [String: Any] = ["drives": drives.map { dr in
                     var o: [String: Any] = ["id": dr.id, "model": dr.model, "serial": dr.serial]
                     if let l = loaded[dr.id] { o["loaded"] = l }
+                    if let h = holders[dr.id] {
+                        o["heldBy"] = ["owner": h.owner, "pid": h.pid as Any, "tape": h.tape as Any, "mountPoint": h.mountPoint as Any,
+                                       "alphaReplica": h.isAlphaReplica]
+                    }
                     return o
                 },
                                           "checks": checks.map { ["title": $0.title, "ok": $0.state == .ok, "detail": $0.detail] }]
-                if let b = busy { obj["busy"] = ["drive": "0", "owner": b.owner, "tape": b.tape as Any, "mountPoint": b.mountPoint] }
+                // Kept for readers of 0.2: the first drive another program holds.
+                if let (id, b) = busy.sorted(by: { $0.key < $1.key }).first {
+                    obj["busy"] = ["drive": id, "owner": b.owner, "tape": b.tape as Any, "mountPoint": b.mountPoint]
+                }
                 print(String(decoding: try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]), as: UTF8.self))
             } else {
                 for c in checks { print("\(c.state == .ok ? "✓" : c.state == .warning ? "!" : "✗") \(t(c.title)): \(t(c.detail))") }
-                for dr in drives { if let l = loaded[dr.id] { print("  drive \(t(dr.id)) (\(t(dr.serial))): \(t(l))") } }
+                for dr in drives {
+                    let who = holders[dr.id].map { "held by \(t($0.description))" } ?? loaded[dr.id].map(t) ?? "free"
+                    print("  drive \(t(dr.id))\(dr.serial.isEmpty ? "" : " (\(t(dr.serial)))"): \(who)")
+                }
             }
             return checks.contains { $0.state == .failed } ? 1 : 0
 
         case "tape" where a.positional.first == "format":
             guard let name = a.value("--name") else { throw UsageError("tape format needs --name NAME") }
             let drive = a.value("--drive") ?? "0"
-            if let b = LTFSDriver.busy(drive: drive) {
-                print("✗ drive \(t(drive)) is in use by \(t(b.owner)) (\(t(b.mountPoint))); nothing was done")
+            let d = try tapeDriver(a)
+            if let h = d.holder(of: drive) {
+                print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
-            let d = LTFSDriver()
             var format = TapeFormat(name: name, serial: a.value("--serial") ?? TapeFormat.defaultSerial(),
                                     discovery: !a.flags.contains("--no-discovery"), netflix: a.flags.contains("--no-compression"))
             if let why = format.problems.first { throw UsageError(why) }
@@ -653,9 +673,11 @@ func main() -> Int32 {
             guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
             let drive = a.value("--drive") ?? "0"
             setlinebuf(stdout)   // a session lasts hours: each line shows as it is printed, in a file or a pipe too
-            // A drive another program has mounted (Canister on the archive Mac) is never opened.
-            if let b = LTFSDriver.busy(drive: drive) {
-                print("✗ drive \(t(drive)) is in use by \(t(b.owner)) (\(t(b.mountPoint))); nothing was done")
+            // A drive another program has mounted (Canister on the archive Mac), or another AlphaReplica
+            // process uses, is never opened.
+            let driver = try tapeDriver(a)
+            if let h = driver.holder(of: drive) {
+                print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
             let catalog = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
@@ -670,7 +692,7 @@ func main() -> Int32 {
             var progress = TapeSessionProgress(tape: tape, items: units.map { .init(name: $0.name, bytes: $0.bytes) })
             let lock = NSLock()
             var lastLine = Date()
-            let session = TapeSession(driver: LTFSDriver(), catalog: catalog)
+            let session = TapeSession(driver: driver, catalog: catalog)
             session.holdFullSpeed = !a.flags.contains("--no-full-speed")
             let r = try session
                 .write(units: units, to: tape, drive: drive, generation: nil, formatIfBlank: false, options: opt) { e in
@@ -806,6 +828,15 @@ func main() -> Int32 {
     } catch {
         stderr("replica: \(t("\(error)"))"); return 1
     }
+}
+
+/// LTFS, or with `--simulated LIBRARY` a simulated library (`--drives N`, default 2) shared with
+/// the app's simulated mode: to try the tape commands without a drive.
+func tapeDriver(_ a: Args) throws -> TapeDriver {
+    guard let lib = a.value("--simulated") else { return LTFSDriver() }
+    let n = a.value("--drives").map { Int($0) } ?? 2
+    guard let n, (1...8).contains(n) else { throw UsageError("--drives takes 1 to 8") }
+    return FolderTapeDriver(library: URL(fileURLWithPath: (lib as NSString).expandingTildeInPath, isDirectory: true), driveCount: n)
 }
 
 exit(main())

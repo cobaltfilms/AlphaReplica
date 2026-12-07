@@ -7,14 +7,14 @@ public enum TapeFormatting {
     /// with today's date as its format date. `current` is the volume the tape holds now (nil when
     /// blank or unknown): its catalogue entries go with it.
     ///
-    /// Refused before the drive is touched when the catalogue lists files under the new name and the
-    /// tape being erased is not that very tape: another tape bears that name, and its catalogue would
-    /// be lost.
+    /// Refused before the drive is touched when the catalogue knows a tape of that name and the tape
+    /// being erased is not that very tape: two cartridges would bear one name, and the other's
+    /// catalogue would be lost.
     public static func format(_ format: TapeFormat, drive: String, driver: TapeDriver, catalog: TapeCatalog?,
                               generation: Int?, current: String?, now: Date = Date()) throws {
         if let why = format.problems.first { throw TapeError(why) }
-        if let catalog, current != format.name, let known = try catalog.tape(format.name), known.fileCount > 0 {
-            throw TapeError("The catalogue already lists \(known.fileCount) file\(known.fileCount == 1 ? "" : "s") on \(format.name): another tape has that name. Choose another name.")
+        if let catalog, current != format.name, let known = try catalog.tape(format.name) {
+            throw TapeError("The catalogue already has a tape named \(format.name) (\(known.fileCount) file\(known.fileCount == 1 ? "" : "s")): choose another name.")
         }
         try driver.format(drive: drive, format)
         let gen = generation ?? TapeName.generation(format.name)
