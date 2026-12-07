@@ -163,6 +163,10 @@ public final class TapeDriveScheduler {
     public enum Holds: Equatable, Sendable {
         case unknown, empty, blank
         case tape(String)
+        /// A cartridge ejected, still in the drive's mouth: the name of the tape AlphaReplica ejected
+        /// there (nil: not known — ejected by hand, or a blank one). Never loaded by a look; a job
+        /// asking for exactly that tape may load it again (`TapeLook.prepareForJob`).
+        case ejected(String?)
     }
 
     public struct Drive: Equatable, Sendable {
@@ -286,6 +290,9 @@ public final class TapeDriveScheduler {
     private func decideLocked(tape: String, blankAllowed: Bool, job: String?) -> Decision {
         let free = drives.filter(\.isAvailable)
         if let d = free.first(where: { $0.holds == .tape(tape) }) { return .use(drive: d.id) }
+        // The tape AlphaReplica ejected there, still in the mouth: the job may load it again
+        // (`TapeLook.prepareForJob`), and checks its name as always.
+        if let d = free.first(where: { $0.holds == .ejected(tape) }) { return .use(drive: d.id) }
         // Drives proposed to other blank jobs are theirs to fill.
         let others = Set(proposals.filter { $0.key != job }.values)
         let mine = job.flatMap { proposals[$0] }
@@ -306,6 +313,8 @@ public final class TapeDriveScheduler {
         // A drive already proposed to this job stays its proposal while it is empty.
         if let p = mine, let d = open.first(where: { $0.id == p && $0.holds == .empty }) { return .insert(drive: d.id) }
         if let d = open.first(where: { $0.holds == .empty }) { propose(d.id); return .insert(drive: d.id) }
+        // A drive whose cartridge is ejected (in its mouth): take it out, insert the tape.
+        if let d = open.first(where: { if case .ejected = $0.holds { return true }; return false }) { propose(d.id); return .insert(drive: d.id) }
         if let d = open.first(where: { if case .tape = $0.holds { return true }; return false }) ?? open.first {
             propose(d.id)
             if case .tape(let other) = d.holds { return .replace(drive: d.id, holds: other, canEject: true) }
@@ -330,7 +339,9 @@ public final class TapeDriveScheduler {
             let age = now.timeIntervalSince(d.seen!)
             switch d.holds {
             case .unknown: return d.problem == nil || age >= failedEvery
-            case .empty: return age >= emptyEvery
+            // An ejected cartridge: asked without loading (a look then only asks the drive; one that
+            // cannot ask without a mount does nothing), as often as an empty drive.
+            case .empty, .ejected: return age >= emptyEvery
             case .blank, .tape: return age >= otherTapeEvery
             }
         }.map(\.id)
@@ -350,11 +361,15 @@ public final class TapeDriveScheduler {
         }
         for id in ids ?? drivesToLook(now: now) {
             guard let d = drive(id), d.usedBy == nil, d.heldBy == nil else { continue }
+            // Never loads a cartridge in the drive's mouth (`TapeLook`).
+            let ejectedHere: Bool = { if case .ejected = d.holds { return true }; return false }()
             do {
-                let info = try driver.tapeInfo(in: id)
+                let info = try TapeLook.info(driver: driver, drive: id, mayLoad: false, knownEjected: ejectedHere)
                 saw(id, holds: info.map { .tape($0.name) } ?? .blank, at: now)
             } catch let e as TapeError where e.isNoTape {
                 saw(id, holds: .empty, at: now)
+            } catch let e as TapeError where e.isInMouth {
+                saw(id, holds: .ejected(driver.ejectedTape(in: id)?.tape), at: now)
             } catch {
                 if let h = driver.holder(of: id) { heldByOther(id, h); continue }
                 update(id) { $0.holds = .unknown; $0.seen = now; $0.problem = "\(error)"; $0.lookSoon = false }

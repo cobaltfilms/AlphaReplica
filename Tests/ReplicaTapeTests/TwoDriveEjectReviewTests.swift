@@ -12,14 +12,14 @@ final class LTFSEjectReviewTests: ReviewCase {
     /// drive is looked at after, and « ejected » only when it answers empty (no mount then).
     func testL2_ANamedEjectMountsOnceWhenTheTapeWasJustIdentified() throws {
         let fake = try FakeLTFS(root.appendingPathComponent("ltfs"), volume: "ARCLTO8_202")
-        XCTAssertEqual(try TapeEject.ejectAndLook(driver: fake.drv, drive: "1", tape: "ARCLTO8_202", identified: true), .ejected)
+        XCTAssertEqual(try TapeEject.ejectAndLook(driver: fake.drv, drive: "1", tape: "ARCLTO8_202", identified: true), .inMouth)
         let runs = fake.lines(fake.ranLTFS)
         XCTAssertEqual(runs.count, 1, "one mount, the ejecting one: \(runs)")
         XCTAssertTrue(runs[0].contains("-o ro -o eject"), runs[0])
         XCTAssertTrue(fake.isEjected)
 
         let again = try FakeLTFS(root.appendingPathComponent("ltfs2"), volume: "ARCLTO8_202")
-        XCTAssertEqual(try TapeEject.ejectAndLook(driver: again.drv, drive: "1", tape: "ARCLTO8_202"), .ejected)
+        XCTAssertEqual(try TapeEject.ejectAndLook(driver: again.drv, drive: "1", tape: "ARCLTO8_202"), .inMouth)
         let two = again.lines(again.ranLTFS)
         XCTAssertEqual(two.count, 2, "read the name, then eject: \(two)")
         XCTAssertFalse(two[0].contains("-o eject")); XCTAssertTrue(two[1].contains("-o ro -o eject"))
@@ -42,7 +42,7 @@ final class LTFSEjectReviewTests: ReviewCase {
         XCTAssertThrowsError(try fake.drv.eject(drive: "1", tape: "ARCLTO8_202", identified: true)) {
             XCTAssertTrue("\($0)".contains("ejected it all the same"), "\($0)")
         }
-        XCTAssertEqual(TapeEject.look(driver: fake.drv, drive: "1"), .ejected)
+        XCTAssertEqual(TapeEject.look(driver: fake.drv, drive: "1"), .inMouth)
     }
 
     /// L3. Eject while another living process's ltfs is on the mount point: refused, nothing run.
@@ -120,13 +120,14 @@ final class EjectReviewTests: ReviewCase {
     /// A simulated eject is looked at after: the drive answers empty.
     func testASuccessfulEjectIsConfirmedByALook() throws {
         let lib = try twoTapes()
-        XCTAssertEqual(try TapeEject.ejectAndLook(driver: lib, drive: "0", tape: "ARCLTO8_201"), .ejected)
-        XCTAssertEqual(lib.slot("0"), .empty)
+        XCTAssertEqual(try TapeEject.ejectAndLook(driver: lib, drive: "0", tape: "ARCLTO8_201"), .inMouth)
+        XCTAssertEqual(lib.slot("0"), .ejected("ARCLTO8_201"), "in the drive's mouth, not loaded again by the look")
+        XCTAssertEqual(lib.loads["0"] ?? 0, 0)
         XCTAssertEqual(TapeEject.look(driver: lib, drive: "1"), .stillIn("ARCLTO8_202"))
     }
 
-    /// A restore that ejects mounts the tape once (read-only, ejecting at unmount) when the tape was
-    /// just identified — not mount, unmount, then a mount of its own to eject.
+    /// A verified restore that ejects mounts the tape once, read-only, to restore; the eject follows
+    /// (the simulated drive ejects without a mount; LTFS mounts once more with its eject option).
     func testARestoreThatEjectsMountsOnce() throws {
         let lib = try twoTapes()
         let cat = try catalogue()
@@ -139,7 +140,8 @@ final class EjectReviewTests: ReviewCase {
                                         eject: true, identified: true)
         XCTAssertTrue(r.isVerified)
         XCTAssertEqual(lib.mountLog.dropFirst(before).map(\.readOnly), [true], "one mount, read-only")
-        XCTAssertEqual(TapeEject.look(driver: lib, drive: "0"), .ejected)
+        XCTAssertEqual(r.ejected, .inMouth)
+        XCTAssertEqual(TapeEject.look(driver: lib, drive: "0"), .inMouth)
         XCTAssertTrue(FileManager.default.fileExists(atPath: dest.appendingPathComponent("FilmOne/MASTER/reel0.mov").path))
     }
 }

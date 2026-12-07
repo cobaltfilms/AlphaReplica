@@ -80,7 +80,6 @@ public final class TapeSession {
                       options: CopyOptions, allowedSourceRoots: [String] = [],
                       onEvent: @escaping (Event) -> Void = { _ in }) throws -> Result {
         guard TapeName.isSafe(tape) else { throw TapeError("“\(TapeName.safeFileName(tape))” cannot be used as a tape name (no /, \\, :, control characters or leading dot).") }
-        if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written.") }
         var refused: [(unit: String, why: String)] = []
         var units = units
         units.removeAll { u in
@@ -96,9 +95,13 @@ public final class TapeSession {
                 return true
             }
         }
+        // Names are items' identities, tape paths their places: two alike are refused, before the drive.
+        if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written.") }
         if units.isEmpty && !refused.isEmpty {
             return Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
         }
+        // A cartridge ejected into the drive's mouth is loaded again only if it is this very tape.
+        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: formatIfBlank ? nil : tape)
         // The drive is this session's from the first look to the last write: no other AlphaReplica
         // process (the CLI beside the app) can take it in between.
         try driver.claim(drive: drive)
@@ -373,20 +376,53 @@ public enum TapeRestore {
         public var copy: CopyResult
         /// Restored files whose hash differs from the catalogue's.
         public var catalogMismatches: [String]
-        /// Restored, but something to know (the tape could not be unmounted…).
+        /// Restored, but something to know (the tape could not be unmounted, nor ejected…).
         public var warnings: [String] = []
+        /// When the restore was asked to eject: what the drive said after the eject (nil: no eject
+        /// was made — not asked, or the restore is not verified and the tape stays in the drive).
+        public var ejected: TapeEject.Outcome?
         public var isVerified: Bool { copy.isSealed && catalogMismatches.isEmpty }
     }
 
+    /// Whether a restore that failed (thrown, or not verified) ejects its tape all the same. Paul,
+    /// 2026-12-08: no. The tape stays loaded in the drive, unmounted, so the restore can be tried
+    /// again — from Cockpit too — without loading it back; only a verified restore ejects.
+    public static let ejectAfterFailedRestore = false
+
     /// `paths` are relative to the tape root (files or folders). They land under `destination` with the same structure.
-    /// `eject`: the tape comes out once unmounted, from the one read-only mount of the restore (LTFS's
-    /// eject option), not from a mount of its own afterwards; whether it did is for the caller to
-    /// look (`TapeEject.look`), even when this throws once mounted. `identified`: the caller read
-    /// the tape's name from the drive seconds ago, so it is not read again before the restore's mount
-    /// (that mount checks it: a different volume is not read, though with `eject` it comes out).
+    /// One read-only mount (never the eject option). `eject`: once the restore is verified, the tape
+    /// is ejected (`TapeDriver.eject`, identified: on LTFS one more mount, with its eject option) and
+    /// the drive asked whether it came out (`Result.ejected`, without loading anything); a restore that
+    /// throws or is not verified leaves the tape in the drive. `identified`: the caller read the
+    /// tape's name from the drive seconds ago, so it is not read again before the restore's mount
+    /// (that mount checks it: a different volume is not read). A cartridge ejected into the drive's
+    /// mouth is loaded again only if it is the tape AlphaReplica ejected under this name
+    /// (`TapeLook.prepareForJob`).
     public static func restore(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
                                destination: URL, eject: Bool = false, identified: Bool = false,
                                onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
+        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: tape)
+        var result = try restoreClaimed(paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog,
+                                        destination: destination, identified: identified, onEvent: onEvent)
+        // The eject comes once the restore's claim is given back (an eject claims the drive exclusively).
+        if eject { ejectIfDue(&result, tape: tape, drive: drive, driver: driver) }
+        return result
+    }
+
+    /// After a restore: ejects the tape when the restore is verified (`ejectAfterFailedRestore`
+    /// otherwise), then asks the drive whether it came out (`Result.ejected`). For a caller that held
+    /// the drive around the restore (a browse mount handed over): it calls this once it let go.
+    public static func ejectIfDue(_ result: inout Result, tape: String, drive: String, driver: TapeDriver) {
+        guard result.isVerified || ejectAfterFailedRestore else { return }
+        do { result.ejected = try TapeEject.ejectAndLook(driver: driver, drive: drive, tape: tape, identified: true) }
+        catch {
+            result.ejected = .unknown("\(error)")
+            result.warnings.append("\(tape) was not ejected from drive \(drive): \(error)")
+        }
+    }
+
+    private static func restoreClaimed(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
+                                       destination: URL, identified: Bool, onEvent: @escaping (CopyEvent) -> Void) throws -> Result {
         try driver.claim(drive: drive)
         defer { driver.release(drive: drive) }
         if !identified {
@@ -394,7 +430,7 @@ public enum TapeRestore {
             guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
         }
         // Read-only: a restore never writes to the tape.
-        let root = try driver.mount(drive: drive, readOnly: true, ejectAtUnmount: eject)
+        let root = try driver.mount(drive: drive, readOnly: true)
         var result: Result
         do { result = try restoreMounted(root: root, paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog, destination: destination, onEvent: onEvent) }
         catch { try? driver.unmount(drive: drive); throw error }

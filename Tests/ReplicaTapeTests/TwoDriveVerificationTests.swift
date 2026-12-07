@@ -295,3 +295,218 @@ final class CompositionReportVerificationTests: ReviewCase {
         XCTAssertEqual(try String(contentsOf: ledgerURL.deletingLastPathComponent().appendingPathComponent(aside[0]), encoding: .utf8), "not json")
     }
 }
+
+/// A cartridge ejected stays in the drive's mouth, and any LTFS mount loads it back (SPEC § 3.8,
+/// "Looks never load a cartridge"): the drive is asked without loading anything first.
+final class EjectedCartridgeTests: ReviewCase {
+    func written() throws -> (FolderTapeDriver, TapeCatalog) {
+        let lib = try twoTapes()
+        let cat = try catalogue()
+        let r = try session(lib, cat).write(units: [try unit("FilmOne", files: 2)], to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options)
+        XCTAssertEqual(r.sealedUnits, ["FilmOne"])
+        return (lib, cat)
+    }
+    func dest(_ n: String) throws -> URL {
+        let d = root.appendingPathComponent(n); try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true); return d
+    }
+
+    /// TEST UNIT READY's answers.
+    func testWhatTheDriveSays() {
+        XCTAssertEqual(TapePresence.from(good: true, senseKey: 0, asc: 0, ascq: 0), .loaded)
+        XCTAssertEqual(TapePresence.from(good: false, senseKey: 2, asc: 0x3A, ascq: 0), .empty)
+        XCTAssertEqual(TapePresence.from(good: false, senseKey: 2, asc: 0x3A, ascq: 2), .empty)
+        XCTAssertEqual(TapePresence.from(good: false, senseKey: 2, asc: 0x04, ascq: 0x02), .inMouth, "initializing command required")
+        guard case .notReady = TapePresence.from(good: false, senseKey: 2, asc: 0x04, ascq: 0x01) else { return XCTFail("becoming ready") }
+        guard case .notReady = TapePresence.from(good: false, senseKey: 6, asc: 0x28, ascq: 0) else { return XCTFail("unit attention") }
+    }
+
+    /// The IOKit probe on a drive number no Mac has: nothing found, nothing sent (no real drive is
+    /// ever asked by the tests).
+    func testTheIOKitProbeFindsNoSuchDrive() {
+        XCTAssertNil(TapePresence.probeIOKit(drive: "250"))
+        XCTAssertNil(TapePresence.probeIOKit(drive: "SERIAL01"))
+    }
+
+    /// After an eject the drive is asked, not mounted: the cartridge stays in its mouth, its name is
+    /// remembered, and no look — the scheduler's, a waiting job's — loads it back.
+    func testLooksNeverLoadAnEjectedCartridge() throws {
+        let lib = try twoTapes()
+        XCTAssertEqual(try TapeEject.ejectAndLook(driver: lib, drive: "0", tape: "ARCLTO8_201", identified: true), .inMouth)
+        XCTAssertEqual(lib.ejectedTape(in: "0")?.tape, "ARCLTO8_201")
+        let s = TapeDriveScheduler(drives: ["0", "1"])
+        s.emptyEvery = 0
+        for _ in 0..<3 { s.look(with: lib) }
+        XCTAssertEqual(s.drive("0")?.holds, .ejected("ARCLTO8_201"))
+        XCTAssertEqual(s.drive("1")?.holds, .tape("ARCLTO8_202"))
+        XCTAssertThrowsError(try TapeLook.info(driver: lib, drive: "0", mayLoad: false)) { XCTAssertTrue(($0 as? TapeError)?.isInMouth == true, "\($0)") }
+        // A restore waiting for another tape: the ejected drive is where to insert it, never loaded.
+        XCTAssertEqual(s.decide(tape: "ARCLTO8_300"), .insert(drive: "0"))
+        XCTAssertEqual(lib.slot("0"), .ejected("ARCLTO8_201"))
+        XCTAssertEqual(lib.loads["0"] ?? 0, 0, "nothing loaded it back")
+    }
+
+    /// Reload loads it on purpose and names it; asked for another name, it says so.
+    func testReloadLoadsOnPurpose() throws {
+        let lib = try twoTapes()
+        try lib.eject(drive: "0", tape: nil)
+        let info = try TapeLook.reload(driver: lib, drive: "0", tape: "ARCLTO8_201")
+        XCTAssertEqual(info?.name, "ARCLTO8_201")
+        XCTAssertEqual(lib.loads["0"], 1)
+        XCTAssertNil(lib.ejectedTape(in: "0"), "loaded: nothing remembered")
+        try lib.eject(drive: "1", tape: nil)
+        XCTAssertThrowsError(try TapeLook.reload(driver: lib, drive: "1", tape: "ARCLTO8_201")) { XCTAssertTrue("\($0)".contains("ARCLTO8_202, not ARCLTO8_201"), "\($0)") }
+        XCTAssertEqual(lib.slot("1"), .tape("ARCLTO8_202"), "loaded, not used")
+        let card = DriveCard(.init(drive: "0", holds: .ejected("ARCLTO8_117")))
+        XCTAssertEqual(card.kind, .ejected)
+        XCTAssertTrue(card.reload.enabled)
+        XCTAssertFalse(card.mount.enabled); XCTAssertFalse(card.eject.enabled)
+        XCTAssertEqual(card.state, "Ejected · ARCLTO8_117 — still in the drive")
+        XCTAssertFalse(DriveCard(.init(drive: "0", holds: .tape("ARCLTO8_117"))).reload.enabled)
+    }
+
+    /// Taken out of the drive's mouth: the drive answers empty and the name is forgotten.
+    func testRemovalForgetsTheName() throws {
+        let lib = try twoTapes()
+        try lib.eject(drive: "0", tape: nil)
+        lib.unload("0")
+        XCTAssertEqual(lib.presence(of: "0"), .empty)
+        XCTAssertNil(lib.ejectedTape(in: "0"))
+        let s = TapeDriveScheduler(drives: ["0"])
+        s.look(with: lib)
+        XCTAssertEqual(s.drive("0")?.holds, .empty)
+    }
+
+    /// A job asking for exactly the tape AlphaReplica ejected loads it back (the operator's retry,
+    /// or a planner's), and identifies it as always.
+    func testAJobForTheEjectedTapeReloadsIt() throws {
+        let (lib, cat) = try written()
+        try lib.eject(drive: "0", tape: "ARCLTO8_201")
+        let s = TapeDriveScheduler(drives: ["0", "1"])
+        s.look(with: lib)
+        XCTAssertEqual(s.decide(tape: "ARCLTO8_201"), .use(drive: "0"))
+        let r = try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "0", driver: lib, catalog: cat, destination: try dest("out"))
+        XCTAssertTrue(r.isVerified)
+        XCTAssertEqual(lib.loads["0"], 1)
+        XCTAssertNil(r.ejected, "not asked to eject")
+        // A write too.
+        try lib.eject(drive: "0", tape: nil)
+        let w = try session(lib, cat).write(units: [try unit("FilmTwo", files: 1)], to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options)
+        XCTAssertEqual(w.sealedUnits, ["FilmTwo"])
+        XCTAssertEqual(lib.loads["0"], 2)
+    }
+
+    /// The ejected tape's name is checked once loaded: a volume pushed in under that drive's memory
+    /// that turns out another is refused.
+    func testAJobForTheEjectedTapeChecksItsName() throws {
+        let (lib, cat) = try written()
+        try lib.eject(drive: "1", tape: nil)                         // ARCLTO8_202 ejected in drive 1
+        lib.ejected.remember("1", tape: "ARCLTO8_201")               // remembered wrong (another cartridge)
+        XCTAssertThrowsError(try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "1", driver: lib, catalog: cat, destination: try dest("out"))) {
+            XCTAssertTrue("\($0)".contains("ARCLTO8_202"), "\($0)")
+        }
+    }
+
+    /// A job for another tape never loads it.
+    func testAJobForAnotherTapeNeverLoadsIt() throws {
+        let (lib, cat) = try written()
+        try lib.eject(drive: "1", tape: nil)
+        XCTAssertThrowsError(try session(lib, cat).write(units: [try unit("FilmTwo", files: 1)], to: "ARCLTO8_201", drive: "1", generation: 8,
+                                                         formatIfBlank: false, options: options)) {
+            XCTAssertTrue("\($0)".contains("loaded again only for a job asking for that tape"), "\($0)")
+        }
+        XCTAssertThrowsError(try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "1", driver: lib, catalog: cat, destination: try dest("out")))
+        XCTAssertThrowsError(try session(lib, cat).write(units: [try unit("FilmThree", files: 1)], to: "ARCLTO8_300", drive: "1", generation: 8,
+                                                         formatIfBlank: true, options: options), "a new tape never takes an ejected cartridge")
+        XCTAssertEqual(lib.loads["1"] ?? 0, 0)
+        XCTAssertEqual(lib.slot("1"), .ejected("ARCLTO8_202"))
+    }
+
+    /// R1 (Paul, 2026-12-08). A restore that fails leaves the tape loaded in the drive (unmounted),
+    /// so it can be tried again without loading it back; one not verified too. Only a verified one ejects.
+    func testR1_AFailedRestoreKeepsTheTapeInTheDrive() throws {
+        let (lib, cat) = try written()
+        XCTAssertFalse(TapeRestore.ejectAfterFailedRestore)
+        let locked = try dest("locked")
+        chmod(locked.path, 0o555)
+        defer { chmod(locked.path, 0o755) }
+        let r = Result { try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "0", driver: lib, catalog: cat, destination: locked, eject: true, identified: true) }
+        if case .success(let res) = r { XCTAssertFalse(res.isVerified); XCTAssertNil(res.ejected) }
+        XCTAssertEqual(lib.slot("0"), .tape("ARCLTO8_201"), "still loaded")
+        XCTAssertNil(lib.holder(of: "0"))
+        // R4: a file that differs from the catalogue: not verified, not ejected.
+        let f = library.appendingPathComponent("ARCLTO8_201/FilmOne/MASTER/reel1.mov")
+        var data = try Data(contentsOf: f); data[100] ^= 0xFF; try data.write(to: f)
+        let bad = try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "0", driver: lib, catalog: cat, destination: try dest("out"), eject: true, identified: true)
+        XCTAssertFalse(bad.isVerified)
+        XCTAssertNil(bad.ejected)
+        XCTAssertEqual(lib.slot("0"), .tape("ARCLTO8_201"))
+        data[100] ^= 0xFF; try data.write(to: f)
+        // Verified: ejected, and the drive asked (not mounted) after.
+        let good = try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "0", driver: lib, catalog: cat, destination: try dest("again"), eject: true, identified: true)
+        XCTAssertTrue(good.isVerified)
+        XCTAssertEqual(good.ejected, .inMouth)
+        XCTAssertEqual(lib.slot("0"), .ejected("ARCLTO8_201"))
+    }
+
+    /// R2. "Identified" but the drive holds another volume: nothing read, nothing ejected.
+    func testR2_AnotherVolumeIsNeitherReadNorEjected() throws {
+        let (lib, cat) = try written()
+        let d = try dest("out")
+        XCTAssertThrowsError(try TapeRestore.restore(paths: ["FilmOne"], tape: "ARCLTO8_201", drive: "1", driver: lib, catalog: cat, destination: d, eject: true, identified: true))
+        XCTAssertEqual(lib.slot("1"), .tape("ARCLTO8_202"))
+        XCTAssertTrue(tree(d).isEmpty)
+    }
+
+    /// R5. Through LTFS: the restore's mount carries no eject option; once verified, one more
+    /// mount ejects (`-o ro -o eject`), and the drive is asked after, not mounted.
+    func testR5_LTFSRestoreMountsWithoutEjectThenEjects() throws {
+        let fake = try FakeLTFS(root.appendingPathComponent("ltfs"), volume: "ARCLTO8_202")
+        let cat = try catalogue()
+        try cat.upsertTape("ARCLTO8_202", generation: 8, capacity: 0, origin: "replica")
+        let r = try TapeRestore.restore(paths: [], tape: "ARCLTO8_202", drive: "1", driver: fake.drv, catalog: cat, destination: try dest("out"), eject: true, identified: true)
+        let runs = fake.lines(fake.ranLTFS)
+        XCTAssertEqual(runs.count, 2, "\(runs)")
+        XCTAssertFalse(runs[0].contains("eject")); XCTAssertTrue(runs[0].contains("-o ro"))
+        XCTAssertTrue(runs[1].contains("-o ro -o eject"), runs[1])
+        XCTAssertEqual(r.ejected, .inMouth)
+        XCTAssertEqual(fake.drv.ejectedTape(in: "1")?.tape, "ARCLTO8_202")
+        XCTAssertEqual(fake.loads, 0)
+    }
+
+    /// LTFS: after an eject, looks run no ltfs (the drive is asked); Reload runs one, which loads it.
+    func testLTFSLooksAskTheDriveAndReloadLoads() throws {
+        let fake = try FakeLTFS(root.appendingPathComponent("ltfs"), volume: "ARCLTO8_202")
+        XCTAssertEqual(try TapeEject.ejectAndLook(driver: fake.drv, drive: "1", tape: "ARCLTO8_202", identified: true), .inMouth)
+        let s = TapeDriveScheduler(drives: ["1"])
+        s.emptyEvery = 0
+        for _ in 0..<3 { s.look(with: fake.drv) }
+        XCTAssertEqual(s.drive("1")?.holds, .ejected("ARCLTO8_202"))
+        XCTAssertEqual(fake.lines(fake.ranLTFS).count, 1, "only the ejecting mount")
+        XCTAssertEqual(fake.loads, 0)
+        XCTAssertEqual(try TapeLook.reload(driver: fake.drv, drive: "1")?.name, "ARCLTO8_202")
+        XCTAssertEqual(fake.loads, 1)
+        XCTAssertFalse(fake.isMounted)
+        // Taken out: empty, the name forgotten, still no ltfs run.
+        try fake.drv.eject(drive: "1", tape: nil)
+        fake.takeOut()
+        XCTAssertEqual(TapeEject.look(driver: fake.drv, drive: "1"), .ejected)
+        XCTAssertNil(fake.drv.ejectedTape(in: "1"))
+    }
+
+    /// LTFS without a probe (it could not be built or found the drive): after an eject the drive is
+    /// never looked at by a mount until the operator acts on it.
+    func testWithoutAProbeAnEjectedDriveIsLeftAlone() throws {
+        let fake = try FakeLTFS(root.appendingPathComponent("ltfs"), volume: "ARCLTO8_202")
+        fake.drv.presenceProbe = nil
+        try fake.drv.eject(drive: "1", tape: "ARCLTO8_202", identified: true)
+        if case .unknown = TapeEject.look(driver: fake.drv, drive: "1") {} else { XCTFail("not confirmed without a probe") }
+        XCTAssertThrowsError(try TapeLook.info(driver: fake.drv, drive: "1", mayLoad: false)) { XCTAssertTrue(($0 as? TapeError)?.isInMouth == true, "\($0)") }
+        let s = TapeDriveScheduler(drives: ["1"])
+        s.look(with: fake.drv)
+        XCTAssertEqual(s.drive("1")?.holds, .ejected("ARCLTO8_202"))
+        XCTAssertEqual(fake.lines(fake.ranLTFS).count, 1, "only the ejecting mount")
+        XCTAssertThrowsError(try TapeLook.prepareForJob(driver: fake.drv, drive: "1", tape: "ARCLTO8_999"))
+        XCTAssertEqual(try TapeLook.reload(driver: fake.drv, drive: "1")?.name, "ARCLTO8_202")
+        XCTAssertEqual(fake.loads, 1)
+    }
+}

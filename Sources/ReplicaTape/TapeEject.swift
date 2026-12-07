@@ -3,22 +3,30 @@ import Foundation
 /// An eject, and the look that says whether the tape came out (docs/bridge.md § 7, § 10).
 ///
 /// A driver's `eject` returning is not proof: LTFS's eject option acts at unmount and nothing tells
-/// whether the drive let the cartridge go. So the drive is looked at right after: an empty drive
-/// answers at once, without a mount (LTFS: "No medium present"); a tape still there is read
-/// (a read-only mount) and named.
+/// whether the drive let the cartridge go. So the drive is asked right after — without loading
+/// anything (`TapeDriver.presence`, TEST UNIT READY): an LTO drive leaves an ejected cartridge in its
+/// mouth, and any mount (LTFS's) would load it back. Only a drive that still has its cartridge loaded
+/// is read (a mount of a loaded tape loads nothing). A driver that cannot ask without a mount gets no
+/// look: "not confirmed".
 public enum TapeEject {
     public enum Outcome: Equatable, Sendable {
-        /// The look found the drive empty.
+        /// The drive answered empty: the cartridge is out (taken from the mouth too).
         case ejected
-        /// The look found a tape still in the drive (nil: a blank or non-LTFS one).
+        /// The drive answered that its cartridge is unloaded, in its mouth: ejected.
+        case inMouth
+        /// The drive still has a cartridge loaded (its name when read; nil: a blank or non-LTFS one).
         case stillIn(String?)
-        /// The look could not tell (the drive did not answer): why.
+        /// The drive could not be asked, or did not say: why.
         case unknown(String)
+
+        /// The cartridge is out of the drive's reach: empty, or in its mouth.
+        public var isEjected: Bool { self == .ejected || self == .inMouth }
 
         /// In words, for the log and the CLI.
         public func words(drive: String, tape: String?) -> String {
             switch self {
             case .ejected: return "drive \(drive): \(tape ?? "the tape") ejected"
+            case .inMouth: return "drive \(drive): \(tape ?? "the tape") ejected (still in the drive's mouth: take it out, or Reload it)"
             case .stillIn(let t?): return "drive \(drive): \(t) is still in the drive (the eject did not take it out)"
             case .stillIn(nil): return "drive \(drive): a blank or non-LTFS tape is still in the drive (the eject did not take it out)"
             case .unknown(let why): return "drive \(drive): whether \(tape ?? "the tape") came out is not known (\(why)); look at the drive"
@@ -26,15 +34,19 @@ public enum TapeEject {
         }
     }
 
-    /// What the drive holds now: `.ejected` only when it answers that it is empty.
+    /// What the drive holds now, asked without loading anything: `.ejected` (empty) or `.inMouth`
+    /// when the cartridge is out. Never mounts a cartridge that is not loaded; a driver that cannot
+    /// ask without a mount answers `.unknown`.
     public static func look(driver: TapeDriver, drive: String) -> Outcome {
-        do {
-            let info = try driver.tapeInfo(in: drive)
-            return .stillIn(info?.name)
-        } catch let e as TapeError where e.isNoTape {
-            return .ejected
-        } catch {
-            return .unknown("\(error)")
+        switch driver.presence(of: drive) {
+        case .empty?: return .ejected
+        case .inMouth?: return .inMouth
+        case .notReady(let why)?: return .unknown(why)
+        case nil: return .unknown("the drive cannot be asked without loading the cartridge again, so it was not looked at")
+        case .loaded?:
+            do { return .stillIn(try driver.tapeInfo(in: drive)?.name) }
+            catch let e as TapeError where e.isNoTape { return .ejected }
+            catch { return .unknown("\(error)") }
         }
     }
 

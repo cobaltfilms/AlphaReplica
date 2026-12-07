@@ -392,7 +392,7 @@ final class SpreadReviewTests: ReviewCase {
 final class FakeLTFS {
     let dir: URL
     let drv: LTFSDriver
-    let flag: URL, ranLTFS: URL, ranUmount: URL, ejected: URL, keepsTape: URL, failUmount: URL
+    let flag: URL, ranLTFS: URL, ranUmount: URL, ejected: URL, keepsTape: URL, failUmount: URL, removed: URL, ranLoad: URL
     /// The ltfs on the mount point belongs to another living process (pid 4242) when true.
     let foreign = ReviewBox(false)
     var mp: URL { drv.mountPoint("1") }
@@ -410,8 +410,11 @@ final class FakeLTFS {
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: u.path)
             return u
         }
+        removed = dir.appendingPathComponent("removed"); ranLoad = dir.appendingPathComponent("ran-load")
+        // A cartridge taken out: no medium. One in the drive's mouth: loaded back, as LTFS does.
         let ltfs = try tool("ltfs", """
-        if [ -f '\(ejected.path)' ]; then echo 'LTFS12016E No medium present.'; exit 1; fi
+        if [ -f '\(removed.path)' ]; then echo 'LTFS12016E No medium present.'; exit 1; fi
+        if [ -f '\(ejected.path)' ]; then rm -f '\(ejected.path)'; echo load >> '\(ranLoad.path)'; fi
         echo "$@" >> '\(ranLTFS.path)'
         touch '\(flag.path)'
         while [ -f '\(flag.path)' ]; do sleep 0.05; done
@@ -432,12 +435,21 @@ final class FakeLTFS {
         drv.processList = { fm.fileExists(atPath: flagPath) ? "  \(foreign.value ? 777 : 555) \(ltfs.path) \(mpPath) -o devname=1 -o sync_type=time@30 -o daemon_timeout=600 -f\n" : "  1 /sbin/launchd\n" }
         drv.parentOf = { $0 == 777 ? 4242 : $0 == 555 ? getpid() : nil }
         drv.ltfsExitTimeout = 5
+        // TEST UNIT READY, as the drive would answer it: never loads anything.
+        let ejectedPath = ejected.path, removedPath = removed.path
+        drv.presenceProbe = { _ in fm.fileExists(atPath: removedPath) ? .empty : fm.fileExists(atPath: ejectedPath) ? .inMouth : .loaded }
         try fm.createDirectory(at: mp, withIntermediateDirectories: true)
         let name = Array(volume.utf8)
         XCTAssertEqual(setxattr(mp.path, "ltfs.volumeName", name, name.count, 0, 0), 0)
     }
     var isMounted: Bool { FileManager.default.fileExists(atPath: flag.path) }
-    var isEjected: Bool { FileManager.default.fileExists(atPath: ejected.path) }
+    /// Ejected: the cartridge is in the drive's mouth (or taken out).
+    var isEjected: Bool { FileManager.default.fileExists(atPath: ejected.path) || FileManager.default.fileExists(atPath: removed.path) }
+    var isInMouth: Bool { FileManager.default.fileExists(atPath: ejected.path) }
+    /// How many times an ltfs loaded the cartridge back from the drive's mouth.
+    var loads: Int { lines(ranLoad).count }
+    /// The operator takes the ejected cartridge out.
+    func takeOut() { try? FileManager.default.removeItem(at: ejected); FileManager.default.createFile(atPath: removed.path, contents: nil) }
     func lines(_ u: URL) -> [String] { ((try? String(contentsOf: u, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init) }
     /// Another AlphaReplica that takes no drive lock (0.2.8) mounts the tape on the same mount point.
     func otherProcessMounts() { foreign.value = true; FileManager.default.createFile(atPath: flag.path, contents: nil) }

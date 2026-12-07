@@ -53,7 +53,6 @@ extension TapeSession {
         for t in targets where !TapeName.isSafe(t.tape) {
             throw TapeError("“\(TapeName.safeFileName(t.tape))” cannot be used as a tape name (no /, \\, :, control characters or leading dot).")
         }
-        if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written on either tape.") }
         var refused: [(unit: String, why: String)] = []
         var units = units
         units.removeAll { u in
@@ -69,10 +68,13 @@ extension TapeSession {
                 return true
             }
         }
+        if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written on either tape.") }
         var results = targets.map { Result(tape: $0.tape, sealedUnits: [], failedUnits: refused, copyResults: []) }
         let n = targets.count
         if units.isEmpty { return DuplicateResult(results: results, drives: targets.map(\.drive)) }
 
+        // A cartridge ejected into a drive's mouth is loaded again only if it is that target's tape.
+        for t in targets { try TapeLook.prepareForJob(driver: driver, drive: t.drive, tape: t.formatIfBlank ? nil : t.tape) }
         // Both drives are this session's from the first look to the last write.
         try driver.claim(drive: targets[0].drive)
         defer { driver.release(drive: targets[0].drive) }

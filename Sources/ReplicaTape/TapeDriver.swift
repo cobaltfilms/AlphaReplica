@@ -62,6 +62,13 @@ public protocol TapeDriver: AnyObject {
     func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool) throws -> URL
     /// Whether `eject` can take out a blank (or non-LTFS) tape: LTFS ejects only a tape it can mount.
     var canEjectBlank: Bool { get }
+    /// What the drive holds, asked without loading or mounting anything (`TapePresence`); nil when
+    /// this driver cannot tell without a mount. Every automatic look asks it first (`TapeLook`).
+    func presence(of drive: String) -> TapePresence?
+    /// The tape AlphaReplica ejected from `drive`, while its cartridge is still in the mouth (shared
+    /// by the app and `replica`). nil: none, or forgotten (the drive answered empty or loaded).
+    func ejectedTape(in drive: String) -> EjectedTapes.Entry?
+    func forgetEjected(in drive: String)
 }
 
 public extension TapeDriver {
@@ -82,6 +89,9 @@ public extension TapeDriver {
         return try mount(drive: drive, readOnly: readOnly)
     }
     var canEjectBlank: Bool { false }
+    func presence(of drive: String) -> TapePresence? { nil }
+    func ejectedTape(in drive: String) -> EjectedTapes.Entry? { nil }
+    func forgetEjected(in drive: String) {}
     /// Mounted for writing.
     func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
     /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
@@ -221,6 +231,9 @@ public final class FolderTapeDriver: TapeDriver {
     public enum Slot: Codable, Equatable, Sendable {
         case empty, blank
         case tape(String)
+        /// Ejected, still in the drive's mouth (the tape's name; nil: a blank one): any use of the
+        /// drive — a look, a mount, a format — loads it again, as LTFS does.
+        case ejected(String?)
     }
 
     struct State: Codable {
@@ -251,6 +264,7 @@ public final class FolderTapeDriver: TapeDriver {
         self.library = library
         self.driveCount = max(1, driveCount)
         locks = DriveLocks(folder: library.appendingPathComponent(".drives", isDirectory: true))
+        ejected = EjectedTapes(folder: library.appendingPathComponent(".drives", isDirectory: true))
         try? FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
     }
 
@@ -287,8 +301,34 @@ public final class FolderTapeDriver: TapeDriver {
 
     /// Put a tape in `drive` (`nil` = a blank tape). A name the library has no folder for is a blank tape.
     public func load(_ tape: String?, in drive: String = "0") { changeState { $0.slots[drive] = tape.map { .tape($0) } ?? .blank } }
-    /// Take the tape out: the drive is empty.
+    /// Take the tape out (from the drive's mouth too): the drive is empty.
     public func unload(_ drive: String) { changeState { $0.slots[drive] = .empty } }
+    /// The operator pushes an ejected cartridge back in: it loads itself.
+    public func pushIn(_ drive: String) {
+        changeState { if case .ejected(let t)? = $0.slots[drive] { $0.slots[drive] = t.map { .tape($0) } ?? .blank } }
+    }
+    /// How many times each drive loaded a cartridge from its mouth (tests: automatic looks never do).
+    public private(set) var loads: [String: Int] = [:]
+    /// As LTFS opening a drive: a cartridge in its mouth is loaded.
+    func loadIfEjected(_ drive: String) {
+        var loaded = false
+        changeState { if case .ejected(let t)? = $0.slots[drive] { $0.slots[drive] = t.map { .tape($0) } ?? .blank; loaded = true } }
+        if loaded { lock.lock(); loads[drive, default: 0] += 1; lock.unlock() }
+    }
+
+    /// As TEST UNIT READY: never loads anything. A drive found empty or loaded forgets the tape
+    /// ejected there.
+    public func presence(of drive: String) -> TapePresence? {
+        do { try check(drive) } catch { return .notReady("\(error)") }
+        switch slot(drive) {
+        case .empty: ejected.forget(drive); return .empty
+        case .ejected: return .inMouth
+        case .blank, .tape: ejected.forget(drive); return .loaded
+        }
+    }
+    let ejected: EjectedTapes
+    public func ejectedTape(in drive: String) -> EjectedTapes.Entry? { ejected.entry(drive) }
+    public func forgetEjected(in drive: String) { ejected.forget(drive) }
     /// Another program (Canister…) mounts `drive`: AlphaReplica must not open it. nil gives it back.
     public func holdByOtherProgram(_ drive: String, owner: String?, tape: String? = nil) {
         changeState { $0.holders[drive] = owner.map { DriveHolder(owner: $0, tape: tape) } }
@@ -320,9 +360,10 @@ public final class FolderTapeDriver: TapeDriver {
         try claim(drive: drive)
         defer { release(drive: drive) }
         opened(drive)
+        loadIfEjected(drive)
         switch slot(drive) {
         case .empty: throw TapeError.noTape(drive)
-        case .blank: return nil
+        case .blank, .ejected: return nil
         case .tape(let t):
             guard isFormatted(t) else { return nil }
             let cap = capacity(t)
@@ -349,6 +390,7 @@ public final class FolderTapeDriver: TapeDriver {
         try claim(drive: drive)
         defer { release(drive: drive) }
         opened(drive)
+        loadIfEjected(drive)
         let s = slot(drive)
         if s == .empty { throw TapeError.noTape(drive) }
         var current: String?
@@ -386,6 +428,7 @@ public final class FolderTapeDriver: TapeDriver {
         }
         if !held { try claim(drive: drive) }
         opened(drive)
+        loadIfEjected(drive)
         guard case .tape(let t) = slot(drive), isFormatted(t) else {
             if !held { release(drive: drive) }
             throw TapeError(slot(drive) == .empty ? "No tape in drive \(drive)." : "No LTFS tape in drive \(drive).")
@@ -409,7 +452,11 @@ public final class FolderTapeDriver: TapeDriver {
         if let modes { for (path, mode) in modes { chmod(path, mode) } }
         lock.lock(); mountHeld.remove(drive); mounted[drive] = nil; mountedReadOnly[drive] = nil; savedModes[drive] = nil
         let eject = ejectAtUnmount.remove(drive) != nil; lock.unlock()
-        if eject { changeState { $0.slots[drive] = .empty } }
+        if eject {
+            var name: String?
+            changeState { if case .tape(let t)? = $0.slots[drive] { $0.slots[drive] = .ejected(t); name = t } }
+            ejected.remember(drive, tape: name)
+        }
         if held { release(drive: drive) }
     }
 
@@ -476,13 +523,19 @@ public final class FolderTapeDriver: TapeDriver {
         opened(drive)
         switch slot(drive) {
         case .empty: throw TapeError.noTape(drive)
+        case .ejected: return   // out already: nothing to load or eject
         case .tape(let t) where tape != nil && t != tape:
             throw TapeError("Drive \(drive) holds \(t), not \(tape!): nothing was ejected.")
         case .blank where tape != nil:
             throw TapeError("Drive \(drive) holds a blank tape, not \(tape!): nothing was ejected.")
         default: break
         }
-        changeState { $0.slots[drive] = .empty }
+        // As a drive's eject: the cartridge stays in its mouth until taken out.
+        var name: String?
+        changeState { s in
+            if case .tape(let t)? = s.slots[drive] { s.slots[drive] = .ejected(t); name = t } else { s.slots[drive] = .ejected(nil) }
+        }
+        ejected.remember(drive, tape: name)
     }
 
     func written(_ url: URL) {
@@ -573,6 +626,9 @@ public final class LTFSDriver: TapeDriver {
     /// Tests: what `lstat` says of a mount point (`deviceState`).
     var deviceStateOverride: ((URL) -> DeviceState)?
     var umountTool = URL(fileURLWithPath: "/sbin/umount")
+    /// How a drive is asked what it holds without loading anything: IOKit's TEST UNIT READY for the
+    /// app and `replica` (`init()`); nil in tests (no real drive is ever asked), which may set one.
+    var presenceProbe: ((String) -> TapePresence?)?
     /// How long an unmount waits for ltfs to write its index and exit before it gives up (and keeps
     /// the drive).
     var ltfsExitTimeout: TimeInterval = 600
@@ -650,12 +706,15 @@ public final class LTFSDriver: TapeDriver {
     init(ltfs: URL?, mkltfs: URL?, config: URL? = nil, mounts: URL, logs: URL) {
         self.ltfs = ltfs; self.mkltfs = mkltfs; self.config = config; self.mounts = mounts; self.logs = logs
         locks = DriveLocks(folder: mounts)
+        ejected = EjectedTapes(folder: mounts)
     }
 
     public init() {
         mounts = Self.mountRoot
         logs = Self.logFolder
         locks = DriveLocks(folder: Self.mountRoot)
+        ejected = EjectedTapes(folder: Self.mountRoot)
+        presenceProbe = TapePresence.probeIOKit
         if let own = Self.ownLTFS(), let conf = try? Self.writeConfig(plugins: own.appendingPathComponent("lib/ltfs"), folder: Self.configFolder) {
             ltfs = own.appendingPathComponent("bin/ltfs")
             mkltfs = own.appendingPathComponent("bin/mkltfs")
@@ -922,6 +981,26 @@ public final class LTFSDriver: TapeDriver {
         if !b.mountPoint.isEmpty { return b.mountPoint == mountPoint(drive).path }
         return locks.isClaimed(drive) && b.tool == mkltfs?.path
     }
+
+    /// TEST UNIT READY (`presenceProbe`), never while another program's LTFS tool or this
+    /// AlphaReplica uses the drive: a tape mounted on this driver's mount point is loaded; a drive
+    /// this driver claims (a session, a look) is not asked. The drive's lock is held for the probe,
+    /// so no other AlphaReplica process mounts it meanwhile.
+    /// A drive found empty or loaded forgets the tape ejected there.
+    public func presence(of drive: String) -> TapePresence? {
+        guard let probe = presenceProbe else { return nil }
+        if let b = busyNow(drive), !isOurs(b, drive: drive) { return .notReady("in use by \(b.owner)") }
+        if mountSign(drive) != nil { ejected.forget(drive); return .loaded }
+        guard !locks.isClaimed(drive) else { return .notReady("in use by this AlphaReplica") }
+        do { try claim(drive: drive) } catch { return .notReady("\(error)") }
+        defer { release(drive: drive) }
+        let p = probe(drive)
+        if p == .empty || p == .loaded { ejected.forget(drive) }
+        return p
+    }
+    let ejected: EjectedTapes
+    public func ejectedTape(in drive: String) -> EjectedTapes.Entry? { ejected.entry(drive) }
+    public func forgetEjected(in drive: String) { ejected.forget(drive) }
 
     public func claim(drive: String) throws { try locks.claim(drive) }
     public func claimExclusively(drive: String) throws -> ExclusiveClaim { try locks.claimExclusively(drive) }
@@ -1443,6 +1522,12 @@ public final class LTFSDriver: TapeDriver {
         // The window closes when the eject returns, whatever its unmount did.
         defer { releaseExclusive(exclusive) }
         if let why = mountSign(drive) { throw TapeError("Drive \(drive) is not idle (\(why)): nothing was ejected.") }
+        // Ejected already (in the mouth), or empty: a mount would load it only to eject it again.
+        switch presenceProbe?(drive) {   // under this eject's own claim
+        case .inMouth?: return
+        case .empty?: throw TapeError.noTape(drive)
+        default: break
+        }
         if let tape, !identified {
             let info = try tapeInfo(in: drive)
             guard let name = info?.name else { throw TapeError("Drive \(drive) holds a blank or non-LTFS tape, not \(tape): LTFS cannot eject it; use the drive's button.") }
@@ -1463,6 +1548,7 @@ public final class LTFSDriver: TapeDriver {
             abandonMount(drive)
             throw TapeError("Drive \(drive): the tape was mounted to eject it but could not be unmounted (\(error)). Check the drive: AlphaReplica unmounts it then, and the tape comes out.")
         }
+        ejected.remember(drive, tape: found)
         if let tape, identified, found != tape {
             throw TapeError("Drive \(drive) held \(found ?? "an unnamed volume"), not \(tape): LTFS ejected it all the same (its eject option acts at unmount).")
         }

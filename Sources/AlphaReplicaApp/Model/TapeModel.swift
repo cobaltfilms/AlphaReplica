@@ -299,6 +299,7 @@ final class TapeModel: ObservableObject {
         case .tape(let t): return "\(t) in drive \(d.id)"
         case .blank: return "Blank or not LTFS in drive \(d.id): formatting destroys it"
         case .empty: return "No tape in drive \(d.id)"
+        case .ejected(let t): return "\(t ?? "A tape") ejected from drive \(d.id) (still in its mouth: take it out, or Reload it)"
         case .unknown: return d.problem ?? "Not checked"
         }
     }
@@ -354,7 +355,7 @@ final class TapeModel: ObservableObject {
         var activity = d.activity
         if activity == nil, let j = waitingJobs.last(where: { $0.drives.contains(d.id) }), let i = j.drives.firstIndex(of: d.id) {
             let t = j.tapes[min(i, j.tapes.count - 1)]
-            let needed = j.isNew.count > i && j.isNew[i] ? d.holds != .blank : d.holds != .tape(t)
+            let needed = j.isNew.count > i && j.isNew[i] ? d.holds != .blank : (d.holds != .tape(t) && d.holds != .ejected(t))
             if needed { activity = .waitingForTape(j.isNew.count > i && j.isNew[i] ? "a blank tape (\(t))" : t) }
         }
         return DriveCard.Input(drive: d.id, holds: d.holds, heldBy: d.heldBy, mount: d.mount, activity: activity,
@@ -377,6 +378,7 @@ final class TapeModel: ObservableObject {
         let inUse = Set(driveStates.values.filter { $0.activity != nil || $0.mount != nil }.map(\.id))
         let known = Set(driveStates.keys).union(ids ?? [])
         let targets = (ids ?? orderedDrives.map(\.id)).filter { !inUse.contains($0) }
+        let ejectedBefore = Set(targets.filter { if case .ejected? = driveStates[$0]?.holds { return true }; return false })
         for id in targets { driveStates[id, default: DriveInfo(id: id)].activity = .checking }
         Task.detached(priority: .userInitiated) {
             let checks = d.preflight()
@@ -391,7 +393,10 @@ final class TapeModel: ObservableObject {
                 else if let b = busy[id] { holders[id] = DriveHolder(owner: b.owner, tape: b.tape, mountPoint: b.mountPoint, isAlphaReplica: b.owner == "AlphaReplica") }
             }
             var looked: [String: Result<TapeInfo?, Error>] = [:]
-            for id in targets where holders[id] == nil { looked[id] = Result { try d.tapeInfo(in: id) } }
+            // Never loads a cartridge in a drive's mouth: only Reload does (`TapeLook`).
+            for id in targets where holders[id] == nil {
+                looked[id] = Result { try TapeLook.info(driver: d, drive: id, mayLoad: false, knownEjected: ejectedBefore.contains(id)) }
+            }
             let heldNow = holders, lookedNow = looked
             await MainActor.run {
                 self.preflight = checks
@@ -420,6 +425,13 @@ final class TapeModel: ObservableObject {
                         self.driveStates[id]?.problem = nil
                         self.driveStates[id]?.seen = Date()
                         self.scheduler.saw(id, holds: .empty)
+                    case .failure(let e as TapeError) where e.isInMouth:
+                        let holds = TapeDriveScheduler.Holds.ejected(d.ejectedTape(in: id)?.tape)
+                        self.driveStates[id]?.holds = holds
+                        self.driveStates[id]?.info = nil
+                        self.driveStates[id]?.problem = nil
+                        self.driveStates[id]?.seen = Date()
+                        self.scheduler.saw(id, holds: holds)
                     case .failure(let e):
                         self.driveStates[id]?.holds = .unknown
                         self.driveStates[id]?.info = nil
@@ -462,6 +474,17 @@ final class TapeModel: ObservableObject {
         driveStates[id]?.info = nil
         scheduler.saw(id, holds: .empty)
         tryStartWaiting()
+    }
+
+    /// Simulated library: the operator pushes an ejected cartridge back in; it loads itself and is
+    /// looked at next.
+    func pushInSimulated(_ id: String) {
+        guard let f = driver as? FolderTapeDriver, driveStates[id]?.isIdle ?? true, driveStates[id]?.mount == nil else { return }
+        f.pushIn(id)
+        driveStates[id]?.holds = .unknown
+        driveStates[id]?.info = nil
+        scheduler.lookSoon(id)
+        checkDrives([id])
     }
 
     /// Mount: read-only, to browse the tape in the Finder. The drive is this AlphaReplica's until
@@ -539,6 +562,48 @@ final class TapeModel: ObservableObject {
         }
     }
 
+    /// Reload: a cartridge ejected into the drive's mouth is loaded again on purpose, then identified
+    /// (the only action that loads it; looks never do). The tape AlphaReplica ejected there is
+    /// expected: another volume is named and not used.
+    func reload(_ id: String) {
+        guard let d = driveStates[id], card(d).reload.enabled else { return }
+        guard case .ejected(let expected) = d.holds else { return }
+        do { try scheduler.take(id, for: "reload") } catch { say("\(error)", .error); return }
+        driveStates[id]?.activity = .checking
+        say("Drive \(id) · reloading \(expected ?? "the ejected tape")")
+        let drv = driver
+        Task.detached(priority: .userInitiated) {
+            let r = Result { try TapeLook.reload(driver: drv, drive: id) }
+            await MainActor.run {
+                self.driveStates[id]?.activity = nil
+                switch r {
+                case .success(let info):
+                    let holds: TapeDriveScheduler.Holds = info.map { .tape($0.name) } ?? .blank
+                    self.driveStates[id]?.holds = holds
+                    self.driveStates[id]?.info = info
+                    self.driveStates[id]?.problem = nil
+                    self.driveStates[id]?.seen = Date()
+                    self.scheduler.giveBack(id, holds: holds)
+                    if let expected, info?.name != expected {
+                        self.say("Drive \(id) reloaded \(info?.name ?? "a blank or non-LTFS tape"), not \(expected): it is not used for \(expected).", .warning)
+                    } else {
+                        self.say("Drive \(id) · \(info?.name ?? "a blank tape") reloaded")
+                    }
+                    self.tryStartWaiting()
+                case .failure(let e as TapeError) where e.isNoTape:
+                    self.driveStates[id]?.holds = .empty
+                    self.scheduler.giveBack(id, holds: .empty)
+                    self.say("Drive \(id): no tape to reload (it was taken out).", .warning)
+                case .failure(let e):
+                    self.scheduler.giveBack(id)
+                    self.driveStates[id]?.holds = .unknown
+                    self.driveStates[id]?.problem = "\(e)"
+                    self.say("Drive \(id) could not be reloaded: \(e)", .error)
+                }
+            }
+        }
+    }
+
     /// The drive's tape was named by a look a moment ago (two minutes, the age docs/bridge.md § 7
     /// asks of a planner's view too): an eject need not mount it once more to read its name.
     func recentlyIdentified(_ d: DriveInfo, now: Date = Date()) -> Bool {
@@ -550,7 +615,7 @@ final class TapeModel: ObservableObject {
         switch r {
         case .success(let outcome):
             sawAfterEject(id, outcome)
-            say("Drive \(id) · " + outcome.words(drive: id, tape: what).dropFirst("drive \(id): ".count), outcome == .ejected ? .info : .error)
+            say("Drive \(id) · " + outcome.words(drive: id, tape: what).dropFirst("drive \(id): ".count), outcome.isEjected ? .info : .error)
             tryStartWaiting()
         case .failure(let e):
             // Refused, or failed half-way: what the drive holds is not known; it is looked at again.
@@ -561,10 +626,18 @@ final class TapeModel: ObservableObject {
         }
     }
 
-    /// What the look after an eject found, for the card and the scheduler.
+    /// What the look after an eject found, for the card and the scheduler. A look that could not
+    /// tell leaves the drive ejected as far as AlphaReplica knows: never looked at by a mount until
+    /// the operator acts on it (Reload, or Check once the drive can be asked).
     private func sawAfterEject(_ id: String, _ outcome: TapeEject.Outcome) {
         driveStates[id]?.info = nil
         switch outcome {
+        case .inMouth:
+            let holds = TapeDriveScheduler.Holds.ejected(driver.ejectedTape(in: id)?.tape)
+            driveStates[id]?.holds = holds
+            driveStates[id]?.problem = nil
+            driveStates[id]?.seen = Date()
+            scheduler.giveBack(id, holds: holds)
         case .ejected:
             driveStates[id]?.holds = .empty
             driveStates[id]?.problem = nil
@@ -576,9 +649,17 @@ final class TapeModel: ObservableObject {
             driveStates[id]?.seen = Date()
             scheduler.giveBack(id, holds: holds)
         case .unknown(let why):
-            driveStates[id]?.holds = .unknown
-            driveStates[id]?.problem = why
-            scheduler.giveBack(id)
+            if let t = driver.ejectedTape(in: id)?.tape {
+                driveStates[id]?.holds = .ejected(t)
+                driveStates[id]?.problem = nil
+                driveStates[id]?.seen = Date()
+                scheduler.giveBack(id, holds: .ejected(t))
+                say("Drive \(id): \(why). It is taken as ejected: not looked at again until you act on it.", .warning)
+            } else {
+                driveStates[id]?.holds = .unknown
+                driveStates[id]?.problem = why
+                scheduler.giveBack(id)
+            }
         }
     }
 
@@ -789,7 +870,7 @@ final class TapeModel: ObservableObject {
     private func planTape(_ d: DriveInfo, newIndex: inout Int) -> TapePlanner.Tape? {
         switch d.holds {
         case .tape(let t): return .init(name: t, free: usableFree(t, info: d.info))
-        case .blank, .empty:
+        case .blank, .empty, .ejected:
             defer { newIndex += 1 }
             return .init(name: nextNewTapeName(newIndex), free: LTOGeneration.usable(settings.generation), isNew: true)
         case .unknown: return nil
@@ -1117,11 +1198,12 @@ final class TapeModel: ObservableObject {
         for job in jobs.reversed() where job.phase.isWaiting {
             func ready(_ id: String, _ i: Int) -> Bool {
                 guard let d = driveStates[id], d.isIdle else { return false }
-                return job.isNew.count > i && job.isNew[i] ? d.holds == .blank : d.holds == .tape(job.tapes[i])
+                // The tape AlphaReplica ejected there, still in the mouth, is loaded again by the job.
+                return job.isNew.count > i && job.isNew[i] ? d.holds == .blank : (d.holds == .tape(job.tapes[i]) || d.holds == .ejected(job.tapes[i]))
             }
             func holding(_ tape: String) -> String? {
                 let busy = Set(jobs.filter { $0 !== job && $0.phase.isActive }.flatMap(\.drives))
-                return orderedDrives.first { $0.isIdle && $0.tape == tape && !busy.contains($0.id) }?.id
+                return orderedDrives.first { $0.isIdle && ($0.tape == tape || $0.holds == .ejected(tape)) && !busy.contains($0.id) }?.id
             }
             switch job.kind {
             case .restore:
@@ -1203,49 +1285,81 @@ final class TapeModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             var handed = false
             defer { if handed { drv.release(drive: d) } }
-            let r: Result<TapeRestore.Result, Error>
+            var r: Result<TapeRestore.Result, Error>
+            var mountKept = false
             do {
-                if browse { try drv.takeOverBrowseMount(drive: d); handed = true; await MainActor.run { self.driveStates[d]?.mount = nil } }
-                // One read-only mount, with LTFS's eject option: the tape comes out at its unmount
-                // (not a mount of its own afterwards).
+                if browse {
+                    do { try drv.takeOverBrowseMount(drive: d) } catch { mountKept = true; throw error }
+                    handed = true
+                    await MainActor.run { self.driveStates[d]?.mount = nil }
+                }
+                // One read-only mount; once verified, the tape is ejected and the drive asked (without
+                // loading anything) whether it came out. A failed restore leaves the tape in the drive.
                 r = Result {
                     try TapeRestore.restore(paths: paths, tape: tape, drive: d, driver: drv, catalog: catalog, destination: destination,
-                                            eject: true, identified: identified) { e in
+                                            identified: identified) { e in
                         if case .progress(let p) = e { DispatchQueue.main.async { job.progress[0].update(item: "restore", p); job.currentFile = p.currentFile } }
                     }
                 }
             } catch { r = .failure(error) }
-            // Whether the tape came out: the drive is looked at (an empty drive answers without a mount).
-            await MainActor.run { job.phase = .ejecting; self.driveStates[d]?.activity = .ejecting }
-            let outcome = TapeEject.look(driver: drv, drive: d)
-            await MainActor.run { self.restored(job, drive: d, r, ejected: outcome) }
+            // The eject claims the drive exclusively: once the handed-over claim is given back.
+            if handed { drv.release(drive: d); handed = false }
+            if case .success(var res) = r, res.isVerified || TapeRestore.ejectAfterFailedRestore {
+                await MainActor.run { job.phase = .ejecting; self.driveStates[d]?.activity = .ejecting }
+                TapeRestore.ejectIfDue(&res, tape: tape, drive: d, driver: drv)
+                r = .success(res)
+            }
+            let result = r
+            await MainActor.run { self.restored(job, drive: d, result, browseMountKept: mountKept) }
         }
     }
 
-    private func restored(_ job: TapeJob, drive d: String, _ r: Result<TapeRestore.Result, Error>, ejected: TapeEject.Outcome) {
+    /// A restore is over. Verified: the tape was ejected (what the drive said is shown). Failed or not
+    /// verified: the tape stays in the drive (Paul, 2026-12-08: it can be restored again without being
+    /// loaded back), and nothing looks at the drive. `browseMountKept`: the browse mount could not be
+    /// handed over; it is still there.
+    private func restored(_ job: TapeJob, drive d: String, _ r: Result<TapeRestore.Result, Error>, browseMountKept: Bool) {
         let tape = job.tapes[0]
         job.finished = Date()
         driveStates[d]?.activity = nil
+        var ejected: TapeEject.Outcome?
         switch r {
         case .success(let res):
+            ejected = res.ejected
             if res.isVerified {
                 job.phase = .sealed(Date())
                 job.summary = "\(res.copy.fileCount) files restored to \(job.destination?.path ?? "") and verified against the catalogue"
                 say("Restored \(res.copy.fileCount) files from \(tape) to \(job.destination?.path ?? ""), verified against the catalogue")
             } else {
                 job.phase = .failed("Not verified")
-                say("Restore from \(tape) is NOT verified", .error)
+                say("Restore from \(tape) is NOT verified; \(tape) stays in drive \(d)", .error)
                 for m in res.catalogMismatches.prefix(10) { say("✗ \(m) differs from what was archived", .error) }
             }
             for w in res.warnings { say(w, .warning) }
         case .failure(let e):
             job.phase = .failed("\(e)")
-            say("Restore failed: \(e)", .error)
+            say("Restore failed: \(e). \(browseMountKept ? "\(tape) stays mounted read-only in drive \(d)" : "Nothing was ejected: the tape stays in drive \(d)").", .error)
         }
-        sawAfterEject(d, ejected)
-        switch ejected {
-        case .ejected: say("Drive \(d) · \(tape) ejected")
-        case .stillIn, .unknown: say("Drive \(d): " + ejected.words(drive: d, tape: tape).dropFirst("drive \(d): ".count) + "; take it out by hand.", .warning)
+        if let ejected {
+            sawAfterEject(d, ejected)
+            switch ejected {
+            case .ejected, .inMouth: say("Drive \(d) · " + ejected.words(drive: d, tape: tape).dropFirst("drive \(d): ".count))
+            case .stillIn, .unknown: say("Drive \(d): " + ejected.words(drive: d, tape: tape).dropFirst("drive \(d): ".count) + "; take it out by hand.", .warning)
+            }
+        } else if browseMountKept {
+            scheduler.giveBack(d, holds: driveStates[d]?.holds)
+            try? scheduler.take(d, for: "mount")
+        } else {
+            // Not ejected, nothing looked at: the drive holds what it held, unless the error says the
+            // tape is not the one asked (then it is looked at again).
+            if case .failure(let e) = r, "\(e)".contains("Insert \(tape)") || "\(e)".contains("the volume there is") {
+                driveStates[d]?.holds = .unknown
+                scheduler.giveBack(d)
+            } else {
+                // A cartridge the job loaded back from the drive's mouth is loaded now.
+                if case .ejected? = driveStates[d]?.holds, driver.ejectedTape(in: d) == nil { driveStates[d]?.holds = .tape(tape) }
+                scheduler.giveBack(d, holds: driveStates[d]?.holds)
+            }
         }
         stopTickerIfIdle()
         tryStartWaiting()

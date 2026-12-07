@@ -203,14 +203,14 @@ enum Snapshot {
             ("Held by another program", { $0.holds = .unknown; $0.heldBy = DriveHolder(owner: "Canister", tape: "ARCLTO8_114", mountPoint: nil, isAlphaReplica: false) }),
             ("Unmounting", { $0.holds = .tape("ARCLTO8_117"); $0.mount = .readWrite; $0.activity = .unmounting }),
             ("Blank", { $0.holds = .blank }),
+            ("Ejected", { $0.holds = .ejected("ARCLTO8_113") }),
         ]
         t.setDriveList(states.indices.map { TapeDrive(id: "\($0)", model: "LTO-8 HH", serial: String(format: "10WT%06d", $0 + 1)) })
         for (i, s) in states.enumerated() { s.1(&t.driveStates["\(i)"]!) }
         let grid = VStack(alignment: .leading, spacing: 0) {
-            ForEach(0..<2) { row in
+            ForEach(0..<(states.count + 3) / 4, id: \.self) { row in
                 HStack(alignment: .top, spacing: 0) {
-                    ForEach(0..<4) { col in
-                        let i = row * 4 + col
+                    ForEach(Array((row * 4)..<min(states.count, row * 4 + 4)), id: \.self) { i in
                         VStack(alignment: .leading, spacing: 0) {
                             SectionLabel(title: states[i].0, note: "drive \(i)")
                             DriveCardView(d: t.driveStates["\(i)"]!, format: {})
@@ -223,7 +223,7 @@ enum Snapshot {
         .padding(.bottom, 8)
         .background(Theme.b2)
         .environmentObject(m).environmentObject(t)
-        render(grid, size: CGSize(width: 1400, height: 440), to: url)
+        render(grid, size: CGSize(width: 1400, height: 660), to: url)
         try? FileManager.default.removeItem(at: tmp)
     }
 

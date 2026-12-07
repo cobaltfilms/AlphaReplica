@@ -481,8 +481,9 @@ enum SelfTest {
         ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("ProjetExemple/MASTER/reel1.mov").path)
                    && t.log.contains { $0.text.hasPrefix("Restored") && $0.text.contains("verified against the catalogue") },
                    "restore from tape verified against the catalogue") && ok
-        ok = check(t.driveStates["0"]?.holds == .empty && (t.driver as? FolderTapeDriver)?.slot("0") == .empty,
-                   "the tape is ejected after the restore (never after a write)") && ok
+        ok = check(t.driveStates["0"]?.holds == .ejected("ARCLTO8_001") && (t.driver as? FolderTapeDriver)?.slot("0") == .ejected("ARCLTO8_001")
+                   && (t.driver as? FolderTapeDriver)?.loads["0"] == nil,
+                   "the tape is ejected after a verified restore (never after a write), left in the drive's mouth, not loaded back by the look") && ok
 
         // The export says when each tape was formatted: the blank tape the session formatted, a tape
         // formatted from the pane, and one erased under another name (whose entries and .jsonl go).
@@ -590,9 +591,12 @@ enum SelfTest {
         t.unmountDrive("0")
         wait(m, seconds: 10) { t.driveStates["0"]?.mount == nil && t.driveStates["0"]?.activity == nil }
         t.eject("0")
-        wait(m, seconds: 10) { t.driveStates["0"]?.holds == .empty }
-        ok = check(t.driveStates["0"]?.holds == .empty && lib.slot("0") == .empty && t.log.contains { $0.text.hasSuffix("ejected") },
-                   "Unmount, then Eject: the drive is empty") && ok
+        let ejectedName = "ARCLTO8_006"
+        wait(m, seconds: 10) { if case .ejected? = t.driveStates["0"]?.holds { return true }; return false }
+        ok = check(t.driveStates["0"]?.holds == .ejected(ejectedName) && lib.slot("0") == .ejected(ejectedName)
+                   && t.log.contains { $0.text.contains("ejected (still in the drive's mouth") } && (lib.loads["0"] ?? 0) == 0
+                   && t.driveStates["0"].map { t.card($0).reload.enabled } == true,
+                   "Unmount, then Eject: the cartridge is in the drive's mouth, remembered, Reload offered") && ok
 
         // A drive another program holds: nothing is done to it.
         lib.holdByOtherProgram("1", owner: "Canister", tape: "OTHER_01")
@@ -606,19 +610,42 @@ enum SelfTest {
         lib.holdByOtherProgram("1", owner: nil)
         t.checkAllDrives(); settle()
 
-        // A restore from a tape that is not in a drive waits for it, starts once it is in, ejects it after.
+        // A restore from a tape that is not in a drive waits for it — drive 0's ejected cartridge is
+        // another tape: never loaded back meanwhile — starts once it is in, ejects it after.
         t.writeMode = .single
-        t.query = "clip1"
-        t.search()
-        t.selected = Set(t.results.filter { $0.tape == "ARCLTO8_006" }.map { "\($0.tape)\u{1}\($0.path)" })
-        let back = tmp.appendingPathComponent("RESTORED2")
-        t.restoreSelected(to: back)
+        func restoreJob(_ query: String, tape: String, to folder: String) -> URL {
+            t.query = query
+            t.search()
+            t.selected = Set(t.results.filter { $0.tape == tape }.map { "\($0.tape)\u{1}\($0.path)" })
+            let back = tmp.appendingPathComponent(folder)
+            t.restoreSelected(to: back)
+            return back
+        }
+        let loadsBefore = lib.loads["0"] ?? 0
+        let back = restoreJob("reel2", tape: "ARCLTO8_001", to: "RESTORED2")
         let waited = t.jobs.first.map { $0.kind == .restore && $0.phase.isWaiting } ?? false
-        t.loadSimulated("ARCLTO8_006", in: "0")
+        wait(m, seconds: 3) { false }   // the drives are looked at every second meanwhile
+        ok = check(waited && (lib.loads["0"] ?? 0) == loadsBefore && lib.slot("0") == .ejected("ARCLTO8_006") && t.driveStates["0"]?.holds == .ejected("ARCLTO8_006"),
+                   "a restore waiting for another tape never loads the ejected cartridge back") && ok
+        t.loadSimulated("ARCLTO8_001", in: "0")
         wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
-        ok = check(waited && FileManager.default.fileExists(atPath: back.appendingPathComponent("Twice/MASTER/clip1.mov").path)
-                   && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true && lib.slot("0") == .empty,
+        ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("ProjetExemple/MASTER/reel2.mov").path)
+                   && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true && lib.slot("0") == .ejected("ARCLTO8_001"),
                    "a restore waits for its tape, runs once it is inserted, then ejects it") && ok
+
+        // Reload, from the card: loaded on purpose and named.
+        t.reload("0")
+        wait(m, seconds: 10) { t.driveStates["0"]?.tape != nil }
+        ok = check(t.driveStates["0"]?.holds == .tape("ARCLTO8_001") && (lib.loads["0"] ?? 0) == loadsBefore + 1 && lib.ejectedTape(in: "0") == nil,
+                   "Reload loads the ejected cartridge back and names it") && ok
+        // Ejected again: a restore asking for that very tape loads it back itself (a retry).
+        t.eject("0")
+        wait(m, seconds: 10) { t.driveStates["0"]?.holds == .ejected("ARCLTO8_001") }
+        let backAgain = restoreJob("reel0", tape: "ARCLTO8_001", to: "RESTORED2b")
+        wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
+        ok = check(FileManager.default.fileExists(atPath: backAgain.appendingPathComponent("ProjetExemple/MASTER/reel0.mov").path)
+                   && (lib.loads["0"] ?? 0) == loadsBefore + 2 && lib.slot("0") == .ejected("ARCLTO8_001"),
+                   "a restore asking for the tape ejected in a drive loads it back, restores, ejects it") && ok
 
         // A restore from a tape mounted to browse: the mount is handed over (unmounted under the
         // restore's own claim), the files restored from one ejecting mount, the drive found empty.
@@ -633,7 +660,7 @@ enum SelfTest {
         wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
         ok = check(browsing && FileManager.default.fileExists(atPath: back3.appendingPathComponent("Twice/MASTER/clip2.mov").path)
                    && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true
-                   && lib.slot("1") == .empty && t.driveStates["1"]?.holds == .empty && t.driveStates["1"]?.mount == nil
+                   && lib.slot("1") == .ejected("ARCLTO8_007") && t.driveStates["1"]?.holds == .ejected("ARCLTO8_007") && t.driveStates["1"]?.mount == nil
                    && !t.log.contains { $0.text.contains("runs another job") },
                    "a restore from a tape mounted to browse takes the mount over, restores, ejects") && ok
         return ok

@@ -155,7 +155,8 @@ final class EjectTests: XCTestCase {
     func testEjectsAnUnmountedTape() throws {
         let d = try library()
         try d.eject(drive: "0", tape: "ARCLTO8_117")
-        XCTAssertEqual(d.slot("0"), .empty)
+        XCTAssertEqual(d.slot("0"), .ejected("ARCLTO8_117"), "in the drive's mouth")
+        XCTAssertEqual(d.ejectedTape(in: "0")?.tape, "ARCLTO8_117")
         XCTAssertTrue(FileManager.default.fileExists(atPath: d.library.appendingPathComponent("ARCLTO8_117").path), "the tape keeps its files")
     }
 
@@ -190,7 +191,9 @@ final class EjectTests: XCTestCase {
         XCTAssertThrowsError(try d.eject(drive: "1", tape: "ARCLTO8_117"))
         XCTAssertEqual(d.slot("1"), .blank)
         XCTAssertNoThrow(try d.eject(drive: "1", tape: nil))
-        XCTAssertEqual(d.slot("1"), .empty)
+        XCTAssertEqual(d.slot("1"), .ejected(nil))
+        XCTAssertNoThrow(try d.eject(drive: "1", tape: nil), "ejected already: nothing to do")
+        d.unload("1")
         XCTAssertThrowsError(try d.eject(drive: "1", tape: nil)) { XCTAssertTrue(($0 as? TapeError)?.isNoTape == true, "\($0)") }
         XCTAssertThrowsError(try d.eject(drive: "0", tape: "ARCLTO8_200"), "the drive holds another tape than the one named")
         XCTAssertEqual(d.slot("0"), .tape("ARCLTO8_117"))

@@ -45,6 +45,8 @@ public struct DriveCard: Equatable, Sendable {
     public enum Kind: String, Equatable, Sendable {
         case unknown, free, blank, notMounted, mountedReadOnly, mountedReadWrite, writing, verifying
         case unmounting, busy, waitingForTape, held, failed
+        /// Ejected, the cartridge still in the drive's mouth: never loaded again unless Reload.
+        case ejected
     }
 
     /// The state line's dot: grey (nothing), green (mounted, reading), orange (writing), amber (wait), red.
@@ -79,6 +81,9 @@ public struct DriveCard: Equatable, Sendable {
     public var erase: Action
     /// Show in Finder (a read-only mount of this app's).
     public var finder: Action
+    /// Load again a cartridge ejected into the drive's mouth, then read its name (the only action
+    /// that loads it; automatic looks never do).
+    public var reload: Action
     /// The tape's name when the drive holds a named one.
     public var tape: String?
 
@@ -86,6 +91,7 @@ public struct DriveCard: Equatable, Sendable {
         tape = { if case .tape(let t) = i.holds { return t }; return nil }()
         third = .label
         finder = .no("Not mounted")
+        reload = .no("Nothing is ejected in this drive")
         let labelOK: Action = tape == nil ? .no(i.holds == .blank ? "A blank tape has no name yet" : "No tape") : .ok
         label = labelOK
         check = .ok
@@ -210,6 +216,15 @@ public struct DriveCard: Equatable, Sendable {
             dot = .idle
             mount = .ok
             eject = .ok
+        case .ejected(let t):
+            kind = .ejected
+            state = "Ejected\(t.map { " · \($0)" } ?? "") — still in the drive"
+            dot = .idle
+            pill = "EJECTED"
+            let why = "Ejected: Reload it first (or take it out)"
+            mount = .no(why); eject = .no("Ejected already"); format = .no(why); erase = .no(why)
+            label = .no(why)
+            reload = .ok
         }
     }
 }

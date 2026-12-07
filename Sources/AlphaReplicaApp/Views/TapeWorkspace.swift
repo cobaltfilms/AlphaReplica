@@ -847,6 +847,9 @@ struct DriveCardView: View {
                 cardButton("Unmount", c.unmount) { tape.unmountDrive(d.id) }
             } else if c.kind == .writing || c.kind == .verifying || c.kind == .unmounting {
                 cardButton("Unmount", c.unmount) {}
+            } else if c.kind == .ejected {
+                // The only action that loads a cartridge from the drive's mouth.
+                cardButton("Reload", c.reload, highlight: true) { tape.reload(d.id) }
             } else {
                 cardButton("Mount", c.mount, highlight: c.mount.enabled) { tape.mountReadOnly(d.id) }
             }
@@ -869,6 +872,7 @@ struct DriveCardView: View {
                         ForEach(tape.tapes.filter { $0.origin == "replica" }, id: \.name) { t in Button(t.name) { tape.loadSimulated(t.name, in: d.id) } }
                     }
                     Button("Empty the drive (by hand)") { tape.emptySimulated(d.id) }
+                    if case .ejected = d.holds { Button("Push the ejected tape back in (by hand)") { tape.pushInSimulated(d.id) } }
                 }
             } label: { Text("⋯") }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()

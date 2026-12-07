@@ -97,8 +97,14 @@ USAGE
   replica tape eject [--drive N] [--tape NAME]
       Take the tape out of drive N: only an unmounted tape in a drive nobody uses (and, with --tape,
       only that volume, read from the tape first). LTFS ejects through its own eject option, so a blank
-      tape cannot be ejected. The drive is looked at afterwards: "ejected" only when it is empty (exit 0);
-      a tape still in it exits 1.
+      tape cannot be ejected. The drive is asked afterwards, without loading anything (TEST UNIT READY):
+      "ejected" when it is empty or the cartridge sits in its mouth (exit 0); a tape still loaded exits 1.
+      The name of the tape ejected is remembered for that drive until the cartridge is taken out.
+
+  replica tape load [--drive N] [--tape NAME] [--force]
+      Load again a cartridge ejected into drive N's mouth (looks never load it), then read its name.
+      With --tape: refused unless NAME is the tape AlphaReplica ejected there (--force: load it all the
+      same), and the volume loaded must be NAME (exit 1 otherwise; it stays loaded, unused).
 
   replica tape format --name NAME [--drive N] [--serial XXXXXX] [--no-compression] [--no-discovery] [--erase CURRENT] [--catalog PATH]
       Format the tape in drive N (default 0) as AlphaReplica's TAPE pane does: LTFS, Discovery layout
@@ -684,6 +690,34 @@ func main() -> Int32 {
             print("  recorded in the catalogue (\(t(catalog.url.path)))")
             return 0
 
+        case "tape" where a.positional.first == "load":
+            let drive = a.value("--drive") ?? "0"
+            let d = try tapeDriver(a)
+            if let h = d.holder(of: drive) {
+                print("✗ drive \(t(drive)) is in use by \(t(h.description)); nothing was done")
+                return 1
+            }
+            let remembered = d.ejectedTape(in: drive)?.tape
+            let presence = d.presence(of: drive)
+            switch presence {
+            case .empty?: print("✗ no tape in drive \(t(drive))"); return 1
+            case .notReady(let why)?: print("✗ drive \(t(drive)) did not say what it holds (\(t(why))); nothing was loaded"); return 1
+            case .loaded?: print("  drive \(t(drive)) has its cartridge loaded already")
+            case .inMouth?, nil: break
+            }
+            if let want = a.value("--tape"), presence != .loaded, remembered != want, !a.flags.contains("--force") {
+                print("✗ drive \(t(drive)) holds \(remembered.map { "\(t($0)) (ejected by AlphaReplica)" } ?? "a cartridge AlphaReplica did not eject"), not \(t(want)): not loaded (--force loads it all the same)")
+                return 1
+            }
+            do {
+                let info = try TapeLook.reload(driver: d, drive: drive, tape: a.value("--tape"))
+                print("✓ drive \(t(drive)): \(t(info?.name ?? "a blank or non-LTFS tape")) loaded")
+                return 0
+            } catch {
+                print("✗ \(t("\(error)"))")
+                return 1
+            }
+
         case "tape" where a.positional.first == "eject":
             // Only an unmounted tape in a drive nobody uses (LTFS: an `-o ro -o eject` mount, then unmount;
             // with --tape, a read-only mount reads its name first).
@@ -695,8 +729,8 @@ func main() -> Int32 {
             }
             // The drive is looked at after: « ejected » only when it answers empty.
             let outcome = try TapeEject.ejectAndLook(driver: d, drive: drive, tape: a.value("--tape"))
-            print("\(outcome == .ejected ? "✓" : "✗") \(t(outcome.words(drive: drive, tape: a.value("--tape"))))")
-            return outcome == .ejected ? 0 : 1
+            print("\(outcome.isEjected ? "✓" : "✗") \(t(outcome.words(drive: drive, tape: a.value("--tape"))))")
+            return outcome.isEjected ? 0 : 1
 
         case "tape" where a.positional.first == "write" && a.flags.contains("--duplicate"):
             // `--tape A --drive 0 --tape B --drive 1 --duplicate`: the same folders on both tapes at once.
@@ -766,7 +800,7 @@ func main() -> Int32 {
             return r.isClean ? 0 : 1
 
         case "tape":
-            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write, format or eject") }
+            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write, format, eject or load") }
             let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
             guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
             // Two tapes or two drives without --duplicate would write only the last one named.
