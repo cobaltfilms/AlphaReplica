@@ -129,6 +129,9 @@ describing each tape whole.
 - Bodies are JSON, UTF-8. Dates are ISO 8601 in UTC, with or without fractional seconds. Sizes
   are bytes, as JSON integers. Unknown keys are ignored on both sides; an unknown `phase` or
   `code` is treated as "running" / "failed for another reason".
+- **Omitted, never null.** An optional key is either omitted or carries a value of its type;
+  AlphaReplica never sends `null`. A planner reads `null`, a negative number or a fraction where a
+  count is expected as absent (it may round a fraction instead), and never refuses a body for it.
 - AlphaReplica follows no redirect on these calls (a 3xx is an error: a login page in front of
   the planner must not receive the token).
 - An error answer is `{ "error": "<code>", "message": "<for a human>" }`.
@@ -171,10 +174,13 @@ may also accept, so both sides stay compatible).
   job is held. A job not held (still queued) is answered 409, a cancelled or closed one 410.
   AlphaReplica asks for pages only once it holds the job.
 - **`seq`** — one counter per job on AlphaReplica's side, raised for every new state sent by `sync`
-  and for every result, so a result's `seq` is always above the states before it. A planner may
-  keep the last `seq` of states and of results apart (Cockpit does): each channel only ever moves
-  forward. A state or result with a `seq` older than the last one received **renews the lease** of
-  its job (it proves the claim is alive) **and changes nothing else**.
+  and for every result, so a result's `seq` is always above the states before it. AlphaReplica
+  keeps each job's `seq` on disk with its claim, so it never goes back after a restart. A planner
+  may keep the last `seq` of states and of results apart (Cockpit does): each channel only ever
+  moves forward. A state, or a result that is not final, with a `seq` older than the last one
+  received **renews the lease** of its job (it proves the claim is alive) **and changes nothing
+  else**. A **final** result is still applied, while the job is open, even when its `seq` is not
+  above the last one received: only states and non-final results with an older `seq` are ignored.
 - **`final`** — a write sends a result when each tape's part is over (`"final": false`) and at the
   end (`true`). A restore, an index and an eject send only their final result (their progress
   goes by `sync`); a planner treats a result without `final` as final, and may still accept
@@ -182,10 +188,11 @@ may also accept, so both sides stay compatible).
   empty and means nothing yet: an item not sealed on one tape may still be sealed on another before
   the end. Only the final result's `failed` counts.
 - **`stop`** — `cancelled` for a job cancelled at the planner (§ 9). A job closed there for
-  another reason (a person closed a silent job, the planner lost it) is listed `unknown`;
-  `not_yours` when another claim holds it. For every reason AlphaReplica stops the job if it runs
-  (as § 9 says for a cancellation), drops it, and still sends its final result once, which the
-  planner may answer 410 and keep in its log.
+  another reason (a person closed a silent job, the planner lost it) is listed `unknown`.
+  `not_yours`: the job is held under another claim, or not held by this claim at all (still
+  queued, or never claimed by it); AlphaReplica drops it, and claims it again if it still wants it.
+  For every reason AlphaReplica stops the job if it runs (as § 9 says for a cancellation), drops
+  it, and still sends its final result once, which the planner may answer 410 and keep in its log.
 - **`recheck`** — one counter per agent, sent in that agent's `sync` answer. When somebody says
   "the tape is in" without saying where, the planner may raise it on every agent.
 - **Text over its limit** (§ 11) — free text (`name`, `author`, `message`, `notes`, a file's
@@ -212,7 +219,8 @@ change it: cancel it and create another).
 - `id`: 1 to 64 characters among `A–Z a–z 0–9 - _`, unique for ever at that planner.
 - `kind`: `write` (§ 5), `restore` (§ 6), `eject` (§ 7) or `index` (§ 7b). A kind AlphaReplica
   does not know is never claimed.
-- `author` and `created` come with every job, whatever its kind.
+- `author` and `created` come with every job, whatever its kind; the job returned by the claim
+  carries the same `author`, `created`, `expires` and `agent` as its queue header (§ 6).
 - `name`, `author`: shown to the operator, as plain text.
 - `expires` (optional date): the planner drops the job from the queue after it, and AlphaReplica
   does not start it past it.
@@ -246,6 +254,9 @@ queued ───────────────▶ held ──────�
   starts over (files already restored are recognised and skipped, § 6); a write waits for the
   operator again unless automatic start is allowed, then goes on (what is sealed is not written
   again, what is on the tape unverified is read back, not rewritten).
+  A job that went back to `queued` while its claim was still alive (its lease ran out before it
+  started, § above) is given back to that claim when AlphaReplica reports it in `sync` before
+  anyone else claims it: AlphaReplica need not claim it again, but may (the planner answers 200).
 - **One runner per machine.** Only one AlphaReplica process on a machine runs the bridge (a lock
   file); a second one (the command line beside the app) says so and stays out.
 
@@ -370,7 +381,8 @@ The answer:
   the jobs it may claim (`queued`), oldest first, 50 at most. Headers only: the job itself comes
   with the claim.
 - `stop`: jobs AlphaReplica reported and must give up: `cancelled` (§ 9), `not_yours` (held under
-  another claim), `unknown`.
+  another claim, or not held by this claim at all: still queued, or never claimed by it —
+  AlphaReplica drops it and claims it again if it still wants it), `unknown`.
 - `recheck`: a number the planner raises when somebody says "the tape is in". When it changes,
   AlphaReplica looks at its idle drives again at once (§ 10).
 - A 200 answer acknowledges everything the request carried (states and notes) and renews the
@@ -498,13 +510,18 @@ is over (`"final": true`); each one repeats everything known so far.
 - `tapes[].formattedByJob`: the tape was blank and this job formatted it (the date then shows as
   `formatted` in `tapes.json`, § 1).
 - top-level `failed`: the names sealed on **no** tape (version 1's meaning).
+- Every `tapes[]` entry names its tape. The items of a drive that never identified its tape go to
+  the top-level `failed`, with the reason in `message`. A planner ignores a part whose `tape` is
+  empty or not a valid name (§ 11); its items then count as not sealed.
 - `state`: `done` (every item sealed on every tape it was meant for), `partial` (some), `failed`
   (none), `cancelled`, `refused` (nothing was touched: `code`, `message`, and `problems`: one
   `{ "item", "code", "message" }` per refusal; codes `invalid`, `invalid_path`,
   `source_not_allowed`, `too_large`, `expired`, `declined_by_operator`).
-- Answers: 200 `{ "ok": true }`; 409 another claim holds the job; 410 the job is closed (a late
-  result after a cancellation is kept in the planner's log, and changes nothing). The same result
-  sent twice is answered 200 twice; a `seq` older than the last one received is ignored.
+- Answers: 200 `{ "ok": true }`; 409 another claim holds the job; 410 the job is closed. A late
+  result after a cancellation is kept in the planner's log; the items it lists as sealed may still
+  be recorded as on their tape (they are); nothing else changes. The same result sent twice is
+  answered 200 twice; a non-final result whose `seq` is older than the last one received is
+  ignored, a final one is applied while the job is open (§ 2, `seq`).
 
 The planner then reads the new catalogue from the export (§ 1) as usual.
 
@@ -513,6 +530,7 @@ The planner then reads the new catalogue from the export (§ 1) as usual.
 ```json
 { "id": "7d1c0c1e-2b0a-4f5e-9a57-0d6d3c1b2a10", "kind": "restore",
   "name": "Projet Exemple · MASTER", "author": "Alex", "created": "2026-12-07T15:02:11Z",
+  "expires": "2026-12-08T15:02:11Z", "agent": "0b6f4c1e-8a57-4c0e-b1a2-5d1f0e6c9a01",
   "tape": "ARCLTO8_117",
   "destination": "/Volumes/NAS_A/FROM_TAPE",
   "folder": "ARCLTO8_117",
@@ -525,6 +543,8 @@ The planner then reads the new catalogue from the export (§ 1) as usual.
   "eject": true }
 ```
 
+- The job returned by the claim carries the same `author`, `created`, `expires` and `agent` as
+  its queue header (§ 3), whatever its kind.
 - **One job, one tape.** A selection that spans tapes is one job per tape; the planner groups
   them for its users.
 - **`files` is the whole request**: every file to restore, with what the planner's catalogue
@@ -629,7 +649,8 @@ at that moment: no AlphaReplica job uses the drive, no other program has it moun
 in it is the one named. Result `done`, or `refused` with `code` `in_use`, `busy`, `other_tape`,
 `empty`, `blank` or `unsupported`. It goes through LTFS (the tape is mounted read-only with LTFS's
 eject option, then unmounted: about a minute), so a blank or non-LTFS tape is ejected by hand.
-A planner should give an eject a short `expires`.
+A planner should give an eject a short `expires`. A planner offers an eject only when the agent's
+last `sync` is under 120 s old and reports that drive `idle` with that tape, as for a restore (§ 6).
 
 ## 7b. Index jobs
 
@@ -645,8 +666,9 @@ whose catalogue was lost, one that comes back from elsewhere — without writing
 - `drive` (required): a drive AlphaReplica listed, as a string, the `id` of `sync`'s `drives`
   (`"1"`). `tape` (optional): the name expected; the job is refused (`other_tape`) when the tape
   in the drive is another one. Like every job it carries `author` and `created`.
-- A planner offers an index only for a drive `sync` reports `idle` with a tape that is not blank
-  (Cockpit does); AlphaReplica checks again in any case. `hash` (default false): read
+- A planner offers an index only when the agent's last `sync` is under 120 s old and reports that
+  drive `idle` with that tape (not blank), as for a restore (§ 6); AlphaReplica checks again in
+  any case. `hash` (default false): read
   every file as well. `eject` (default false): eject the tape once indexed (LTFS's eject option, § 7).
 - AlphaReplica **claims it only when that drive is available** (§ 10: no AlphaReplica job uses it,
   no other program has it mounted); until then it stays queued. It is looked at again when it
@@ -894,12 +916,20 @@ planner and AlphaReplica need not be updated the same day.
   The precisions marked "from 0.3" (`formatted`, `origin`, `updated` at a session's end, stale
   `.jsonl` deleted, a tape described whole before an append) are implemented on `main` since
   2026-12-07 (`SPEC.md` § 3.8, step 1) and ship with 0.3; `erased.json`, NFC paths and the
-  whole-or-nothing listing since the review of the same day; the one-time NFC migration of an
-  earlier catalogue, and an empty catalogue leaving `tapes.json` alone, since the second review.
+  whole-or-nothing listing since the review of the same day; the NFC migration of an
+  earlier catalogue, and an empty catalogue leaving `tapes.json` alone, since the second review;
+  rows an AlphaReplica 0.2.8 still adds decomposed are merged too since the final review (the
+  export then lists them in NFC, after the app or `replica` next opens the catalogue).
 - Version 1 (§ 12): implemented on both sides (`ReplicaTape/CockpitBridge.swift`; Cockpit's two
   routes), in use since 2026-12-04.
 - Version 2 (§ 2 to § 11): **designed, to do** on both sides (the `index` kind, § 7b, added
   2026-12-07; its catalogue side, `TapeIndexer` and `TapeCatalog.recordIndex`, is implemented and
-  shared with the read of a tape before an append). Still to check on real drives
+  shared with the read of a tape before an append). Eight precisions agreed with Cockpit the same
+  day are part of the contract: a `seq` kept across restarts and final results applied (§ 2),
+  omitted rather than null (§ 2), every part of a write result naming its tape (§ 5), a job given
+  back to a live claim (§ 3), `not_yours` (§ 2, § 4), when an index or an eject is offered (§ 7,
+  § 7b), the claimed job's header (§ 3, § 6), a late result after a cancellation (§ 5); on
+  AlphaReplica's side they are requirements on the client of `SPEC.md` § 3.8 step 8, not written
+  yet. Still to check on real drives
   before it is fixed: LTFS's eject option, how long an empty and a loaded drive take to answer,
   and two drives writing at once (`SPEC.md` § 3.8, step 0).

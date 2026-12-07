@@ -641,6 +641,48 @@ production tape without Paul.
      and restores are reported; an empty catalogue leaves `tapes.json` and `erased.json` alone; the
      app's simulated library uses `LIBRARY/.catalogue/tapes.sqlite` and `LIBRARY/.catalogue/export`.
    - Tests: `TapeReview2Tests` (15; the reviewer's scenarios for N1 and N5 among them).
+   **Final review of the tape work** (2026-12-07; fixed the same day, simulated and with test seams
+   — the LTFS parts are unchecked on real drives):
+   - Mounted is never decided by statfs alone (F1). LTFS answers statfs with drive commands, so it
+     fails while the tape is still mounted when the drive does not answer; the unmount then
+     returned without `umount`, gave the drive back, and the cleaner walked the mounted tape.
+     `LTFSDriver.mountSign` now takes four signs — statfs, the mount root's device (`lstat`, not its
+     parent's, as `verifyMountQuickly`), a mount root that cannot be read, an `ltfs` in the process
+     list for that mount point —, and the bare mount point is cleaned or reported "on the Mac's
+     disk" only when none says mounted. `unmountClaimed` runs `umount` when statfs or the device
+     says mounted, waits for the `ltfs` to exit, and throws (the drive kept) when it does not, or
+     when the mount is still there; `mountClaimed` never mounts over, nor cleans, a mount statfs
+     does not see.
+   - The copy before a merge (F2). `VACUUM INTO` a temporary name beside it (a stale one removed),
+     checked (`quick_check`, as many files as the catalogue), flushed, renamed. An existing
+     `tapes.sqlite.before-nfc` counts only if it is a plain file and a sound catalogue, otherwise it
+     is replaced (a link included, never followed); a folder there stops the merge, nothing changed.
+   - Rows 0.2.8 still adds decomposed (F3; decided: robust, no rule for the operator). Schema 3:
+     two plain SQL triggers note every row added or renamed with a path that is not plain ASCII in
+     `nfc_pending` — 0.2.8 runs them without knowing —, and AlphaReplica forgets, inside each of
+     its own write transactions, what they noted of its own (NFC) rows. `hasPathsToMerge` is one
+     indexed read at each opening; `mergeDecomposedPaths` looks only at the rows noted (every
+     non-ASCII row once, after an upgrade from schema 2 or earlier), takes the copy first when a row
+     will change — the first at `.before-nfc`, kept for good, later ones at `.before-nfc-latest` —,
+     and merges a thousand rows per transaction. Opening no longer merges: the app does it in the
+     background, the CLI at `openCatalog`. A merge that fails leaves the notes, and runs again at
+     the next opening.
+     *Living with 0.2.8.* 0.2.8 sets no busy timeout: while 0.3 writes, its writes fail at once (a
+     session's item then reported failed though sealed on tape; an index job, or the next session's
+     read of the tape's LTFS index, catalogues it). 0.3 waits up to 30 s for 0.2.8, and holds the
+     write lock briefly (a thousand rows at a time). **0.2.8 records neither `formatted` nor
+     `erased`**: a tape 0.2.8 formats keeps the format date 0.3 last recorded (or none), and a tape
+     it erases under another name leaves no `erased` record (a Canister import may bring it back).
+   - The app (F4). The catalogue is opened off the main thread (`openCatalogue`, status « Opening
+     the tape catalogue… » then « Updating the tape catalogue… » in the TAPE pane, the merge on a
+     connection of its own); a failed opening is shown in the pane (with *Try again*) and logged;
+     an action that needs the catalogue says so and opens it again (`catalogueFor`); a format is
+     refused without it, as the CLI's.
+   - Links and stops (F5). The mount point itself is looked at with `lstat`: a link is refused,
+     never followed. `replica tape write` stops on SIGINT or SIGTERM as Stop does in the app (the
+     tape unmounted cleanly), and quits at once on a second one. The app says again « unmounted a
+     tape an earlier AlphaReplica left mounted » (`TapeInfo.unmountedLeftover`).
+   - Tests: `TapeFinalReviewTests` (16; the reviewer's probes M1–M5, K1–K2 and T1 among them).
 4. **One session per drive in the app.** `TapeModel.swift` (sessions, progress and log per
    drive; `refreshDrive` leaves a drive in use alone; `settings.drive` becomes the drive proposed
    first), `FullSpeedHold.swift` (one hold shared by the sessions), `TapeWorkspace.swift` and
@@ -716,6 +758,13 @@ production tape without Paul.
      says why; a restore that waits, the tape "inserted", restored, reported per file; a
      duplicate write reported per tape; a version 1 planner still served; oversized and malformed
      answers. `--selftest` runs a restore and a write through the runner.
+   - Requirements from the contract's precisions of 2026-12-07 (`docs/bridge.md`): each job's
+     `seq` is kept on disk with its claim and never goes back after a restart (not done yet: there
+     is no client); no `null` is ever sent (an absent value is an omitted key); every `tapes[]`
+     part of a result names its tape, and the items of a drive that never identified its tape go to
+     the top-level `failed` with the reason in `message`; `not_yours` drops the job and claims it
+     again if still wanted; a job that went back to `queued` under a live claim is simply reported
+     again in `sync` (a claim again is allowed).
    - Archive Mac: against a test Cockpit first, then production: a write confirmed in
      AlphaReplica, a restore with nobody at the keyboard.
 9. **Eject, and seeing a tape arrive.** Eject jobs through LTFS's option if step 0 confirmed it.
