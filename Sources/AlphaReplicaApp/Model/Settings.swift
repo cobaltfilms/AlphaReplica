@@ -145,6 +145,11 @@ struct TapeSettings: Codable, Equatable {
     var archiveRoots: [String] = []
     /// Keep the Mac out of its idle power state while a tape is written (`FullSpeedHold`).
     var fullSpeed = true
+    /// Drives of the simulated library (tests, demos, training).
+    var simulatedDrives = 2
+    /// How TAPE writes: "single" (one drive), "spread" (the films split across the drives, each
+    /// writing its own tape) or "duplicate" (every film on two tapes, one per drive).
+    var writeMode = "single"
 
     init() {}
     init(from d: Decoder) throws {
@@ -160,6 +165,8 @@ struct TapeSettings: Codable, Equatable {
         exportFolder = try c.decodeIfPresent(String.self, forKey: .exportFolder) ?? b.exportFolder
         archiveRoots = (try? c.decodeIfPresent([String].self, forKey: .archiveRoots)) ?? b.archiveRoots
         fullSpeed = try c.decodeIfPresent(Bool.self, forKey: .fullSpeed) ?? b.fullSpeed
+        simulatedDrives = (try? c.decodeIfPresent(Int.self, forKey: .simulatedDrives)).flatMap { $0 } ?? b.simulatedDrives
+        writeMode = (try? c.decodeIfPresent(String.self, forKey: .writeMode)).flatMap { $0 } ?? b.writeMode
     }
 }
 

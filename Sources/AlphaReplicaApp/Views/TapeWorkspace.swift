@@ -2,76 +2,242 @@ import SwiftUI
 import ReplicaEngine
 import ReplicaTape
 
+/// TAPE, laid out like OFFLOAD (Paul, 2026-12-07): what is archived on the left (films, Cockpit's
+/// compositions, find & restore), one job per drive in the middle (lanes, seal, log), the drives on
+/// the right as destination cards (and the catalogue). Settings, maintenance and Canister's import
+/// are in Preferences › Tape.
 struct TapeWorkspace: View {
     @EnvironmentObject var app: OffloadModel
     @EnvironmentObject var tape: TapeModel
+    /// Snapshots: the tab of each side pane.
+    var leftTab = 0
+    var rightTab = 0
 
     var body: some View {
         HStack(spacing: 1) {
-            CataloguePane().frame(width: 400)
-            SessionPane().frame(minWidth: 480, maxWidth: .infinity)
-            DrivePane().frame(width: 330)
+            ArchivePane(tab: leftTab).frame(width: 340)
+            SessionsPane().frame(minWidth: 480, maxWidth: .infinity)
+            DrivesPane(tab: rightTab).frame(width: 350)
         }
         .background(Theme.line)
-        .onAppear { if tape.preflight.isEmpty { tape.refreshDrive() } }
+        .onAppear { if tape.driveStates.values.allSatisfy({ $0.holds == .unknown && $0.activity == nil }) { tape.checkAllDrives() } }
     }
 }
 
-// MARK: - Catalogue and restore
+extension TapeModel {
+    /// Where each film goes: its job's drives and tapes (running, waiting, finished), else the plan's.
+    func destinations(of unit: String) -> (drives: [String], tapes: [String], job: TapeJob?) {
+        if let j = jobs.first(where: { $0.kind != .restore && $0.items.contains { $0.name == unit } && $0.phase.isActive }) {
+            return (j.drives, j.tapes, j)
+        }
+        if let s = writePlan.sessions.first(where: { $0.units.contains(unit) }) { return (s.drives, s.tapes, nil) }
+        return ([], [], nil)
+    }
+}
 
-struct CataloguePane: View {
+// MARK: - Left: to archive, find & restore
+
+struct ArchivePane: View {
     @EnvironmentObject var tape: TapeModel
-    @State private var tab = 0
+    @State var tab: Int
+    @State private var dropHover = false
 
     var body: some View {
         VStack(spacing: 0) {
-            PaneHeader(tabs: ["Tapes", "Find & restore"], selected: $tab, note: tape.catalogueStatus ?? "\(tape.tapes.count) in catalogue")
-            if let status = tape.catalogueStatus {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(status).font(Theme.ui(11.5)).foregroundStyle(Theme.t2)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 8)
-            }
-            if let problem = tape.catalogueProblem {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.error)
-                    Text(problem).font(Theme.ui(11.5)).foregroundStyle(Theme.t1).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    if tape.catalog == nil {
-                        Button("Try again") { tape.openCatalogue() }.buttonStyle(ConsoleButtonStyle(small: true))
-                    }
-                }
-                .padding(12).background(Theme.error.opacity(0.10))
-            }
-            if tab == 0 { tapesList } else { finder }
+            let total = tape.units.reduce(UInt64(0)) { $0 + $1.bytes }
+            PaneHeader(tabs: ["To archive", "Find & restore"], selected: $tab,
+                       note: tab == 0 ? "\(tape.units.count) film\(tape.units.count == 1 ? "" : "s") · \(ByteCount.format(total))" : "\(tape.selected.count) selected")
+            CatalogueNotice()
+            if tab == 0 { toArchive } else { FindAndRestore() }
         }
         .background(Theme.b2)
     }
 
-    var tapesList: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(tape.tapes, id: \.name) { t in TapeRow(t: t, loaded: t.name == tape.loadedTape) }
-                    if tape.tapes.isEmpty {
-                        Text("No tape yet. Tapes appear here once written or formatted.")
-                            .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
+    var toArchive: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                if tape.cockpit != nil || !tape.compositions.isEmpty {
+                    SectionLabel(title: "From Cockpit", note: "\(tape.compositions.count) composition\(tape.compositions.count == 1 ? "" : "s")")
+                    ForEach(tape.compositions) { CompositionCard(c: $0) }
+                    if tape.cockpit != nil {
+                        Button("Refresh") { tape.fetchCompositions() }.buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 10).padding(.bottom, 4)
                     }
+                }
+                SectionLabel(title: "Films", note: "never split across tapes")
+                ForEach(tape.units) { FilmCard(u: $0) }
+                Text("Drop folders to archive (films, shoot days)")
+                    .font(Theme.ui(11)).foregroundStyle(dropHover ? Theme.accent : Theme.t3)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? Theme.accent : Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .dropDestination(for: URL.self) { urls, _ in urls.forEach { tape.addUnit($0) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
+                if !tape.unitsToPlan.isEmpty { PlanSummary() }
+            }
+        }
+    }
+}
+
+/// The catalogue's opening, or why it is not open (both panes need it).
+struct CatalogueNotice: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        if let status = tape.catalogueStatus {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(status).font(Theme.ui(11.5)).foregroundStyle(Theme.t2)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        }
+        if let problem = tape.catalogueProblem {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.error)
+                Text(problem).font(Theme.ui(11.5)).foregroundStyle(Theme.t1).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if tape.catalog == nil {
+                    Button("Try again") { tape.openCatalogue() }.buttonStyle(ConsoleButtonStyle(small: true))
+                }
+            }
+            .padding(12).background(Theme.error.opacity(0.10))
+        }
+    }
+}
+
+struct CompositionCard: View {
+    @EnvironmentObject var tape: TapeModel
+    let c: CockpitBridge.Composition
+    var body: some View {
+        let chosen = tape.fromComposition?.id == c.id
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                TapeCardIcon(system: "list.bullet")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(c.name).font(Theme.ui(12.5, .semibold)).lineLimit(1)
+                    Text("\(c.author.map { "\($0) · " } ?? "")\(c.items.count) film\(c.items.count == 1 ? "" : "s") · prepared in Cockpit")
+                        .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Pill(text: "Cockpit", style: .accent)
+            }
+            HStack {
+                Text(chosen ? "\(tape.writeMode.title.lowercased()) · \(tape.writePlan.sessions.count) session\(tape.writePlan.sessions.count == 1 ? "" : "s")" : "click to plan it")
+                Spacer()
+                Text(ByteCount.format(c.bytes))
+            }
+            .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+        }
+        .padding(.horizontal, 11).padding(.vertical, 10)
+        .raised()
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(chosen ? Theme.accent : .clear, lineWidth: 1.5))
+        .padding(.horizontal, 10).padding(.bottom, 8)
+        .contentShape(Rectangle())
+        .onTapGesture { tape.use(c) }
+        .help("Plan this composition: its films replace the list below")
+    }
+}
+
+struct TapeCardIcon: View {
+    let system: String
+    var body: some View {
+        Image(systemName: system).font(.system(size: 12)).foregroundStyle(Theme.t2)
+            .frame(width: 26, height: 26).background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x2C2C2C)))
+    }
+}
+
+/// A film: where it is read from, and the drive and tape the plan (or its job) gives it.
+struct FilmCard: View {
+    @EnvironmentObject var tape: TapeModel
+    let u: TapeSession.Unit
+    var body: some View {
+        let dest = tape.destinations(of: u.name)
+        let pathOK = (try? TapePath.validate(u.pathOnTape)) != nil
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                TapeCardIcon(system: "folder")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(u.name).font(Theme.ui(12.5, .semibold)).lineLimit(1)
+                    Text(u.source.path).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle).help(u.source.path)
+                }
+                Spacer(minLength: 4)
+                HStack(spacing: 4) {
+                    ForEach(dest.drives, id: \.self) { d in DrivePill(drive: d) }
+                    if dest.drives.isEmpty { Pill(text: tape.writePlan.leftOver.contains(u.name) ? "Later" : "—", style: .neutral) }
                 }
             }
             HStack {
+                Text(dest.tapes.isEmpty ? "no tape yet" : dest.tapes.count == 1 ? "→ \(dest.tapes[0]):/\(u.pathOnTape)" : "→ /\(u.pathOnTape) on \(dest.tapes.count) tapes")
+                    .foregroundStyle(pathOK ? Theme.t2 : Theme.error).lineLimit(1).truncationMode(.middle)
+                    .help(pathOK ? "Folder on the tape" : "Not a plain folder path on the tape: this film will be refused")
                 Spacer()
-                Button("Export") { tape.export() }.help("Write tapes.json and tapes/<TAPE>.jsonl for Cockpit and other tools")
+                Text(u.bytes > 0 ? ByteCount.format(u.bytes) : "…")
             }
-            .buttonStyle(ConsoleButtonStyle(small: true)).padding(10)
-            .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+            .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+        }
+        .padding(.horizontal, 11).padding(.vertical, 10)
+        .raised()
+        .padding(.horizontal, 10).padding(.bottom, 8)
+        .contextMenu {
+            Button("Remove") { tape.units.removeAll { $0.id == u.id } }.disabled(dest.job != nil)
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u.source]) }
+        }
+        .overlay(alignment: .topTrailing) {
+            if dest.job == nil {
+                Button { tape.units.removeAll { $0.id == u.id } } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.t3).padding(.trailing, 14).padding(.top, 2).help("Remove from the list")
+            }
         }
     }
+}
 
-    var finder: some View {
+struct DrivePill: View {
+    let drive: String
+    var dim = false
+    var body: some View {
+        Text("DRIVE \(drive)").font(.system(size: 9, weight: .semibold)).tracking(0.5)
+            .padding(.horizontal, 5).padding(.vertical, 3)
+            .foregroundStyle(dim ? Theme.t2 : Theme.lto)
+            .background(RoundedRectangle(cornerRadius: 3).fill(dim ? Theme.rgb(0x2C2C2C) : Theme.lto.opacity(0.18)))
+    }
+}
+
+/// PLAN: each tape of the plan with its drive, size and films; what waits for later.
+struct PlanSummary: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        let p = tape.writePlan
+        let count = Set(p.sessions.flatMap(\.tapes)).count
+        VStack(alignment: .leading, spacing: 6) {
+            SectionLabel(title: "Plan", note: "\(tape.writeMode.title.lowercased()) · \(count) tape\(count == 1 ? "" : "s")")
+            ForEach(p.sessions) { s in
+                ForEach(Array(zip(s.tapes, s.drives).enumerated()), id: \.offset) { i, x in
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 2).fill(s.isReady ? Theme.lto : Theme.lto.opacity(0.4)).frame(width: 8, height: 8)
+                        Text(x.0).font(Theme.mono(10.5, .semibold)).foregroundStyle(Theme.t1)
+                        Text("drive \(x.1) · \(ByteCount.format(s.bytes)) · \(s.units.count) film\(s.units.count == 1 ? "" : "s")\(s.isNew[i] ? " · new" : "")")
+                            .font(Theme.mono(10.5)).foregroundStyle(Theme.t2).lineLimit(1)
+                    }
+                }
+            }
+            if let why = p.problem {
+                Text(why).font(Theme.ui(10.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(p.leftOver, id: \.self) { u in
+                let size = tape.units.first { $0.name == u }?.bytes ?? 0
+                Text(size > LTOGeneration.usable(tape.settings.generation)
+                     ? "✗ \(u) is larger than a whole LTO-\(tape.settings.generation): split it into folders first."
+                     : "\(u): next session (no room on these tapes)")
+                    .font(Theme.ui(10.5)).foregroundStyle(size > LTOGeneration.usable(tape.settings.generation) ? Theme.error : Theme.t3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 12).padding(.bottom, 10)
+    }
+}
+
+struct FindAndRestore: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.t3)
@@ -99,16 +265,689 @@ struct CataloguePane: View {
                 }
             }
             HStack {
-                Text("\(tape.selected.count) selected").font(Theme.ui(11)).foregroundStyle(Theme.t3)
+                Text("The tape is read where it is, or asked for; it is ejected once restored.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button("Restore…") {
                     let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
                     p.prompt = "Restore here"
                     if p.runModal() == .OK, let u = p.url { tape.restoreSelected(to: u) }
                 }
-                .buttonStyle(ConsoleButtonStyle(small: true)).disabled(tape.selected.isEmpty || tape.busy != nil)
+                .buttonStyle(ConsoleButtonStyle(small: true)).disabled(tape.selected.isEmpty)
             }
             .padding(10).overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+        }
+    }
+}
+
+// MARK: - Middle: sessions and log
+
+struct SessionsPane: View {
+    @EnvironmentObject var tape: TapeModel
+    @State private var logTab = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                Caps("Sessions", size: 10, color: Theme.t1)
+                    .frame(height: 28)
+                    .overlay(alignment: .bottom) { Rectangle().fill(Theme.accent).frame(height: 2) }
+                Spacer(minLength: 0)
+                ModeControl()
+            }
+            .padding(.horizontal, 12).frame(height: 28).background(Theme.b3)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+            let planned = tape.writePlan.sessions
+            if tape.jobs.isEmpty && planned.isEmpty {
+                EmptySessions()
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(tape.jobs.filter(\.phase.isActive)) { TapeJobRow(job: $0) }
+                        ForEach(planned) { PlannedRow(s: $0) }
+                        ForEach(tape.jobs.filter { !$0.phase.isActive }) { TapeJobRow(job: $0) }
+                    }
+                }
+                if tape.jobs.contains(where: { !$0.phase.isActive }) {
+                    HStack { Spacer(); Button("Clear finished") { tape.clearFinished() }.buttonStyle(ConsoleButtonStyle(small: true)) }.padding(8)
+                }
+            }
+            Spacer(minLength: 0)
+            PaneHeader(tabs: ["Log"], selected: $logTab, note: "today")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(tape.log.reversed()) { l in
+                        HStack(alignment: .top, spacing: 10) {
+                            Text(LogView.time.string(from: l.date)).foregroundStyle(Theme.t3)
+                            Text(l.text).foregroundStyle(l.level == .error ? Theme.error : l.level == .warning ? Theme.warn : Theme.t2).textSelection(.enabled)
+                        }
+                    }
+                }
+                .font(Theme.mono(10.5)).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 170).background(Theme.rgb(0x161616))
+        }
+        .background(Theme.b2)
+    }
+}
+
+/// One drive · Spread · Duplicate, as the draft's segmented control.
+struct ModeControl: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(TapeWriteMode.allCases) { m in
+                let on = tape.writeMode == m
+                Button { tape.writeMode = m } label: {
+                    Text(m.title).font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .foregroundStyle(on ? Theme.t1 : Theme.t3)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(on ? Theme.b4 : .clear))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help(m.help)
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
+    }
+}
+
+struct EmptySessions: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Image(systemName: "externaldrive.badge.timemachine").font(.system(size: 28, weight: .light)).foregroundStyle(Theme.t3)
+            Text(tape.units.isEmpty ? "Drop the folders to archive on the left, or use a composition from Cockpit."
+                                    : tape.writePlan.problem ?? "Check the drives on the right.")
+                .font(Theme.ui(12.5)).foregroundStyle(Theme.t2).multilineTextAlignment(.center)
+            Text("Every tape is read back and sealed with an ASC MHL before a film counts as archived.")
+                .font(Theme.ui(11)).foregroundStyle(Theme.t3).multilineTextAlignment(.center)
+            Spacer()
+        }
+        .padding(30).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// The phase on the right of a job's header.
+struct PhaseText: View {
+    let text: String
+    let color: Color
+    var body: some View { Text(text.uppercased()).font(.system(size: 9.5, weight: .semibold)).tracking(0.8).foregroundStyle(color).lineLimit(1) }
+}
+
+func clock(_ left: Double?) -> String? {
+    guard let left, left.isFinite else { return nil }
+    let s = Int(left.rounded(.up))
+    return String(format: "%02d:%02d LEFT", s / 3600, s / 60 % 60)
+}
+
+/// A session the plan proposes: what Start does.
+struct PlannedRow: View {
+    @EnvironmentObject var tape: TapeModel
+    let s: PlannedSession
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Text(s.tapes.joined(separator: " + ")).font(Theme.ui(13, .semibold))
+                ForEach(s.drives, id: \.self) { DrivePill(drive: $0, dim: true) }
+                Text("\(s.units.count) film\(s.units.count == 1 ? "" : "s") · \(ByteCount.format(s.bytes))\(s.mode == .duplicate ? " · two copies" : "")\(s.isNew.contains(true) ? " · new tape" : "")")
+                    .font(Theme.mono(11)).foregroundStyle(Theme.t3).lineLimit(1)
+                Spacer()
+                PhaseText(text: s.isReady ? "Ready · press Start" : "Insert a tape", color: s.isReady ? Theme.t3 : Theme.warn)
+            }
+            if s.mode == .duplicate {
+                ForEach(Array(zip(s.drives, s.tapes).enumerated()), id: \.offset) { _, x in
+                    LaneRow(swatch: Theme.rgb(0x555555), name: "Drive \(x.0) · \(x.1)", fraction: 0, color: Theme.lto, rate: nil, amount: ByteCount.format(s.bytes), state: "QUEUED", stateColor: Theme.t3)
+                }
+            } else {
+                ForEach(s.units, id: \.self) { u in
+                    LaneRow(swatch: Theme.rgb(0x555555), name: u, fraction: 0, color: Theme.lto, rate: nil,
+                            amount: ByteCount.format(tape.units.first { $0.name == u }?.bytes ?? 0), state: "QUEUED", stateColor: Theme.t3)
+                }
+            }
+            ForEach(s.missing, id: \.self) { m in
+                Text(m).font(Theme.ui(11)).foregroundStyle(Theme.warn)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Theme.b2)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+}
+
+/// One lane: swatch, name, bar, rate, bytes, state.
+struct LaneRow: View {
+    let swatch: Color
+    let name: String
+    let fraction: Double
+    let color: Color
+    let rate: Double?
+    let amount: String
+    let state: String
+    let stateColor: Color
+    var striped = false
+    var body: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 7) {
+                RoundedRectangle(cornerRadius: 2).fill(swatch).frame(width: 8, height: 8)
+                Text(name).lineLimit(1).truncationMode(.middle)
+            }
+            .frame(width: 190, alignment: .leading).foregroundStyle(Theme.t2).font(Theme.ui(11))
+            Bar(fraction: fraction, color: color, height: 6, striped: striped)
+            Text(rate.map { ByteCount.format(UInt64($0)) + "/s" } ?? "—").frame(width: 92, alignment: .trailing)
+            Text(amount).frame(width: 160, alignment: .trailing).lineLimit(1)
+            Text(state).font(.system(size: 9.5, weight: .semibold)).tracking(0.7).foregroundStyle(stateColor).frame(width: 74, alignment: .trailing)
+        }
+        .font(Theme.mono(11)).foregroundStyle(Theme.t2)
+    }
+}
+
+/// A job: a write on one drive, a duplicate on two, a restore.
+struct TapeJobRow: View {
+    @EnvironmentObject var tape: TapeModel
+    @ObservedObject var job: TapeJob
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            header
+            switch job.kind {
+            case .restore: restore
+            case .duplicate: duplicate
+            case .write: write
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Theme.b2)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+
+    var header: some View {
+        HStack(spacing: 10) {
+            Text(job.title).font(Theme.ui(13, .semibold)).lineLimit(1)
+            if job.kind == .restore && job.composition == nil && job.requestedBy != nil { Pill(text: "Cockpit", style: .accent) }
+            ForEach(job.drives, id: \.self) { DrivePill(drive: $0, dim: !job.phase.isActive) }
+            Text(sub).font(Theme.mono(11)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+            Spacer()
+            PhaseText(text: phase.0, color: phase.1)
+        }
+    }
+
+    var sub: String {
+        switch job.kind {
+        case .restore: return "\(job.requestedBy.map { "\($0) · " } ?? "")\(job.tapes[0]) → \(job.destination?.lastPathComponent ?? "")"
+        case .duplicate: return "\(job.items.count) film\(job.items.count == 1 ? "" : "s") · \(ByteCount.format(job.bytes)) · two copies"
+        case .write: return "\(job.items.count) film\(job.items.count == 1 ? "" : "s") · \(ByteCount.format(job.bytes))"
+        }
+    }
+
+    var phase: (String, Color) {
+        let left = clock(job.progress.compactMap(\.secondsLeft).max())
+        func with(_ s: String) -> String { left.map { "\(s) · \($0)" } ?? s }
+        switch job.phase {
+        case .waiting: return (job.kind == .restore ? "Waiting for the tape" : "Waiting for the tapes", Theme.warn)
+        case .preparing: return ("Preparing the tape\(job.tapes.count > 1 ? "s" : "")", Theme.lto)
+        case .writing: return (with(job.kind == .duplicate ? "Writing both" : "Writing"), Theme.lto)
+        case .indexing: return ("Writing the LTFS index", Theme.lto)
+        case .readingBack: return (with("Verifying"), Theme.ok)
+        case .unmounting: return ("Unmounting · LTFS writes its index", Theme.warn)
+        case .restoring: return (with("Restoring"), Theme.ok)
+        case .ejecting: return ("Ejecting", Theme.warn)
+        case .sealed(let d): return (job.kind == .duplicate ? "Sealed on both" : "Sealed \(Self.hm.string(from: d))", Theme.ok)
+        case .partial(let w): return (w, Theme.warn)
+        case .failed: return ("Not sealed", Theme.error)
+        case .stopped: return ("Cancelled", Theme.t3)
+        }
+    }
+    static let hm: DateFormatter = { let f = DateFormatter(); f.dateFormat = "HH:mm"; return f }()
+
+    func lane(item: TapeSession.Unit, tapeIndex t: Int, name: String) -> LaneRow {
+        let p = job.progress[t]
+        let bytes = max(item.bytes, 1)
+        let written = p.writtenBytes(of: item.name), verified = p.verifiedBytes(of: item.name)
+        let current = p.current == item.name && job.phase.isActive
+        let sealed = job.sealed[t].contains(item.name)
+        let failed = job.failed[t][item.name]
+        let reading = p.isReadingBack(item.name)
+        var state = "QUEUED", color = Theme.t3
+        if sealed { state = "SEALED"; color = Theme.ok }
+        else if failed != nil || (!job.phase.isActive && job.finished != nil) { state = "FAILED"; color = Theme.error }
+        else if current { state = reading ? "READ-BACK" : "WRITE"; color = reading ? Theme.ok : Theme.lto }
+        else if written >= item.bytes && item.bytes > 0 { state = "WRITTEN"; color = Theme.t2 }
+        let fraction = sealed ? 1 : reading || verified > 0 ? Double(verified) / Double(bytes) : Double(written) / Double(bytes)
+        let shown = reading || sealed ? verified : written
+        return LaneRow(swatch: current || sealed ? Theme.lto : Theme.rgb(0x555555), name: name,
+                       fraction: fraction, color: failed != nil ? Theme.error : reading || sealed ? Theme.ok : Theme.lto,
+                       rate: current ? p.rate : nil,
+                       amount: written == 0 && !sealed ? ByteCount.format(item.bytes) : "\(tb(shown)) / \(ByteCount.format(item.bytes))",
+                       state: state, stateColor: color, striped: reading)
+    }
+
+    func tb(_ n: UInt64) -> String {
+        n >= 1_000_000_000_000 ? String(format: "%.2f", Double(n) / 1e12) : n >= 1_000_000_000 ? String(format: "%.1f GB", Double(n) / 1e9) : ByteCount.format(n)
+    }
+
+    @ViewBuilder var write: some View {
+        if case .waiting(let w) = job.phase { WaitBanner(text: w, job: job) }
+        else if !job.phase.isActive { seal(job.tapes.indices.map { _ in true }) }
+        ForEach(job.items) { u in lane(item: u, tapeIndex: 0, name: u.name) }
+        more
+    }
+
+    @ViewBuilder var duplicate: some View {
+        if case .waiting(let w) = job.phase { WaitBanner(text: w, job: job) }
+        else if !job.phase.isActive { seal(job.tapes.indices.map { _ in true }) }
+        ForEach(job.items) { u in
+            let both = job.sealed.allSatisfy { $0.contains(u.name) }
+            HStack {
+                Text(u.name).font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.t1)
+                Text(ByteCount.format(u.bytes)).font(Theme.mono(10.5)).foregroundStyle(Theme.t3)
+                Spacer()
+                if both { PhaseText(text: "Sealed on both", color: Theme.ok) }
+            }
+            .padding(.top, 2)
+            ForEach(job.tapes.indices, id: \.self) { i in lane(item: u, tapeIndex: i, name: "Drive \(job.drives[i]) · \(job.tapes[i])") }
+        }
+        more
+    }
+
+    @ViewBuilder var restore: some View {
+        if case .waiting = job.phase {
+            WaitBanner(text: "Insert \(job.tapes[0])", detail: "in a free drive. The restore starts by itself once the tape is read; the tape is ejected after.", job: job)
+        } else if !job.phase.isActive {
+            SealLine(ok: job.phase == .sealed(job.finished ?? Date()) || { if case .sealed = job.phase { return true }; return false }(),
+                     text: job.summary ?? TapeModel.phaseWords(job.phase), buttons: [])
+        } else {
+            let p = job.progress[0]
+            LaneRow(swatch: Theme.lto, name: "\(job.restoreFiles.count) files", fraction: p.fraction, color: Theme.ok, rate: p.rate,
+                    amount: "\(tb(p.bytesWritten)) / \(ByteCount.format(p.plannedBytes))", state: job.phase == .ejecting ? "EJECT" : "RESTORE", stateColor: Theme.ok)
+        }
+    }
+
+    @ViewBuilder var more: some View {
+        if job.phase.isActive && !job.phase.isWaiting || job.progress.first?.history.isEmpty == false {
+            HStack(spacing: 16) {
+                Text(moreText).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if job.progress.first?.history.isEmpty == false || job.phase.isActive {
+                    Button(job.showChart ? "Hide speed chart ▾" : "Show speed chart ▸") { job.showChart.toggle() }
+                        .buttonStyle(.plain).foregroundStyle(Theme.t2)
+                }
+            }
+            .font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
+            if job.showChart, let p = job.progress.first { SessionChart(s: p, live: job.phase.isActive) }
+        }
+    }
+
+    var moreText: String {
+        switch job.phase {
+        case .writing, .readingBack:
+            let verb = job.phase == .readingBack ? "Reading back" : "Writing"
+            return "\(verb) \(job.currentFile ?? "…")\(job.filesTotal > 0 ? " · \(job.filesDone) of \(job.filesTotal) files" : "")"
+        case .indexing: return "Everything written: LTFS writes the tape's index, then the tape is read back"
+        case .unmounting: return "Sealed items are in the catalogue · LTFS writes its last index (up to a few minutes)"
+        case .preparing: return "Identifying the tape\(job.tapes.count > 1 ? "s" : ""), checking the room\(job.isNew.contains(true) ? ", formatting the new tape" : ""), mounting"
+        default:
+            if job.kind == .duplicate { return "A film counts as archived once it is sealed on both tapes" }
+            if let s = job.writeStarted, let r = job.readBackStarted { return "Written in \(Self.duration(r.timeIntervalSince(s))) · read back in \(Self.duration((job.finished ?? Date()).timeIntervalSince(r)))" }
+            return ""
+        }
+    }
+
+    static func duration(_ s: TimeInterval) -> String {
+        let t = Int(s.rounded())
+        return t >= 3600 ? "\(t / 3600) h \(String(format: "%02d", t / 60 % 60))" : t >= 60 ? "\(t / 60) min \(t % 60) s" : "\(t) s"
+    }
+
+    func seal(_: [Bool]) -> some View {
+        let all = job.sealedEverywhere
+        let files = job.sealed.indices.map { i in job.progress[i].items.filter { job.sealed[i].contains($0.name) }.count }
+        let ok = all.count == job.items.count
+        let text: String
+        if job.kind == .duplicate {
+            text = ok ? "\(job.tapes.joined(separator: " and ")) · \(all.count) film\(all.count == 1 ? "" : "s") read back on each"
+                      : "\(all.count) of \(job.items.count) films sealed on both tapes" + failures
+        } else {
+            text = ok ? "\(all.count) film\(all.count == 1 ? "" : "s") read back and matched · catalogue updated"
+                      : "\(all.count) of \(job.items.count) films sealed" + failures
+        }
+        _ = files
+        return SealLine(ok: ok, text: text, buttons: [(job.tapes.count > 1 ? "Labels" : "Label", { for t in job.tapes { tape.printLabel(t) } })])
+    }
+
+    var failures: String {
+        let f = job.failed.enumerated().flatMap { i, d in d.map { "\($0.key) on \(job.tapes[i]): \($0.value)" } }
+        if case .failed(let why) = job.phase, f.isEmpty { return " · \(why)" }
+        return f.first.map { " · \($0)" } ?? ""
+    }
+}
+
+struct SealLine: View {
+    let ok: Bool
+    let text: String
+    let buttons: [(String, () -> Void)]
+    var body: some View {
+        let tint = ok ? Theme.ok : Theme.error
+        HStack(spacing: 10) {
+            Text(ok ? "VERIFIED" : "NOT SEALED").font(Theme.ui(11, .semibold)).tracking(0.4).foregroundStyle(tint)
+            Text(text).font(Theme.ui(11)).foregroundStyle(Theme.t2).lineLimit(2)
+            Spacer()
+            ForEach(Array(buttons.enumerated()), id: \.offset) { _, b in
+                Button(b.0, action: b.1).buttonStyle(ConsoleButtonStyle(small: true))
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(tint.opacity(0.07)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(tint.opacity(0.22))))
+    }
+}
+
+/// « Waiting for the tape »: what to insert where (Cockpit shows the same message).
+struct WaitBanner: View {
+    @EnvironmentObject var tape: TapeModel
+    let text: String
+    var detail: String? = nil
+    @ObservedObject var job: TapeJob
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(text).font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+            if let detail { Text(detail).font(Theme.ui(11.5)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true) }
+            Spacer()
+            Button("Cancel") { tape.stop(job) }.buttonStyle(ConsoleButtonStyle(small: true))
+        }
+        .padding(.horizontal, 10).padding(.vertical, 9)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.warn.opacity(0.07)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.warn.opacity(0.25))))
+    }
+}
+
+// MARK: - Right: drives and catalogue
+
+struct DrivesPane: View {
+    @EnvironmentObject var tape: TapeModel
+    @State var tab: Int
+    @State private var formatting: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PaneHeader(tabs: ["Drives", "Catalogue"], selected: $tab,
+                       note: tab == 0 ? (tape.isSimulated ? "simulated · \(tape.driveStates.count) drives" : "\(tape.driveStates.count) × LTO-\(tape.settings.generation)")
+                                      : tape.catalogueStatus ?? "\(tape.tapes.count) in catalogue")
+            if tab == 0 { drives } else { CatalogueList() }
+        }
+        .background(Theme.b2)
+        .sheet(item: Binding(get: { formatting.map(SheetDrive.init) }, set: { formatting = $0?.id })) { d in
+            FormatTapeSheet(drive: d.id).environmentObject(tape)
+        }
+    }
+
+    struct SheetDrive: Identifiable { let id: String }
+
+    var drives: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(tape.orderedDrives) { d in
+                        SectionLabel(title: "Drive \(d.id)", note: [d.model, d.serial.isEmpty ? "" : "S/N \(d.serial)"].filter { !$0.isEmpty }.joined(separator: " · "))
+                        DriveCardView(d: d, format: { formatting = d.id })
+                    }
+                    if tape.driveStates.isEmpty {
+                        Text(tape.isSimulated ? "The simulated library has no drive." : "No drive listed yet. Check the drives: LTFS lists them (never while another program holds one).")
+                            .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
+                    }
+                    NextTapes()
+                    let problems = tape.preflight.filter { $0.state != .ok }
+                    if !problems.isEmpty {
+                        SectionLabel(title: "Preflight", note: "Preferences › Tape for more")
+                        ForEach(problems, id: \.title) { c in
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: c.state == .warning ? "exclamationmark.triangle.fill" : "xmark.octagon.fill")
+                                    .foregroundStyle(c.state == .warning ? Theme.warn : Theme.error)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(c.title).font(Theme.ui(11.5, .semibold))
+                                    Text(c.detail).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 3)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                Button(tape.driveStates.count == 2 ? "Check both drives" : "Check the drives") { tape.checkAllDrives() }
+                    .frame(maxWidth: .infinity)
+                    .disabled(tape.driveStates.values.contains { $0.activity == .checking })
+                let blank = tape.orderedDrives.first { $0.isIdle && $0.mount == nil && $0.holds == .blank }
+                Button("Format a tape…") { formatting = blank?.id }
+                    .frame(maxWidth: .infinity)
+                    .disabled(blank == nil)
+                    .help(blank == nil ? "Insert a blank tape in a free drive, then check the drives" : "Format the blank tape in drive \(blank!.id)")
+            }
+            .buttonStyle(ConsoleButtonStyle()).padding(10)
+        }
+    }
+}
+
+/// One drive: the tape, its space (what the plan adds), its state, and the drive's buttons.
+struct DriveCardView: View {
+    @EnvironmentObject var tape: TapeModel
+    let d: DriveInfo
+    var format: () -> Void
+
+    var body: some View {
+        let c = tape.card(d)
+        let known = c.tape.flatMap { t in tape.tapes.first { $0.name == t } }
+        let selected = tape.writeMode == .single && tape.settings.drive == d.id
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 3).fill(c.tape != nil || d.holds == .blank ? Theme.lto : Theme.rgb(0x3A3A3A)).frame(width: 10, height: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let t = c.tape { Text(t).font(Theme.mono(15, .semibold)).lineLimit(1) }
+                    else {
+                        Text(c.kind == .waitingForTape ? "Waiting for a tape" : d.holds == .blank ? "Blank tape" : d.holds == .empty ? "No tape" : "Drive \(d.id)")
+                            .font(Theme.ui(13, .medium)).foregroundStyle(Theme.t3).lineLimit(1)
+                    }
+                    Caps(origin(known), size: 9.5)
+                }
+                Spacer(minLength: 4)
+                if let p = c.pill { Pill(text: p, style: pillStyle(c)) }
+            }
+            capacity(c, known)
+            HStack(spacing: 7) {
+                Circle().fill(dotColor(c.dot)).frame(width: 7, height: 7).shadow(color: c.dot == .ok || c.dot == .writing ? dotColor(c.dot).opacity(0.7) : .clear, radius: 3)
+                Text(c.state).font(Theme.ui(11)).foregroundStyle(Theme.t2).lineLimit(2).help(c.state)
+                Spacer(minLength: 4)
+                Text(stateNote(c)).font(Theme.mono(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.head)
+            }
+            buttons(c)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 11)
+        .raised()
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(c.kind == .writing || c.kind == .verifying ? Theme.lto.opacity(0.6) : selected ? Theme.accent.opacity(0.7) : .clear, lineWidth: 1.5))
+        .padding(.horizontal, 10).padding(.bottom, 10)
+        .contentShape(Rectangle())
+        .onTapGesture { tape.selectDrive(d.id) }
+        .help(tape.writeMode == .single ? "Click: One drive writes with this drive" : "")
+    }
+
+    func origin(_ known: TapeCatalog.Tape?) -> String {
+        guard let k = known else { return d.tape != nil ? "not in the catalogue" : "drive \(d.id)" }
+        let f = DateFormatter(); f.dateFormat = "d MMM"
+        let when = k.formatted.map { "formatted \(f.string(from: $0))" } ?? "\(Calendar.current.component(.year, from: k.updated))"
+        return "\(k.origin == "canister" ? "Canister" : "Replica") · \(when)\(k.location.isEmpty ? "" : " · \(k.location)")"
+    }
+
+    func pillStyle(_ c: DriveCard) -> Pill.Style {
+        switch c.kind {
+        case .writing: return .warn
+        case .verifying, .mountedReadOnly: return .ok
+        case .waitingForTape, .held, .unmounting: return .warn
+        default: return .neutral
+        }
+    }
+
+    func dotColor(_ d: DriveCard.Dot) -> Color {
+        switch d {
+        case .off: return Theme.t3
+        case .idle: return Theme.rgb(0x888888)
+        case .ok: return Theme.ok
+        case .writing: return Theme.lto
+        case .wait: return Theme.warn
+        case .error: return Theme.error
+        }
+    }
+
+    func stateNote(_ c: DriveCard) -> String {
+        switch c.kind {
+        case .writing, .verifying:
+            if let j = tape.job(on: d.id), let i = j.drives.firstIndex(of: d.id), let r = j.progress[i].rate { return "\(Int((r / 1e6).rounded())) MB/s" }
+            return ""
+        case .mountedReadOnly:
+            if case .readOnly(let u)? = d.mount { return u.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
+            return ""
+        default:
+            return d.seen.map { "read \(TapeJobRow.hm.string(from: $0))" } ?? ""
+        }
+    }
+
+    @ViewBuilder func capacity(_ c: DriveCard, _ known: TapeCatalog.Tape?) -> some View {
+        let job = tape.job(on: d.id)
+        let newTape = d.holds == .blank || (job != nil && known == nil)
+        let total = Double(d.info?.total ?? known.map { $0.capacity > 0 ? $0.capacity : LTOGeneration.capacity[$0.generation ?? tape.settings.generation] ?? 0 }
+                           ?? (newTape ? LTOGeneration.capacity[tape.settings.generation] ?? 0 : 0))
+        let free = Double(d.info?.free ?? (known.map { UInt64(max(0, Double($0.capacity > 0 ? $0.capacity : 0) - Double($0.used))) } ?? UInt64(total)))
+        let jobIndex = job.flatMap { $0.drives.firstIndex(of: d.id) }
+        let planned = Double(job?.bytes ?? tape.writePlan.sessions.first { $0.drives.contains(d.id) }?.bytes ?? 0)
+        let p = jobIndex.map { job!.progress[$0] }
+        if total > 0 {
+            TapeSpaceBar(capacity: total, already: max(0, total - free), planned: planned,
+                         written: p.map { Double($0.bytesWritten) }, verified: p.map { Double($0.bytesVerified) }, dim: job == nil, height: 4)
+            HStack {
+                Text("\(ByteCount.format(UInt64(free))) free of \(ByteCount.format(UInt64(total)))")
+                Spacer()
+                if c.finder.enabled {
+                    Button("Show in Finder") { tape.showInFinder(d.id) }.buttonStyle(.plain).foregroundStyle(Theme.accent)
+                } else if let p {
+                    Text("\(Int(p.fraction * 100)) %")
+                } else if planned > 0 {
+                    Text("+\(ByteCount.format(UInt64(planned))) planned")
+                } else if let k = known {
+                    Text("\(k.fileCount) file\(k.fileCount == 1 ? "" : "s")")
+                }
+            }
+            .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+        } else {
+            Rectangle().fill(Theme.rgb(0x111111)).frame(height: 4).clipShape(RoundedRectangle(cornerRadius: 2))
+            Text(c.kind == .free ? "insert a tape" : c.kind == .held ? "not opened" : " ").font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+        }
+    }
+
+    func buttons(_ c: DriveCard) -> some View {
+        HStack(spacing: 6) {
+            if c.unmount.enabled || c.kind == .mountedReadOnly {
+                cardButton("Unmount", c.unmount) { tape.unmountDrive(d.id) }
+            } else if c.kind == .writing || c.kind == .verifying || c.kind == .unmounting {
+                cardButton("Unmount", c.unmount) {}
+            } else {
+                cardButton("Mount", c.mount, highlight: c.mount.enabled) { tape.mountReadOnly(d.id) }
+            }
+            cardButton("Eject", c.eject) { tape.eject(d.id) }
+            switch c.third {
+            case .label: cardButton("Label", c.label) { if let t = c.tape { tape.printLabel(t) } }
+            case .stop: cardButton("Stop", .init(enabled: true, reason: nil)) { if let j = tape.job(on: d.id) { tape.stop(j) } }
+            case .cancel: cardButton("Cancel", .init(enabled: true, reason: nil)) { if let j = tape.job(on: d.id) { tape.stop(j) } }
+            }
+            Menu {
+                Button("Check the drive") { tape.checkDrives([d.id]) }.disabled(!c.check.enabled)
+                if c.finder.enabled { Button("Show in Finder") { tape.showInFinder(d.id) } }
+                Divider()
+                Button("Format…") { format() }.disabled(!c.format.enabled)
+                Button("Erase…") { format() }.disabled(!c.erase.enabled)
+                if tape.isSimulated, d.isIdle, d.mount == nil {
+                    Divider()
+                    Menu("Load (simulated library)") {
+                        Button("A blank tape") { tape.loadSimulated(nil, in: d.id) }
+                        ForEach(tape.tapes.filter { $0.origin == "replica" }, id: \.name) { t in Button(t.name) { tape.loadSimulated(t.name, in: d.id) } }
+                    }
+                    Button("Empty the drive (by hand)") { tape.emptySimulated(d.id) }
+                }
+            } label: { Text("⋯") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .frame(width: 30, height: 24)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Theme.rgb(0x2E2E2E)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.black.opacity(0.8))))
+                .help("Check the drive, Format…, Erase…")
+        }
+    }
+
+    func cardButton(_ title: String, _ a: DriveCard.Action, highlight: Bool = false, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) {
+            Text(title).font(.system(size: 11)).frame(maxWidth: .infinity).frame(height: 24)
+                .foregroundStyle(highlight ? Theme.rgb(0xFFD2A8) : Theme.t1)
+                .background(RoundedRectangle(cornerRadius: 5)
+                    .fill(highlight ? AnyShapeStyle(Theme.lto.opacity(0.22)) : AnyShapeStyle(LinearGradient(colors: [Theme.rgb(0x333333), Theme.rgb(0x2A2A2A)], startPoint: .top, endPoint: .bottom)))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.black.opacity(0.8))))
+                .opacity(a.enabled ? 1 : 0.4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!a.enabled)
+        .help(a.reason ?? title)
+    }
+}
+
+/// NEXT: tapes to insert after the sessions running now (a restore's, the plan's new ones).
+struct NextTapes: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        let restores = tape.waitingJobs.filter { $0.kind == .restore }
+        let planned = tape.writePlan.sessions.flatMap { s in s.tapes.indices.compactMap { i -> (String, String, Bool)? in
+            s.missing.isEmpty ? nil : (s.tapes[i], "drive \(s.drives[min(i, s.drives.count - 1)])", s.isNew[i]) } }
+        let waiting = tape.waitingJobs.filter { $0.kind != .restore }.flatMap { j in j.tapes.indices.map { (j.tapes[$0], "drive \(j.drives[$0])", j.isNew[$0]) } }
+        if !restores.isEmpty || !planned.isEmpty || !waiting.isEmpty {
+            SectionLabel(title: "Next", note: "after this session")
+            ForEach(restores) { j in nextCard(j.tapes[0], "for the restore\(j.requestedBy.map { " asked by \($0)" } ?? "") · read only", "Insert", .warn) }
+            ForEach(Array((waiting + planned).enumerated()), id: \.offset) { _, x in
+                nextCard(x.0, x.2 ? "blank · formatted when inserted in \(x.1)" : "in \(x.1)", x.2 ? "New" : "Insert", x.2 ? .neutral : .warn)
+            }
+        }
+    }
+
+    func nextCard(_ name: String, _ sub: String, _ pill: String, _ style: Pill.Style) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 3).fill(Theme.rgb(0x5A5A5A)).frame(width: 10, height: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name).font(Theme.mono(12, .semibold))
+                Text(sub).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1)
+            }
+            Spacer()
+            Pill(text: pill, style: style)
+        }
+        .padding(.horizontal, 11).padding(.vertical, 9).raised()
+        .padding(.horizontal, 10).padding(.bottom, 8)
+    }
+}
+
+/// CATALOGUE: every tape AlphaReplica knows (moved from the left in 0.3), and the export.
+struct CatalogueList: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        VStack(spacing: 0) {
+            CatalogueNotice()
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(tape.tapes, id: \.name) { t in TapeRow(t: t, loaded: tape.driveStates.values.contains { $0.tape == t.name }) }
+                    if tape.tapes.isEmpty {
+                        Text("No tape yet. Tapes appear here once written or formatted.")
+                            .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            HStack {
+                Text(tape.lastExport.map { "Exported \(TapeJobRow.hm.string(from: $0))" } ?? "Export for Cockpit").font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
+                Spacer()
+                Button("Export") { tape.export() }.help("Write tapes.json and tapes/<TAPE>.jsonl for Cockpit and other tools")
+            }
+            .buttonStyle(ConsoleButtonStyle(small: true)).padding(10)
+            .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
         }
     }
 }
@@ -128,15 +967,7 @@ struct TapeRow: View {
                     if loaded { Pill(text: "In drive", style: .warn) }
                     Pill(text: t.origin == "canister" ? "Canister" : "Replica", style: t.origin == "canister" ? .neutral : .accent)
                 }
-                if cap > 0 {
-                    // While this tape is written, its space bar shows the session: pale to come, orange written, green read back.
-                    if let s = tape.sessionProgress, s.tape == t.name {
-                        TapeSpaceBar(capacity: Double(cap), already: Double(s.alreadyUsed), planned: Double(s.plannedBytes),
-                                     written: Double(s.bytesWritten), verified: Double(s.bytesVerified), height: 4)
-                    } else {
-                        Bar(fraction: Double(t.used) / Double(cap), color: loaded ? Theme.lto : Theme.rgb(0x5A5A5A))
-                    }
-                }
+                if cap > 0 { Bar(fraction: Double(t.used) / Double(cap), color: loaded ? Theme.lto : Theme.rgb(0x5A5A5A)) }
                 Text("\(t.fileCount) file\(t.fileCount == 1 ? "" : "s") · \(ByteCount.format(t.used))\(cap > 0 ? " of \(ByteCount.format(cap))" : "")\(t.location.isEmpty ? "" : " · \(t.location)")")
                     .font(Theme.mono(10)).foregroundStyle(Theme.t3)
             }
@@ -144,94 +975,9 @@ struct TapeRow: View {
         .padding(.horizontal, 12).padding(.vertical, 8)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
         .contextMenu {
-            Button("Print label…") { tape.writeLabel(t.name); if let l = tape.lastLabel { NSWorkspace.shared.open(l) } }
+            Button("Print label…") { tape.printLabel(t.name) }
             Button("Search this tape") { tape.query = t.name + "/"; tape.results = (try? tape.catalog?.files(onTape: t.name)) ?? [] }
         }
-    }
-}
-
-// MARK: - Session
-
-struct SessionPane: View {
-    @EnvironmentObject var tape: TapeModel
-    @State private var tab = 0
-    @State private var logTab = 0
-    @State private var dropHover = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            PaneHeader(tabs: ["Session"], selected: $tab, note: tape.busy ?? "")
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if tape.cockpit != nil {
-                        SectionLabel(title: "From Cockpit", note: "\(tape.compositions.count) ready")
-                        ForEach(tape.compositions) { c in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(c.name).font(Theme.ui(12, .semibold))
-                                    Text("\(c.items.count) items · \(ByteCount.format(c.bytes))\(c.author.map { " · \($0)" } ?? "")")
-                                        .font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
-                                }
-                                Spacer()
-                                Button("Use") { tape.use(c) }.buttonStyle(ConsoleButtonStyle(small: true))
-                            }
-                            .padding(.horizontal, 12).padding(.vertical, 6)
-                        }
-                        Button("Refresh") { tape.fetchCompositions() }.buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12)
-                    }
-
-                    SectionLabel(title: "To archive", note: "never split across tapes")
-                    let onTape = Dictionary(tape.units.isEmpty ? [] : tape.plan.assignments.flatMap { a in a.units.map { ($0, a.tape) } },
-                                            uniquingKeysWith: { a, _ in a })
-                    ForEach(tape.units) { u in
-                        let pathOK = (try? TapePath.validate(u.pathOnTape)) != nil
-                        HStack {
-                            Image(systemName: "folder").foregroundStyle(Theme.t3)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(u.name).font(Theme.ui(12, .semibold)).lineLimit(1)
-                                // Where it is read from and where it lands: a composition decides both.
-                                Text("from \(u.source.path)").font(Theme.mono(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
-                                    .help(u.source.path)
-                                Text("to \(onTape[u.name] ?? "tape"):/\(u.pathOnTape)").font(Theme.mono(10))
-                                    .foregroundStyle(pathOK ? Theme.t2 : Theme.error).lineLimit(1).truncationMode(.middle)
-                                    .help(pathOK ? "Folder on the tape" : "Not a plain folder path on the tape: this unit will be refused")
-                            }
-                            Spacer()
-                            Text(u.bytes > 0 ? ByteCount.format(u.bytes) : "…").font(Theme.mono(11)).foregroundStyle(Theme.t2)
-                            Button { tape.units.removeAll { $0.id == u.id } } label: { Image(systemName: "xmark") }
-                                .buttonStyle(.plain).foregroundStyle(Theme.t3).disabled(tape.busy != nil)
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 5)
-                    }
-                    Text("Drop folders to archive (films, shoot days)")
-                        .font(Theme.ui(11)).foregroundStyle(dropHover ? Theme.accent : Theme.t3)
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .background(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? Theme.accent : Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-                        .padding(.horizontal, 10).padding(.vertical, 8)
-                        .dropDestination(for: URL.self) { urls, _ in urls.forEach { tape.addUnit($0) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
-
-                    if !tape.units.isEmpty { PlanView() }
-                    if tape.sessionProgress == nil, let last = tape.lastSession {
-                        SectionLabel(title: "Last session", note: last.tape)
-                        SessionChart(s: last, live: false).padding(.horizontal, 12).padding(.bottom, 12)
-                    }
-                }
-            }
-            PaneHeader(tabs: ["Log"], selected: $logTab, note: "")
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(tape.log.reversed()) { l in
-                        HStack(alignment: .top, spacing: 10) {
-                            Text(LogView.time.string(from: l.date)).foregroundStyle(Theme.t3)
-                            Text(l.text).foregroundStyle(l.level == .error ? Theme.error : l.level == .warning ? Theme.warn : Theme.t2).textSelection(.enabled)
-                        }
-                    }
-                }
-                .font(Theme.mono(10.5)).padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(height: 170).background(Theme.rgb(0x161616))
-        }
-        .background(Theme.b2)
     }
 }
 
@@ -250,11 +996,11 @@ struct TapeSpaceBar: View {
         GeometryReader { g in
             let w = g.size.width, cap = max(capacity, 1)
             let x0 = w * min(1, already / cap)
-            let plannedW = max(4, w * min(1, planned / cap))
+            let plannedW = planned > 0 ? max(4, w * min(1, planned / cap)) : 0
             ZStack(alignment: .leading) {
                 Rectangle().fill(Theme.rgb(0x111111))
                 Rectangle().fill(Theme.rgb(0x5A5A5A)).frame(width: x0)
-                Rectangle().fill(Theme.lto.opacity(written == nil ? (dim ? 0.45 : 1) : 0.28)).frame(width: plannedW).offset(x: x0)
+                Rectangle().fill(Theme.lto.opacity(written == nil ? (dim ? 0.4 : 1) : 0.28)).frame(width: plannedW).offset(x: x0)
                 if let written {
                     Rectangle().fill(Theme.lto).frame(width: plannedW * min(1, written / max(planned, 1))).offset(x: x0)
                 }
@@ -266,284 +1012,16 @@ struct TapeSpaceBar: View {
         }
         .frame(height: height)
         .help(written == nil
-              ? (already > 0 ? "Grey: already on the tape. Orange: this session." : "This session")
+              ? (already > 0 ? "Grey: already on the tape. Orange: planned." : "Planned")
               : "Grey: already on the tape. Pale: still to write. Orange: written. Green: read back and verified.")
     }
 }
 
-/// Under the bar while writing: which item, what it does, how fast, how long.
-struct SessionProgressLine: View {
-    let s: TapeSessionProgress
-    var body: some View {
-        let phase: String = {
-            switch s.phase {
-            case .verifying, .healing: return "Reading back"
-            case .rereadingSource: return "Checking the source of"
-            case .sealing, .done: return s.isReadingBack ? "Sealing" : "Written"
-            case .scanning: return "Scanning"
-            default: return "Writing"
-            }
-        }()
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                if let c = s.current, let n = s.position {
-                    Text("\(phase) \(c) · \(n) of \(s.items.count)").lineLimit(1).truncationMode(.middle)
-                } else {
-                    Text("Preparing the tape…")
-                }
-                Spacer()
-                Text("\(ByteCount.format(s.bytesWritten)) written · \(ByteCount.format(s.bytesVerified)) verified of \(ByteCount.format(s.plannedBytes))")
-            }
-            HStack(spacing: 8) {
-                if let f = s.currentFile { Text(f).lineLimit(1).truncationMode(.middle) }
-                Spacer()
-                if let r = s.rate { Text("\(ByteCount.format(UInt64(r)))/s") }
-                Text(eta)
-            }
-            .foregroundStyle(Theme.t3)
-        }
-        .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
-    }
-
-    var eta: String {
-        guard let left = s.secondsLeft, left.isFinite else { return "estimating" }
-        let t = Int(left.rounded(.up))
-        return String(format: "%02d:%02d:%02d left", t / 3600, t / 60 % 60, t % 60)
-    }
-}
-
-struct PlanView: View {
-    @EnvironmentObject var tape: TapeModel
-    var body: some View {
-        let plan = tape.plan
-        let cap = Double(LTOGeneration.usable(tape.settings.generation))
-        VStack(alignment: .leading, spacing: 8) {
-            SectionLabel(title: "Plan", note: plan.newTapesNeeded > 0 ? "\(plan.newTapesNeeded) new tape\(plan.newTapesNeeded == 1 ? "" : "s")" : "")
-            ForEach(plan.assignments, id: \.tape) { a in
-                let now = tape.writableNow?.tape == a.tape
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text(a.tape).font(Theme.mono(11.5, .semibold))
-                        if a.isNew { Pill(text: "New", style: .neutral) }
-                        if now { Pill(text: tape.loadedTape == nil ? "Blank or not LTFS in drive" : "In drive", style: .warn) }
-                        Spacer()
-                        Text(ByteCount.format(a.bytes)).font(Theme.mono(11)).foregroundStyle(Theme.t2)
-                    }
-                    let running = tape.sessionProgress?.tape == a.tape ? tape.sessionProgress : nil
-                    let already = Double(running?.alreadyUsed ?? tape.tapes.first { $0.name == a.tape }?.used ?? 0)
-                    TapeSpaceBar(capacity: cap, already: already, planned: Double(running?.plannedBytes ?? a.bytes),
-                                 written: running.map { Double($0.bytesWritten) }, verified: running.map { Double($0.bytesVerified) },
-                                 dim: !now && running == nil)
-                    if let s = running { SessionProgressLine(s: s); SessionChart(s: s).padding(.top, 4) }
-                    Text(a.units.joined(separator: " · ")).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(2)
-                }
-                .padding(.horizontal, 12)
-            }
-            ForEach(plan.tooBig, id: \.self) { u in
-                Text("✗ \(u) is larger than a whole LTO-\(tape.settings.generation); split it into folders first.")
-                    .font(Theme.ui(11)).foregroundStyle(Theme.error).padding(.horizontal, 12)
-            }
-            HStack {
-                if let a = tape.writableNow {
-                    Button(a.isNew && tape.loadedTape == nil ? "Format \(a.tape) and write" : "Write \(a.tape)") { tape.write() }
-                        .buttonStyle(ConsoleButtonStyle(primary: true)).disabled(tape.busy != nil)
-                } else if let first = plan.assignments.first {
-                    Text("Insert \(first.tape)\(first.isNew ? " (a blank tape)" : ""), then check the drive.")
-                        .font(Theme.ui(11.5)).foregroundStyle(Theme.warn)
-                }
-                if tape.busy != nil { Button("Stop") { tape.stop() }.buttonStyle(ConsoleButtonStyle()) }
-                Spacer()
-                if let s = tape.sessionProgress {
-                    Text("\(Int(s.fraction * 100)) %").font(Theme.mono(11, .semibold)).foregroundStyle(Theme.t2)
-                }
-            }
-            .padding(12)
-        }
-    }
-}
-
-// MARK: - Drive (its settings are in Settings › Tape)
-
-struct DrivePane: View {
-    @EnvironmentObject var app: OffloadModel
-    @EnvironmentObject var tape: TapeModel
-    @State private var tab = 0
-    @State private var flashing: TapeHardware?
-    @State private var formatting = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            PaneHeader(tabs: ["Drive", "Maintenance"], selected: $tab)
-            ScrollView {
-                if tab == 0 { drive } else { maintenance }
-            }
-        }
-        .background(Theme.b2)
-        .onAppear { tape.refreshMaintenance() }
-        .sheet(item: $flashing) { hw in FirmwareUpdateSheet(drive: hw).environmentObject(tape) }
-        .sheet(isPresented: $formatting) { FormatTapeSheet().environmentObject(tape) }
-    }
-
-    var drive: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(title: tape.isSimulated ? "Simulated library" : "LTO drive")
-            if !tape.isSimulated && !tape.drives.isEmpty {
-                Picker("", selection: Binding(get: { tape.settings.drive }, set: { tape.selectDrive($0) })) {
-                    ForEach(tape.drives, id: \.id) { d in
-                        Text("Drive \(d.id)" + (d.serial.isEmpty ? "" : " · S/N \(d.serial)") + (tape.drivesHeld[d.id].map { " · in use by \($0)" } ?? "")).tag(d.id)
-                    }
-                }
-                .labelsHidden().disabled(tape.busy != nil).padding(.horizontal, 12).padding(.bottom, 8)
-                .help(tape.drives.map { "Drive \($0.id): \($0.model), serial \($0.serial)" }.joined(separator: "\n"))
-            }
-            HStack {
-                Circle().fill(tape.loadedTape != nil || tape.driveStatus.hasPrefix("Blank") ? Theme.ok : Theme.warn).frame(width: 7, height: 7)
-                Text(tape.driveStatus).font(Theme.ui(11.5)).lineLimit(3)
-            }
-            .padding(.horizontal, 12)
-            if tape.isSimulated {
-                Picker("Tape in drive", selection: $tape.simulatedLoad) {
-                    Text("Blank tape").tag(String?.none)
-                    ForEach(tape.tapes.filter { $0.origin == "replica" }, id: \.name) { Text($0.name).tag(String?.some($0.name)) }
-                }
-                .padding(.horizontal, 12).padding(.top, 8)
-            }
-            HStack(spacing: 8) {
-                Button("Check the drive") { tape.refreshDrive() }.disabled(tape.busy != nil)
-                Button(tape.loadedTape == nil ? "Format…" : "Erase…") { formatting = true }
-                    .disabled(!tape.tapeInDrive || tape.busy != nil)
-                // Tape names, Cockpit, archive folders: this Mac's, so in Settings › Tape.
-                SettingsButton(title: "Tape settings…", tab: .tape)
-            }
-            .buttonStyle(ConsoleButtonStyle(small: true)).padding(12)
-
-            SectionLabel(title: "Preflight")
-            ForEach(tape.preflight, id: \.title) { c in
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: c.state == .ok ? "checkmark.circle.fill" : c.state == .warning ? "exclamationmark.triangle.fill" : "xmark.octagon.fill")
-                        .foregroundStyle(c.state == .ok ? Theme.ok : c.state == .warning ? Theme.warn : Theme.error)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(c.title).font(Theme.ui(11.5, .semibold))
-                        Text(c.detail).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 3)
-            }
-            if !tape.isSimulated {
-                Text("Reading tapes was checked on LTO-8 drives. Formatting and writing are new: try them first on a scratch tape.")
-                    .font(Theme.ui(10.5)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
-            }
-            if let l = tape.lastLabel {
-                SectionLabel(title: "Last label")
-                Button(l.lastPathComponent) { NSWorkspace.shared.open(l) }.buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12)
-            }
-        }
-    }
-
-    var maintenance: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(title: "Drives", note: "read from macOS, not opened")
-            if tape.hardware.isEmpty {
-                Text("No tape drive in macOS's SAS inventory.").font(Theme.ui(11)).foregroundStyle(Theme.t3).padding(.horizontal, 12)
-            }
-            ForEach(tape.hardware, id: \.self) { hw in
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("\(hw.vendor) \(hw.model)").font(Theme.ui(12, .semibold))
-                        Spacer()
-                        firmwarePill(hw)
-                    }
-                    Text("Firmware \(hw.firmware) · \(hw.adapter ?? "")").font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(2)
-                    if let note = firmwareNote(hw) { Text(note).font(Theme.ui(10.5)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true) }
-                    HStack {
-                        if let e = tape.firmware.entry(for: hw), let u = URL(string: e.downloadPage) {
-                            Button("Firmware page") { NSWorkspace.shared.open(u) }
-                        }
-                        Button("Update firmware…") { flashing = hw }.disabled(hw.vendor.uppercased().hasPrefix("HP"))
-                    }
-                    .buttonStyle(ConsoleButtonStyle(small: true))
-                }
-                .padding(10).raised().padding(.horizontal, 10).padding(.bottom, 6)
-            }
-
-            SectionLabel(title: "Software")
-            if let c = tape.components {
-                component("macFUSE", c.macFUSE.installed,
-                          c.macFUSE.loaded ? "loaded" : c.macFUSE.staged ? "waiting for approval in System Settings › Privacy & Security, then a restart" : c.macFUSE.installed != nil ? "installed but not loaded — restart, or approve it in System Settings" : "LTFS mounts through it",
-                          latest: tape.latest?.macFUSE, action: nil)
-                if let l = tape.latest?.macFUSE, l != c.macFUSE.installed {
-                    HStack {
-                        Button(tape.installing ?? "Download and check macFUSE \(l)") { tape.installMacFUSE() }
-                            .buttonStyle(ConsoleButtonStyle(small: true)).disabled(tape.installing != nil)
-                        Text("Official release from GitHub. Opened only if its SHA-256 matches and it is signed by macFUSE's developer (team \(MacFUSEInstaller.teamID)); kept quarantined so macOS checks it too.")
-                            .font(Theme.ui(10)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 32).padding(.bottom, 4)
-                }
-                ForEach(c.ltfs, id: \.path) { l in
-                    component("LTFS (\(l.origin))", l.version, l.path, latest: nil, action: nil)
-                }
-                if c.ltfs.isEmpty {
-                    component("LTFS", nil, "Install the LTFS that comes with Canister or with your drive's vendor (IBM, HPE, Quantum).", latest: nil,
-                              action: ("Quantum LTFS", URL(string: "https://www.quantum.com/en/service-support/downloads-and-firmware/lto-std/")!))
-                }
-                if let o = tape.latest?.ltfsOpenSource {
-                    Text("Latest open-source LTFS release: \(o). Canister ships 2.4.8.2; prefer a build signed by Hedge or your drive's vendor.")
-                        .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.vertical, 2).fixedSize(horizontal: false, vertical: true)
-                }
-                component("ITDT", c.itdt?.version, c.itdt?.path ?? "IBM Tape Diagnostic Tool — only needed to update drive firmware.", latest: "9.6.3",
-                          action: ("Get ITDT", URL(string: "https://www.quantum.com/en/service-support/downloads-and-firmware/lto-std/")!))
-            } else {
-                ProgressView().padding(12)
-            }
-            Text("Firmware catalogue \(tape.firmware.updated). Put a newer firmware.json in Application Support/AlphaReplica to update it without a new build.")
-                .font(Theme.ui(10)).foregroundStyle(Theme.t3).padding(12).fixedSize(horizontal: false, vertical: true)
-            Button("Check again") { tape.refreshMaintenance() }.buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12)
-            Spacer(minLength: 16)
-        }
-    }
-
-    func firmwarePill(_ hw: TapeHardware) -> some View {
-        switch tape.firmware.status(of: hw) {
-        case .upToDate: return Pill(text: "Latest", style: .ok)
-        case .updateAvailable(_, let l): return Pill(text: "\(l) available", style: .warn)
-        case .newerThanCatalogue: return Pill(text: "Newer", style: .ok)
-        case .vendorLocked: return Pill(text: "Vendor", style: .neutral)
-        case .unknown: return Pill(text: "Unknown", style: .neutral)
-        }
-    }
-
-    func firmwareNote(_ hw: TapeHardware) -> String? {
-        switch tape.firmware.status(of: hw) {
-        case .updateAvailable(let c, let l): return "\(c) → \(l). Updates are advisory; read the release notes first."
-        case .vendorLocked(let n), .unknown(let n): return n
-        default: return nil
-        }
-    }
-
-    func component(_ name: String, _ version: String?, _ detail: String, latest: String?, action: (String, URL)?) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: version == nil ? "circle.dashed" : (latest != nil && latest != version ? "arrow.up.circle.fill" : "checkmark.circle.fill"))
-                .foregroundStyle(version == nil ? Theme.t3 : (latest != nil && latest != version ? Theme.warn : Theme.ok))
-            VStack(alignment: .leading, spacing: 1) {
-                Text("\(name) \(version ?? "not installed")" + (latest.map { $0 != version ? " · latest \($0)" : "" } ?? ""))
-                    .font(Theme.ui(11.5, .medium))
-                Text(detail).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
-                if let (title, url) = action, version == nil || (latest != nil && latest != version) {
-                    Button(title) { NSWorkspace.shared.open(url) }.buttonStyle(ConsoleButtonStyle(small: true)).padding(.top, 3)
-                }
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 4)
-    }
-
-}
-
-
-/// Firmware update with ITDT: every condition is shown and must be green before the button works.
 /// Format a blank tape, or erase an LTFS one: the same few choices as Canister's "Erase LTO Tape".
 struct FormatTapeSheet: View {
     @EnvironmentObject var tape: TapeModel
+    /// The drive whose tape is formatted (the selected one by default).
+    var drive: String? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var serial = TapeFormat.defaultSerial()
@@ -554,16 +1032,19 @@ struct FormatTapeSheet: View {
     @State private var failure: String?
 
     /// The LTFS volume this would destroy (nil: a blank tape).
-    var erasing: String? { tape.loadedTape }
+    var driveID: String { drive ?? tape.settings.drive }
+    var info: DriveInfo? { tape.driveStates[driveID] }
+    var erasing: String? { info?.tape }
+    var tapeInDrive: Bool { info.map { $0.holds == .blank || $0.tape != nil } ?? false }
     var format: TapeFormat {
         TapeFormat(name: name.trimmingCharacters(in: .whitespaces), serial: serial, discovery: discovery, netflix: netflix, erase: erasing != nil)
     }
-    var ready: Bool { !running && tape.tapeInDrive && format.problems.isEmpty && (erasing == nil || confirm == erasing) }
+    var ready: Bool { !running && tapeInDrive && format.problems.isEmpty && (erasing == nil || confirm == erasing) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(erasing.map { "Erase \($0)?" } ?? "Format the tape").font(Theme.ui(15, .semibold))
-            Text(erasing == nil ? "The tape in drive \(tape.settings.drive) reads as blank or not LTFS: formatting destroys whatever is on it and makes it an LTFS tape with this name."
+            Text(erasing.map { "Erase \($0)?" } ?? "Format the tape in drive \(driveID)").font(Theme.ui(15, .semibold))
+            Text(erasing == nil ? "The tape in drive \(driveID) reads as blank or not LTFS: formatting destroys whatever is on it and makes it an LTFS tape with this name."
                                 : "Everything on this tape is deleted. This cannot be undone.")
                 .font(Theme.ui(11.5)).foregroundStyle(erasing == nil ? Theme.t2 : Theme.warn).fixedSize(horizontal: false, vertical: true)
             Form {
@@ -593,7 +1074,7 @@ struct FormatTapeSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
                 Button(erasing == nil ? "Format" : "Erase") {
                     running = true; failure = nil
-                    tape.format(format, confirmed: erasing) { e in
+                    tape.format(format, confirmed: erasing, drive: driveID) { e in
                         running = false
                         if let e { failure = "\(e)" } else { dismiss() }
                     }
@@ -703,5 +1184,81 @@ struct FirmwareUpdateSheet: View {
         }
         .padding(20)
         .frame(width: 560)
+    }
+}
+
+// MARK: - Top bar and status bar (TAPE)
+
+/// « 2 DRIVES » « LTFS » (or SIMULATED) beside the workspace tabs.
+struct TapeChips: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        Chip(text: "\(tape.driveStates.count) DRIVE\(tape.driveStates.count == 1 ? "" : "S")")
+        Chip(text: tape.isSimulated ? "SIMULATED" : "LTFS")
+        Chip(text: tape.writeMode.title.uppercased(), accent: tape.writeMode != .single)
+    }
+}
+
+/// One LED per drive, then the tapes the plan still needs.
+struct TapeStatusStrip: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        let needed = tape.writePlan.sessions.filter { !$0.isReady }.flatMap(\.tapes).count + tape.waitingJobs.flatMap(\.tapes).count
+        HStack(spacing: 10) {
+            ForEach(tape.orderedDrives) { d in
+                let c = tape.card(d)
+                LED(label: "Drive \(d.id)", color: c.dot == .writing ? Theme.lto : c.dot == .ok ? Theme.ok : c.dot == .wait ? Theme.warn : c.dot == .error ? Theme.error : Theme.t3)
+                    .help("Drive \(d.id): \(c.state)")
+            }
+            Rectangle().fill(Theme.rgb(0x2E2E2E)).frame(width: 1, height: 14)
+            Text(needed == 0 ? "NO TAPE NEEDED" : "\(needed) TAPE\(needed == 1 ? "" : "S") NEEDED").font(.system(size: 10.5, weight: .semibold)).tracking(0.5)
+                .foregroundStyle(needed > 0 ? Theme.warn : Theme.t3)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x141414)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2E2E2E))))
+    }
+}
+
+struct TapeStartStop: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        if tape.jobs.contains(where: { $0.phase.isActive && $0.kind != .restore }) {
+            Button("Stop") { tape.stop() }.buttonStyle(ConsoleButtonStyle())
+                .help("Stop every session after the buffer in flight; what is sealed stays archived")
+        }
+        let n = tape.writePlan.sessions.count
+        Button { tape.start() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "play.fill").font(.system(size: 9))
+                Text(tape.writeMode == .duplicate ? "Start duplicate" : n <= 1 ? "Start" : "Start \(n) sessions")
+            }
+        }
+        .buttonStyle(ConsoleButtonStyle(primary: true))
+        .disabled(tape.startProblem != nil)
+        .help(tape.startProblem ?? "Write, read back and seal")
+        .keyboardShortcut(.return, modifiers: .command)
+    }
+}
+
+struct TapeStatusBar: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        let busy = tape.orderedDrives.filter { !$0.isIdle || $0.mount != nil }.count
+        let planned = tape.writePlan.sessions.reduce(UInt64(0)) { $0 + $1.bytes * UInt64($1.tapes.count) }
+        HStack(spacing: 16) {
+            Text("\(Text("\(tape.driveStates.count)").foregroundColor(Theme.t2)) drives · \(Text("\(busy)").foregroundColor(Theme.t2)) busy")
+            if planned > 0 { Text("\(Text(ByteCount.format(planned)).foregroundColor(Theme.t2)) planned") }
+            Text("Catalogue: \(Text("\(tape.tapes.count)").foregroundColor(Theme.t2)) tapes\(tape.lastExport.map { " · exported \(TapeJobRow.hm.string(from: $0))" } ?? "")")
+            Spacer()
+            Text("Tape settings and maintenance → Preferences › Tape")
+        }
+        .font(Theme.ui(10.5))
+        .foregroundStyle(Theme.t3)
+        .lineLimit(1)
+        .padding(.horizontal, 12)
+        .frame(height: 24)
+        .background(Theme.rgb(0x171717))
+        .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
 }

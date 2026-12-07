@@ -26,6 +26,11 @@ if let i = args.firstIndex(of: "--snapshot-cloud-browser"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderCloudBrowser(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)
 }
+// `--snapshot-tape-states out.png`: one drive card per state.
+if let i = args.firstIndex(of: "--snapshot-tape-states"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderTapeStates(to: URL(fileURLWithPath: args[i + 1])) }
+    exit(0)
+}
 // `--snapshot-tape-drive out.png [--erase]`: the LTO drive pane and the Format sheet, side by side.
 if let i = args.firstIndex(of: "--snapshot-tape-drive"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderTapeDrive(to: URL(fileURLWithPath: args[i + 1]), erase: args.contains("--erase")) }
@@ -40,10 +45,13 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
 }
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
 // `--writing` (with --tape): a session part-way through, for the progress bar.
+// `--tape-demo spread|duplicate|restore` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let pane = args.firstIndex(of: "--pane").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
     MainActor.assumeIsolated {
         Snapshot.writing = args.contains("--writing")
+        Snapshot.tapeDemo = args.firstIndex(of: "--tape-demo").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        Snapshot.tapeLeft = args.firstIndex(of: "--left").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 0
         Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,
                      size: Snapshot.size(from: args), pane: pane)
     }

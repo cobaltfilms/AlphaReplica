@@ -47,30 +47,25 @@ final class TapeModel: ObservableObject {
     @Published var compositions: [CockpitBridge.Composition] = []
     @Published var fromComposition: CockpitBridge.Composition?
     @Published var preflight: [PreflightCheck] = []
-    @Published var loadedTape: String?
-    /// What the loaded tape itself says it has room for (its free space less the index reserve),
-    /// when it was read; the plan uses it rather than the catalogue, which may not know the tape.
-    @Published var loadedTapeFree: UInt64?
     /// The drives LTFS listed the last time it could (it lists none while a drive is held: the list is
     /// kept, and a held drive another program uses is added from the process list).
     @Published var drives: [TapeDrive] = []
-    /// Drives held now, by drive: who holds them (shown beside the drive, which stays listed).
-    @Published var drivesHeld: [String: String] = [:]
-    /// A tape the drive can format: blank, or an LTFS volume (`loadedTape`).
-    @Published var tapeInDrive = false
-    @Published var driveStatus = "Not checked"
+    /// What each drive holds and what this AlphaReplica does with it (the DRIVES cards).
+    @Published var driveStates: [String: DriveInfo] = [:]
+    /// Which drive takes which tape, who uses each one, when to look again (docs/bridge.md § 10).
+    let scheduler = TapeDriveScheduler(drives: [])
+    /// The sessions: running, waiting for a tape, and finished (until cleared).
+    @Published var jobs: [TapeJob] = []
     @Published var log: [TransferJob.LogLine] = []
-    @Published var busy: String?
-    @Published var progress: CopyProgress?
-    /// The whole session: written and read back, across its items (the plan's bar and the status line).
-    @Published var sessionProgress: TapeSessionProgress?
-    /// The last session, kept after it ends so its chart can still be read.
-    @Published var lastSession: TapeSessionProgress?
-    /// Samples the session every 2 s, so a drive that stands still shows as zero on the chart.
-    private var sessionTicker: Timer?
+    /// A long task that is not a drive's (a Canister import).
+    @Published var importing: String?
     @Published var lastLabel: URL?
-    /// Only for the simulated library: what to put in the drive.
-    @Published var simulatedLoad: String?
+    /// When the export was last written (the status bar).
+    @Published var lastExport: Date?
+    /// Samples running sessions every 2 s, so a drive that stands still shows as zero on the chart.
+    private var sessionTicker: Timer?
+    /// Looks at the drives while jobs wait for their tapes.
+    private var waitTimer: Timer?
 
     // Maintenance: hardware and software around the drives.
     @Published var hardware: [TapeHardware] = []
@@ -78,8 +73,7 @@ final class TapeModel: ObservableObject {
     @Published var latest: Components.Latest?
     let firmware = FirmwareCatalog.current()
 
-    private var driver: TapeDriver
-    private var session: TapeSession?
+    private(set) var driver: TapeDriver
 
     /// `openCatalogueNow`: opened before `init` returns (snapshots, whose catalogue is new and small);
     /// otherwise in the background.
@@ -87,6 +81,7 @@ final class TapeModel: ObservableObject {
         self.app = app
         self.realCatalogURL = catalogURL
         self.driver = Self.makeDriver(app.settings.tape)
+        if let f = driver as? FolderTapeDriver { setDriveList((try? f.drives()) ?? []) }
         if openCatalogueNow {
             do { openedCatalog = try TapeCatalog(url: self.catalogURL) } catch { catalogueProblem = "\(error)" }
             reloadTapes()
@@ -175,7 +170,8 @@ final class TapeModel: ObservableObject {
     }
 
     static func makeDriver(_ s: TapeSettings) -> TapeDriver {
-        s.driver == "simulated" ? FolderTapeDriver(library: URL(fileURLWithPath: s.simulatedLibrary, isDirectory: true)) : LTFSDriver()
+        s.driver == "simulated" ? FolderTapeDriver(library: URL(fileURLWithPath: s.simulatedLibrary, isDirectory: true), driveCount: max(1, min(s.simulatedDrives, 8)))
+                                : LTFSDriver()
     }
 
     var settings: TapeSettings { app.settings.tape }
@@ -183,11 +179,17 @@ final class TapeModel: ObservableObject {
     var pad: Int? { settings.padDigits > 0 ? settings.padDigits : nil }
 
     func driverChanged() {
+        guard !jobs.contains(where: { $0.phase.isActive }), !driveStates.values.contains(where: { $0.mount != nil || $0.activity != nil }) else {
+            say("The tape drives are in use: the change applies once they are idle (quit and reopen AlphaReplica).", .warning)
+            return
+        }
         driver = Self.makeDriver(settings)
-        loadedTape = nil
+        drives = []
+        driveStates = [:]
+        scheduler.setDrives([])
         reloadTapes()   // the other catalogue (real or simulated)
         openCatalogue()
-        refreshDrive()
+        checkAllDrives()
     }
 
     /// The session log on disk too (~/Library/Logs/AlphaReplica/tape-<day>.log): why a session
@@ -223,12 +225,12 @@ final class TapeModel: ObservableObject {
 
     func importCanister(_ folder: URL) {
         guard let catalog = catalogueFor("Canister import") else { return }
-        busy = "Importing Canister catalogues…"
+        importing = "Importing Canister catalogues…"
         let pad = self.pad
         Task.detached(priority: .userInitiated) {
             let r = Result { try CanisterImport.run(canisterFolder: folder, into: catalog, padDigits: pad) }
             await MainActor.run {
-                self.busy = nil
+                self.importing = nil
                 switch r {
                 case .success(let s):
                     self.say("Canister: \(s.tapes.count) tapes, \(s.files) files, \(s.hashLists) hash lists" +
@@ -244,92 +246,324 @@ final class TapeModel: ObservableObject {
     func export() {
         guard let catalog = catalogueFor("Export") else { return }
         let folder = exportFolder
-        Task.detached(priority: .utility) { _ = try? CatalogExport.exportAll(catalog: catalog, to: folder) }
+        Task.detached(priority: .utility) {
+            let ok = (try? CatalogExport.exportAll(catalog: catalog, to: folder)) != nil
+            if ok { await MainActor.run { self.lastExport = Date() } }
+        }
     }
 
-    // MARK: Drive
+    // MARK: Drives
 
-    func refreshDrive() {
-        // Never while this app writes, formats or restores: the drive is in use.
-        guard session == nil, busy == nil else { return }
-        let d = driver, drive = settings.drive, sim = isSimulated
-        if let f = d as? FolderTapeDriver { f.load(simulatedLoad, in: drive) }
-        driveStatus = "Checking…"
-        tapeInDrive = false
+    /// The drives in order (0, 1, …).
+    var orderedDrives: [DriveInfo] {
+        driveStates.values.sorted { (Int($0.id) ?? Int.max, $0.id) < (Int($1.id) ?? Int.max, $1.id) }
+    }
+    /// The drive TAPE's *One drive* mode works with, proposed first otherwise (Settings keeps it).
+    var selectedDrive: DriveInfo? { driveStates[settings.drive] }
+
+    // The selected drive, in the words the single-drive pane used (the self-test reads them).
+    var loadedTape: String? { selectedDrive?.tape }
+    var loadedTapeFree: UInt64? { selectedDrive?.info?.usableFree }
+    var tapeInDrive: Bool { selectedDrive.map { $0.holds == .blank || $0.tape != nil } ?? false }
+    var driveStatus: String {
+        guard let d = selectedDrive else { return "Not checked" }
+        if d.activity == .checking { return "Checking…" }
+        if let h = d.heldBy { return "Drive \(d.id) is in use by \(h.description)" }
+        switch d.holds {
+        case .tape(let t): return "\(t) in drive \(d.id)"
+        case .blank: return "Blank or not LTFS in drive \(d.id): formatting destroys it"
+        case .empty: return "No tape in drive \(d.id)"
+        case .unknown: return d.problem ?? "Not checked"
+        }
+    }
+
+    /// What keeps the drives (or the catalogue) busy now, in words; nil when nothing runs. A job
+    /// waiting for its tape is not busy (`waitingJobs`).
+    var busy: String? {
+        if let i = importing { return i }
+        if let j = jobs.first(where: { $0.phase.isActive && !$0.phase.isWaiting }) { return "\(j.title): \(Self.phaseWords(j.phase))" }
+        if let d = orderedDrives.first(where: { $0.activity != nil && $0.activity != .checking }) {
+            return "drive \(d.id): \(DriveCard(cardInput(d)).state.lowercased())"
+        }
+        if let d = orderedDrives.first(where: { $0.mount != nil }) { return "drive \(d.id): \(d.tape ?? "a tape") is mounted" }
+        return nil
+    }
+    var waitingJobs: [TapeJob] { jobs.filter { $0.phase.isWaiting } }
+    /// Nothing runs, nothing is looked at: the self-test waits for this.
+    var isIdle: Bool { busy == nil && !driveStates.values.contains { $0.activity != nil } }
+
+    static func phaseWords(_ p: TapeJob.Phase) -> String {
+        switch p {
+        case .waiting(let w): return w
+        case .preparing: return "preparing"
+        case .writing: return "writing"
+        case .indexing: return "writing the LTFS index"
+        case .readingBack: return "reading back"
+        case .unmounting: return "unmounting (LTFS writes its index)"
+        case .restoring: return "restoring"
+        case .ejecting: return "ejecting"
+        case .sealed: return "sealed"
+        case .partial(let w): return w
+        case .failed(let w): return w
+        case .stopped: return "stopped"
+        }
+    }
+
+    /// The list of drives (LTFS's, or the simulated library's): what is known of each stays.
+    func setDriveList(_ list: [TapeDrive]) {
+        drives = list.sorted { (Int($0.id) ?? Int.max, $0.id) < (Int($1.id) ?? Int.max, $1.id) }
+        for d in list {
+            var s = driveStates[d.id] ?? DriveInfo(id: d.id)
+            s.model = d.model; s.serial = d.serial
+            driveStates[d.id] = s
+        }
+        for (id, s) in driveStates where !list.contains(where: { $0.id == id }) && s.isIdle && s.mount == nil {
+            driveStates[id] = nil
+        }
+        scheduler.setDrives(orderedDrives.map(\.id))
+    }
+
+    /// What a drive's card is given: the drive, and a job waiting for its tape there.
+    func cardInput(_ d: DriveInfo) -> DriveCard.Input {
+        var activity = d.activity
+        if activity == nil, let j = waitingJobs.last(where: { $0.drives.contains(d.id) }), let i = j.drives.firstIndex(of: d.id) {
+            let t = j.tapes[min(i, j.tapes.count - 1)]
+            let needed = j.isNew.count > i && j.isNew[i] ? d.holds != .blank : d.holds != .tape(t)
+            if needed { activity = .waitingForTape(j.isNew.count > i && j.isNew[i] ? "a blank tape (\(t))" : t) }
+        }
+        return DriveCard.Input(drive: d.id, holds: d.holds, heldBy: d.heldBy, mount: d.mount, activity: activity,
+                               canEjectBlank: driver.canEjectBlank, problem: d.problem)
+    }
+    func card(_ d: DriveInfo) -> DriveCard { DriveCard(cardInput(d)) }
+
+    /// Looks at the selected drive (the list of drives too).
+    func refreshDrive() { checkDrives([settings.drive], list: true) }
+    /// Check both drives (every drive): the list, who holds each, what each idle one holds.
+    func checkAllDrives() { checkDrives(nil, list: true) }
+
+    /// Who holds each drive (never opened then), then what each idle drive among `ids` (default:
+    /// every one) holds — reading a tape's name is a read-only mount. A drive this AlphaReplica uses
+    /// (a session, a mount, a look) is left alone.
+    func checkDrives(_ ids: [String]?, list: Bool = false) {
+        let d = driver, sim = isSimulated
+        let inUse = Set(driveStates.values.filter { !$0.isIdle || $0.mount != nil }.map(\.id))
+        let known = Set(driveStates.keys).union(ids ?? [])
+        let targets = (ids ?? orderedDrives.map(\.id)).filter { !inUse.contains($0) }
+        for id in targets { driveStates[id, default: DriveInfo(id: id)].activity = .checking }
         Task.detached(priority: .userInitiated) {
             let checks = d.preflight()
-            // LTFS lists drives by opening each one: never while another program (Canister) or
-            // another AlphaReplica holds one. The held drives are named from the process list.
+            // LTFS lists drives by opening each one: never while any ltfs (Canister's, another
+            // AlphaReplica's, this one's) holds one. The held drives are named from the process list.
             let busy = sim ? [:] : LTFSDriver.busyDrives()
-            let listed: [TapeDrive]? = busy.isEmpty ? (try? d.drives()) : nil
-            var held: [String: String] = [:]
-            for (id, b) in busy { held[id] = d.holder(of: id).map(\.description) ?? (b.owner == "AlphaReplica" ? "this AlphaReplica" : b.owner) }
-            let heldNow = held
-            // tapeInfo leaves a mount of this app's, or one another living process (an AlphaReplica
-            // writing) started, as it is; it unmounts a mount an AlphaReplica that quit or crashed
-            // left (said in the log).
-            let tape: Result<TapeInfo?, Error> = Result { try d.tapeInfo(in: drive) }
+            let listed: [TapeDrive]? = (list || sim) && busy.isEmpty ? (try? d.drives()) : nil
+            let all = known.union(listed?.map(\.id) ?? []).union(busy.keys)
+            var holders: [String: DriveHolder] = [:]
+            for id in all where !inUse.contains(id) {
+                if let h = d.holder(of: id) { holders[id] = h }
+                else if let b = busy[id] { holders[id] = DriveHolder(owner: b.owner, tape: b.tape, mountPoint: b.mountPoint, isAlphaReplica: b.owner == "AlphaReplica") }
+            }
+            var looked: [String: Result<TapeInfo?, Error>] = [:]
+            for id in targets where holders[id] == nil { looked[id] = Result { try d.tapeInfo(in: id) } }
+            let heldNow = holders, lookedNow = looked
             await MainActor.run {
                 self.preflight = checks
-                // The last full list stays (LTFS lists nothing while a drive is held); a held drive it
-                // did not list is added, and each held one is marked.
                 var list = listed ?? self.drives
-                for id in busy.keys.sorted() where !list.contains(where: { $0.id == id }) { list.append(TapeDrive(id: id, model: "", serial: "")) }
-                self.drives = list.sorted { (Int($0.id) ?? Int.max, $0.id) < (Int($1.id) ?? Int.max, $1.id) }
-                self.drivesHeld = heldNow
-                if case .success(let t?) = tape, t.unmountedLeftover {
-                    self.say("Drive \(drive): unmounted a tape an earlier AlphaReplica left mounted.", .warning)
+                for id in all.sorted() where !list.contains(where: { $0.id == id }) { list.append(TapeDrive(id: id, model: "", serial: "")) }
+                self.setDriveList(list)
+                for id in all where !inUse.contains(id) {
+                    self.driveStates[id]?.heldBy = heldNow[id]
+                    self.scheduler.heldByOther(id, heldNow[id])
                 }
-                switch tape {
-                case .success(let t):
-                    self.loadedTape = t?.name; self.loadedTapeFree = t?.usableFree; self.tapeInDrive = true
-                    self.driveStatus = t.map { "\($0.name) in drive \(drive)" } ?? "Blank or not LTFS in drive \(drive): formatting destroys it"
-                case .failure(let e): self.loadedTape = nil; self.loadedTapeFree = nil; self.driveStatus = "\(e)"
+                for id in targets {
+                    if self.driveStates[id]?.activity == .checking { self.driveStates[id]?.activity = nil }
+                    guard let r = lookedNow[id] else { continue }
+                    switch r {
+                    case .success(let info):
+                        let holds: TapeDriveScheduler.Holds = info.map { .tape($0.name) } ?? .blank
+                        self.driveStates[id]?.holds = holds
+                        self.driveStates[id]?.info = info
+                        self.driveStates[id]?.problem = nil
+                        self.driveStates[id]?.seen = Date()
+                        self.scheduler.saw(id, holds: holds)
+                        if info?.unmountedLeftover == true { self.say("Drive \(id): unmounted a tape an earlier AlphaReplica left mounted.", .warning) }
+                    case .failure(let e as TapeError) where e.isNoTape:
+                        self.driveStates[id]?.holds = .empty
+                        self.driveStates[id]?.info = nil
+                        self.driveStates[id]?.problem = nil
+                        self.driveStates[id]?.seen = Date()
+                        self.scheduler.saw(id, holds: .empty)
+                    case .failure(let e):
+                        self.driveStates[id]?.holds = .unknown
+                        self.driveStates[id]?.info = nil
+                        self.driveStates[id]?.problem = "\(e)"
+                        self.scheduler.lookFailed(id, "\(e)")
+                    }
+                }
+                self.tryStartWaiting()
+            }
+        }
+    }
+
+    /// Picks the drive *One drive* writes with (kept in the settings) and looks at it if unknown.
+    func selectDrive(_ id: String) {
+        guard id != settings.drive else { return }
+        app.settings.tape.drive = id
+        if driveStates[id]?.holds == .unknown, driveStates[id]?.isIdle == true { checkDrives([id]) }
+    }
+
+    /// Only for the simulated library: what the selected drive holds (nil: a blank tape).
+    var simulatedLoad: String? {
+        get { loadedTape }
+        set { loadSimulated(newValue, in: settings.drive) }
+    }
+
+    /// Simulated library: puts `tape` (nil: a blank one) in an idle drive; it is looked at next.
+    func loadSimulated(_ tape: String?, in id: String) {
+        guard let f = driver as? FolderTapeDriver, driveStates[id]?.isIdle ?? true, driveStates[id]?.mount == nil else { return }
+        f.load(tape, in: id)
+        driveStates[id]?.holds = .unknown
+        driveStates[id]?.info = nil
+        scheduler.lookSoon(id)
+    }
+
+    /// Simulated library: the drive is emptied by hand.
+    func emptySimulated(_ id: String) {
+        guard let f = driver as? FolderTapeDriver, driveStates[id]?.isIdle ?? true, driveStates[id]?.mount == nil else { return }
+        f.unload(id)
+        driveStates[id]?.holds = .empty
+        driveStates[id]?.info = nil
+        scheduler.saw(id, holds: .empty)
+        tryStartWaiting()
+    }
+
+    /// Mount: read-only, to browse the tape in the Finder. The drive is this AlphaReplica's until
+    /// Unmount (a write session unmounts it first and mounts it for writing itself).
+    func mountReadOnly(_ id: String) {
+        guard let d = driveStates[id], card(d).mount.enabled, let tape = d.tape else { return }
+        do { try scheduler.take(id, for: "mount") } catch { say("\(error)", .error); return }
+        driveStates[id]?.activity = .mounting
+        say("Drive \(id) · \(tape): mounting read-only")
+        let drv = driver
+        Task.detached(priority: .userInitiated) {
+            let r = Result { () throws -> URL in
+                let root = try drv.mount(drive: id, readOnly: true)
+                // The tape is identified again: the drive may hold another one since the last look.
+                do { try drv.verifyMount(drive: id, root: root, tape: tape, writable: false) }
+                catch { try? drv.unmount(drive: id); throw error }
+                return root
+            }
+            await MainActor.run {
+                self.driveStates[id]?.activity = nil
+                switch r {
+                case .success(let root):
+                    self.driveStates[id]?.mount = .readOnly(root)
+                    self.say("Drive \(id) · \(tape) mounted read-only at \(root.path)")
+                case .failure(let e):
+                    self.scheduler.giveBack(id)
+                    self.driveStates[id]?.holds = .unknown
+                    self.say("Drive \(id): could not mount \(tape): \(e)", .error)
                 }
             }
         }
     }
 
-    /// Picks the drive TAPE works with (kept in the settings) and looks at what it holds.
-    func selectDrive(_ id: String) {
-        guard id != settings.drive, busy == nil, session == nil else { return }
-        app.settings.tape.drive = id
-        loadedTape = nil
-        refreshDrive()
+    func showInFinder(_ id: String) {
+        if case .readOnly(let root)? = driveStates[id]?.mount { NSWorkspace.shared.open(root) }
     }
 
-    /// Formats (or erases) the tape in the drive, then records it in the catalogue. `confirmed` is
-    /// the volume the operator typed to erase (nil: a blank tape): the tape is read again under the
-    /// drive's claim, and formatted only if it is that one. An erased tape's old catalogue entries
-    /// are dropped: its files are gone.
-    func format(_ f: TapeFormat, confirmed: String?, done: @escaping (Error?) -> Void) {
-        guard busy == nil, session == nil else { return }
+    /// Unmount a read-only mount of this AlphaReplica's. LTFS may write the tape's index on the way
+    /// out: it can take minutes, shown as its own phase.
+    func unmountDrive(_ id: String) {
+        guard let d = driveStates[id], card(d).unmount.enabled else { return }
+        driveStates[id]?.activity = .unmounting
+        say("Drive \(id) · \(d.tape ?? "tape"): unmounting (LTFS writes the tape's index; it can take a few minutes)")
+        let drv = driver, holds = d.holds
+        Task.detached(priority: .userInitiated) {
+            let r = Result { try drv.unmount(drive: id) }
+            await MainActor.run {
+                self.driveStates[id]?.activity = nil
+                switch r {
+                case .success:
+                    self.driveStates[id]?.mount = nil
+                    self.scheduler.giveBack(id, holds: holds)
+                    self.say("Drive \(id) · \(d.tape ?? "tape") unmounted")
+                    self.tryStartWaiting()
+                case .failure(let e):
+                    self.say("Drive \(id) could not be unmounted: \(e)", .error)
+                }
+            }
+        }
+    }
+
+    /// Eject: only an unmounted tape in an idle drive (`DriveCard`, then the driver's own refusals).
+    /// Never after a write (Paul, 2026-12-07); a restore ejects on its own.
+    func eject(_ id: String) {
+        guard let d = driveStates[id], card(d).eject.enabled else { return }
+        do { try scheduler.take(id, for: "eject") } catch { say("\(error)", .error); return }
+        driveStates[id]?.activity = .ejecting
+        let what = d.tape ?? "the blank tape"
+        say("Drive \(id) · ejecting \(what)")
+        let drv = driver
+        Task.detached(priority: .userInitiated) {
+            let r = Result { try drv.eject(drive: id, tape: d.tape) }
+            await MainActor.run { self.ejected(id, what: what, r) }
+        }
+    }
+
+    private func ejected(_ id: String, what: String, _ r: Result<Void, Error>) {
+        driveStates[id]?.activity = nil
+        switch r {
+        case .success:
+            driveStates[id]?.holds = .empty
+            driveStates[id]?.info = nil
+            scheduler.giveBack(id, holds: .empty)
+            say("Drive \(id) · \(what) ejected")
+            tryStartWaiting()
+        case .failure(let e):
+            scheduler.giveBack(id)
+            driveStates[id]?.holds = .unknown
+            say("Drive \(id): \(what) was not ejected: \(e)", .error)
+        }
+    }
+
+    /// Formats (or erases) the tape in `drive` (default: the selected one), then records it in the
+    /// catalogue. `confirmed` is the volume the operator typed to erase (nil: a blank tape): the tape
+    /// is read again under the drive's claim, and formatted only if it is that one. An erased tape's
+    /// old catalogue entries are dropped: its files are gone.
+    func format(_ f: TapeFormat, confirmed: String?, drive: String? = nil, done: @escaping (Error?) -> Void) {
+        let id = drive ?? settings.drive
+        guard let d = driveStates[id], d.isIdle, d.mount == nil else {
+            done(TapeError("Drive \(id) is in use: nothing was formatted.")); return
+        }
         // Never formatted without the catalogue: it must forget what the tape held and record its
         // format date (the CLI stops the same way).
         guard let catalog = catalogueFor(confirmed.map { "Erasing \($0)" } ?? "Formatting \(f.name)") else {
-            done(TapeError("The tape catalogue is not open: nothing was formatted."))
-            return
+            done(TapeError("The tape catalogue is not open: nothing was formatted.")); return
         }
-        let d = driver, drive = settings.drive, gen = settings.generation
-        busy = confirmed.map { "Erasing \($0)" } ?? "Formatting \(f.name)"
-        say(confirmed.map { "Erasing \($0) in drive \(drive) as \(f.name)…" } ?? "Formatting the tape in drive \(drive) as \(f.name)…")
+        do { try scheduler.take(id, for: "format") } catch { done(error); return }
+        let drv = driver, gen = settings.generation
+        driveStates[id]?.activity = .formatting
+        say(confirmed.map { "Erasing \($0) in drive \(id) as \(f.name)…" } ?? "Formatting the tape in drive \(id) as \(f.name)…")
         Task.detached(priority: .userInitiated) {
             // The catalogue gets the tape and its format date; an erased tape's entries go.
-            let r = Result { try TapeFormatting.format(f, drive: drive, driver: d, catalog: catalog, generation: gen, confirmed: confirmed) }
+            let r = Result { try TapeFormatting.format(f, drive: id, driver: drv, catalog: catalog, generation: gen, confirmed: confirmed) }
             await MainActor.run {
-                self.busy = nil
+                self.driveStates[id]?.activity = nil
                 switch r {
                 case .success(let warnings):
-                    self.say("\(f.name) formatted (serial \(f.serial)\(f.netflix ? ", no compression" : "")).")
+                    self.say("\(f.name) formatted in drive \(id) (serial \(f.serial)\(f.netflix ? ", no compression" : "")).")
                     for w in warnings { self.say(w, .warning) }
-                    self.simulatedLoad = f.name
+                    self.scheduler.giveBack(id, holds: .tape(f.name))
+                    self.driveStates[id]?.holds = .tape(f.name)
+                    self.driveStates[id]?.info = nil
                     self.reloadTapes()
                     self.export()
-                    self.refreshDrive()
+                    self.checkDrives([id])   // its free space
                     done(nil)
                 case .failure(let e):
+                    self.scheduler.giveBack(id)
                     self.say("Format failed: \(e)", .error)
-                    self.refreshDrive()   // the screen may be showing an earlier tape: read the drive again
+                    self.checkDrives([id])   // the screen may be showing an earlier tape: read the drive again
                     done(e)
                 }
             }
@@ -415,123 +649,390 @@ final class TapeModel: ObservableObject {
         for u in planned { say("  \(u.source.path) → tape:/\(u.pathOnTape)") }
     }
 
+    /// The next new tape name: after every number the catalogue, the drives and the jobs know.
     func nextNewTapeName(_ n: Int) -> String {
         let prefix = settings.newTapePrefix
-        let used = tapes.compactMap { t -> Int? in t.name.hasPrefix(prefix) ? Int(t.name.dropFirst(prefix.count).prefix { $0.isNumber }) : nil }
+        let names = tapes.map(\.name) + driveStates.values.compactMap(\.tape) + jobs.filter { $0.kind != .restore }.flatMap(\.tapes)
+        let used = names.compactMap { t -> Int? in t.hasPrefix(prefix) ? Int(t.dropFirst(prefix.count).prefix { $0.isNumber }) : nil }
         let next = (used.max() ?? 0) + 1 + n
         let digits = max(settings.padDigits, 1)
         return prefix + String(format: "%0\(digits)d", next)
     }
 
-    /// The loaded tape first (if it has room), then new tapes. The loaded tape's room is what the
-    /// tape itself reported when it was read; the catalogue's count only when the tape was not read
-    /// (a tape the catalogue does not know may be full).
-    var plan: TapePlanner.Plan {
-        var available: [TapePlanner.Tape] = []
-        if let t = loadedTape, let free = loadedTapeFree {
-            available.append(.init(name: t, free: free))
-        } else if let t = loadedTape, let known = tapes.first(where: { $0.name == t }) {
+    /// Films a running or waiting job already has: not planned again.
+    var unitsInJobs: Set<String> {
+        Set(jobs.filter { $0.phase.isActive && $0.kind != .restore }.flatMap { $0.items.map(\.name) })
+    }
+    var unitsToPlan: [TapeSession.Unit] { units.filter { !unitsInJobs.contains($0.name) } }
+
+    /// What a tape has room for: what the tape itself said at the last look (its free space less
+    /// the index reserve); else the catalogue's count; else a whole tape.
+    func usableFree(_ tape: String, info: TapeInfo?) -> UInt64 {
+        if let f = info?.usableFree, info?.name == tape { return f }
+        if let known = tapes.first(where: { $0.name == tape }) {
             let usable = UInt64(Double(known.capacity > 0 ? known.capacity : LTOGeneration.capacity[settings.generation] ?? 0) * (1 - LTOGeneration.indexReserve))
-            available.append(.init(name: t, free: usable > known.used ? usable - known.used : 0))
-        } else if let t = loadedTape {
-            available.append(.init(name: t, free: LTOGeneration.usable(settings.generation)))
+            return usable > known.used ? usable - known.used : 0
         }
-        let firstNewIsLoadedBlank = loadedTape == nil && driveStatus.hasPrefix("Blank")
-        return TapePlanner.plan(units: units.map { .init(id: $0.name, bytes: $0.bytes) }, tapes: available,
-                                newTapeCapacity: LTOGeneration.usable(settings.generation),
-                                newTapeName: { self.nextNewTapeName($0) }, step: firstNewIsLoadedBlank ? 10_000_000_000 : 10_000_000_000)
+        return LTOGeneration.usable(settings.generation)
     }
 
-    /// The assignment that can be written now: the one for the tape in the drive (or a blank tape for the first new one).
+    /// *One drive*: the selected drive's tape first (if it has room), then new tapes.
+    var plan: TapePlanner.Plan {
+        var available: [TapePlanner.Tape] = []
+        if let t = loadedTape { available.append(.init(name: t, free: usableFree(t, info: selectedDrive?.info))) }
+        return TapePlanner.plan(units: unitsToPlan.map { .init(id: $0.name, bytes: $0.bytes) }, tapes: available,
+                                newTapeCapacity: LTOGeneration.usable(settings.generation),
+                                newTapeName: { self.nextNewTapeName($0) })
+    }
+
+    /// *One drive*: the assignment that can be written now: the selected drive's tape (or a blank tape for the first new one).
     var writableNow: TapePlanner.Assignment? {
+        guard let d = selectedDrive, d.isIdle, !waitingJobs.contains(where: { $0.drives.contains(d.id) }) else { return nil }
         let p = plan
         if let t = loadedTape { return p.assignments.first { $0.tape == t } }
-        if driveStatus.hasPrefix("Blank") { return p.assignments.first { $0.isNew } }
+        if d.holds == .blank { return p.assignments.first { $0.isNew } }
         return nil
     }
 
-    // MARK: Session
+    var writeMode: TapeWriteMode {
+        get { TapeWriteMode(rawValue: settings.writeMode) ?? .single }
+        set { app.settings.tape.writeMode = newValue.rawValue }
+    }
 
-    func write() {
-        guard let a = writableNow, session == nil, let catalog = catalogueFor("Writing \(writableNow?.tape ?? "")") else { return }
-        let chosen = units.filter { a.units.contains($0.name) }
-        let s = TapeSession(driver: driver, catalog: catalog)
-        s.holdFullSpeed = settings.fullSpeed
-        session = s
-        busy = "Writing \(a.tape)"
-        sessionProgress = TapeSessionProgress(tape: a.tape, items: chosen.map { .init(name: $0.name, bytes: $0.bytes) },
-                                              alreadyUsed: tapes.first { $0.name == a.tape }?.used ?? 0)
-        sessionTicker?.invalidate()
-        sessionTicker = Timer.scheduledTimer(withTimeInterval: TapeSessionProgress.pointInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sessionProgress?.tick() }
-        }
-        let drive = settings.drive, gen = settings.generation
-        // TAPE has no project: COPY's checksums and the operator in the preferences.
-        var opts = app.settings.copyPreset.copyOptions(authors: app.author(for: .copy).map { [$0] } ?? [])
-        opts.incremental = true
-        say("Session: \(chosen.count) item\(chosen.count == 1 ? "" : "s") → \(a.tape)\(a.isNew ? " (new tape)" : "")")
-        let composition = fromComposition
-        let roots = settings.archiveRoots
-        Task.detached(priority: .userInitiated) {
-            let r = Result {
-                try s.write(units: chosen, to: a.tape, drive: drive, generation: gen, formatIfBlank: a.isNew, options: opts,
-                            allowedSourceRoots: roots) { e in
-                    DispatchQueue.main.async {
-                        switch e {
-                        case .status(let t): self.say(t)
-                        case .unit(let u, .progress(let p)):
-                            self.progress = p
-                            self.sessionProgress?.update(item: u, p)
-                        case .unit(let u, .fileFailed(_, let f)): self.say("\(u): \(f)", .error)
-                        case .unit(let u, .warning(let w)): self.say("\(u): \(w)", .warning)
-                        default: break
-                        }
-                    }
-                }
-            }
-            await MainActor.run { self.finished(r, assignment: a, composition: composition) }
+    /// Drives a new session may use: idle, checked, no job waiting for them (the selected one first).
+    var freeDrives: [DriveInfo] {
+        let reserved = Set(waitingJobs.flatMap(\.drives))
+        let list = orderedDrives.filter { $0.isIdle && $0.holds != .unknown && !reserved.contains($0.id) }
+        return list.filter { $0.id == settings.drive } + list.filter { $0.id != settings.drive }
+    }
+
+    /// The tape a drive gives the plan: the one in it, or a new one (blank in it, or to insert).
+    private func planTape(_ d: DriveInfo, newIndex: inout Int) -> TapePlanner.Tape? {
+        switch d.holds {
+        case .tape(let t): return .init(name: t, free: usableFree(t, info: d.info))
+        case .blank, .empty:
+            defer { newIndex += 1 }
+            return .init(name: nextNewTapeName(newIndex), free: LTOGeneration.usable(settings.generation), isNew: true)
+        case .unknown: return nil
         }
     }
 
-    private func finished(_ r: Result<TapeSession.Result, Error>, assignment a: TapePlanner.Assignment, composition: CockpitBridge.Composition?) {
-        session = nil
-        busy = nil
-        progress = nil
-        sessionTicker?.invalidate()
-        sessionTicker = nil
-        sessionProgress?.tick()
-        if let s = sessionProgress, !s.history.isEmpty { lastSession = s }
-        sessionProgress = nil
+    private func missing(_ d: DriveInfo, _ t: TapePlanner.Tape) -> [String] {
+        if t.isNew { return d.holds == .blank ? [] : ["Insert a blank tape in drive \(d.id) (\(t.name))"] }
+        return d.holds == .tape(t.name) ? [] : ["Insert \(t.name) in drive \(d.id)"]
+    }
+
+    /// What Start writes, in the mode chosen: one session per tape (*One drive*, *Spread*), or one
+    /// session on two tapes (*Duplicate*).
+    var writePlan: WritePlan {
+        let us = unitsToPlan.map { TapePlanner.Unit(id: $0.name, bytes: $0.bytes) }
+        guard !us.isEmpty else { return WritePlan() }
+        switch writeMode {
+        case .single:
+            let p = plan
+            let now = writableNow?.tape
+            let id = settings.drive
+            let sessions = p.assignments.map { a in
+                PlannedSession(mode: .single, drives: [id], tapes: [a.tape], isNew: [a.isNew], units: a.units, bytes: a.bytes,
+                               missing: a.tape == now ? [] : [a.isNew ? "Insert a blank tape in drive \(id) (\(a.tape))" : "Insert \(a.tape) in drive \(id)"])
+            }
+            var problem: String?
+            if let d = selectedDrive, !d.isIdle { problem = "Drive \(id) is busy: \(card(d).state.lowercased())" }
+            else if selectedDrive == nil { problem = "Check the drives first" }
+            return WritePlan(sessions: sessions, leftOver: p.tooBig, problem: problem)
+        case .spread:
+            let free = freeDrives
+            var k = 0
+            let pairs = free.compactMap { d in planTape(d, newIndex: &k).map { (d, $0) } }
+            guard pairs.count >= 2 else {
+                return WritePlan(leftOver: us.map(\.id), problem: "Spread needs two free drives (\(pairs.count) now): check the drives, or wait for a session to end.")
+            }
+            let p = TapePlanner.spread(units: us, tapes: pairs.map(\.1))
+            let sessions = zip(pairs, p.assignments).filter { !$0.1.units.isEmpty }.map { x, a in
+                PlannedSession(mode: .spread, drives: [x.0.id], tapes: [a.tape], isNew: [a.isNew], units: a.units, bytes: a.bytes, missing: missing(x.0, x.1))
+            }
+            return WritePlan(sessions: sessions, leftOver: p.tooBig)
+        case .duplicate:
+            let free = freeDrives
+            var k = 0
+            let pairs = Array(free.compactMap { d in planTape(d, newIndex: &k).map { (d, $0) } }.prefix(2))
+            guard pairs.count == 2 else {
+                return WritePlan(leftOver: us.map(\.id), problem: "Duplicate needs two free drives (\(pairs.count) now): check the drives, or wait for a session to end.")
+            }
+            let p = TapePlanner.duplicate(units: us, tapes: pairs.map(\.1))
+            guard let a = p.assignments.first, !a.units.isEmpty else { return WritePlan(leftOver: p.tooBig) }
+            return WritePlan(sessions: [PlannedSession(mode: .duplicate, drives: pairs.map(\.0.id), tapes: p.assignments.map(\.tape),
+                                                      isNew: p.assignments.map(\.isNew), units: a.units, bytes: a.bytes,
+                                                      missing: pairs.flatMap { missing($0.0, $0.1) })],
+                             leftOver: p.tooBig)
+        }
+    }
+
+    /// Why Start cannot be pressed now (nil: it can).
+    var startProblem: String? {
+        if catalog == nil { return catalogueProblem ?? "The tape catalogue is opening" }
+        if unitsToPlan.isEmpty { return units.isEmpty ? "Drop folders to archive on the left" : "Every film is in a session" }
+        if unitsToPlan.contains(where: { $0.bytes == 0 }) { return "Measuring the films…" }
+        let p = writePlan
+        if let why = p.problem { return why }
+        guard let first = p.sessions.first else { return "No film fits on a tape: split it into folders" }
+        if writeMode == .single, !p.sessions.contains(where: \.isReady) { return first.missing.first }
+        return nil
+    }
+
+    /// Start: the planned sessions. *One drive* writes the tape that is ready; *Spread* starts every
+    /// tape whose drive is ready and lets the others wait for their tape; *Duplicate* starts once
+    /// both tapes are in.
+    func start() {
+        guard startProblem == nil, catalogueFor("Writing") != nil else { return }
+        let p = writePlan
+        switch writeMode {
+        case .single: if let s = p.sessions.first(where: \.isReady) { launch(s) }
+        case .spread: for s in p.sessions { launch(s) }
+        case .duplicate: if let s = p.sessions.first { launch(s) }
+        }
+    }
+
+    /// The self-test's and the CLI-like entry: *One drive*, the selected drive's tape.
+    func write() {
+        guard let a = writableNow else { return }
+        launch(PlannedSession(mode: .single, drives: [settings.drive], tapes: [a.tape], isNew: [a.isNew], units: a.units, bytes: a.bytes, missing: []))
+    }
+
+    private func launch(_ s: PlannedSession) {
+        let items = units.filter { s.units.contains($0.name) }
+        let job = TapeJob(kind: s.mode == .duplicate ? .duplicate : .write, mode: s.mode, tapes: s.tapes, drives: s.drives, items: items,
+                          isNew: s.isNew, phase: s.isReady ? .preparing : .waiting(s.missing.joined(separator: " · ")),
+                          alreadyUsed: s.tapes.map { t in tapes.first { $0.name == t }?.used ?? 0 })
+        job.composition = fromComposition
+        jobs.insert(job, at: 0)
+        if s.isReady { run(job) }
+        else {
+            say("\(job.title): waiting — \(s.missing.joined(separator: "; "))", .warning)
+            ensureWaitTimer()
+        }
+    }
+
+    /// The log line's prefix: the drive(s) and tape(s).
+    func prefix(_ job: TapeJob) -> String {
+        job.kind == .restore ? "Restore from \(job.tapes.first ?? "")"
+            : zip(job.drives, job.tapes).map { "Drive \($0) · \($1)" }.joined(separator: " + ")
+    }
+
+    private func run(_ job: TapeJob) {
+        guard let catalog = catalogueFor("Writing \(job.title)") else { job.phase = .failed("The tape catalogue is not open"); return }
+        var taken: [String] = []
+        for d in job.drives {
+            do { try scheduler.take(d, for: job.id.uuidString); taken.append(d) } catch {
+                for t in taken { scheduler.giveBack(t, holds: driveStates[t]?.holds) }
+                job.phase = .failed("\(error)")
+                say("\(job.title): \(error)", .error)
+                return
+            }
+        }
+        let browse = job.drives.filter { if case .readOnly? = driveStates[$0]?.mount { return true }; return false }
+        for d in job.drives { driveStates[d]?.activity = .preparing }
+        job.phase = .preparing
+        let s = TapeSession(driver: driver, catalog: catalog)
+        s.holdFullSpeed = settings.fullSpeed
+        job.session = s
+        startTicker()
+        // TAPE has no project: COPY's checksums and the operator in the preferences.
+        var opts = app.settings.copyPreset.copyOptions(authors: app.author(for: .copy).map { [$0] } ?? [])
+        opts.incremental = true
+        let drv = driver, gen = settings.generation, roots = settings.archiveRoots
+        let items = job.items, tapes = job.tapes, drives = job.drives, isNew = job.isNew, duplicate = job.kind == .duplicate
+        say("\(prefix(job)): \(items.count) film\(items.count == 1 ? "" : "s")\(duplicate ? ", two copies" : "")\(isNew.contains(true) ? " (new tape\(isNew.filter { $0 }.count > 1 ? "s" : ""))" : "")")
+        Task.detached(priority: .userInitiated) {
+            // A tape this AlphaReplica mounted to browse is unmounted first: the session mounts it for writing.
+            for b in browse { try? drv.unmount(drive: b) }
+            if !browse.isEmpty { await MainActor.run { for b in browse { self.driveStates[b]?.mount = nil } } }
+            let handler: (TapeSession.Event) -> Void = { e in DispatchQueue.main.async { self.handle(e, job) } }
+            let r: Result<[TapeSession.Result], Error>
+            if duplicate {
+                let targets = tapes.indices.map { TapeSession.Target(tape: tapes[$0], drive: drives[$0], formatIfBlank: isNew[$0]) }
+                r = Result { try s.writeDuplicate(units: items, targets: targets, generation: gen, options: opts, allowedSourceRoots: roots, onEvent: handler).results }
+            } else {
+                r = Result { [try s.write(units: items, to: tapes[0], drive: drives[0], generation: gen, formatIfBlank: isNew[0], options: opts,
+                                          allowedSourceRoots: roots, onEvent: handler)] }
+            }
+            await MainActor.run { self.finished(job, r) }
+        }
+    }
+
+    private func handle(_ e: TapeSession.Event, _ job: TapeJob) {
+        switch e {
+        case .status(let t):
+            say("\(prefix(job)) · \(t)")
+            if t.hasPrefix("Writing the LTFS index") { job.phase = .indexing }
+            if t.hasPrefix("Unmounting") {
+                job.phase = .unmounting
+                for (i, d) in job.drives.enumerated() where t.contains(job.tapes[i]) { driveStates[d]?.activity = .unmounting }
+            }
+            if t.contains(" stopped: ") { say("\(prefix(job)) · \(t)", .error) }
+        case .unit(let u, .progress(let p)):
+            for i in job.tapes.indices {
+                var q = p
+                if job.kind == .duplicate { q.destinationBytes = [p.destinationBytes.count > i ? p.destinationBytes[i] : 0] }
+                job.progress[i].update(item: u, q)
+            }
+            job.currentFile = p.currentFile
+            job.filesDone = p.filesDone; job.filesTotal = p.totalFiles
+            let reading = p.phase == .verifying || p.phase == .healing
+            if reading { job.phase = .readingBack; if job.readBackStarted == nil { job.readBackStarted = Date() } }
+            else if p.phase == .copying { job.phase = .writing; if job.writeStarted == nil { job.writeStarted = Date() } }
+            for (i, d) in job.drives.enumerated() where driveStates[d]?.activity != .unmounting {
+                let rate = job.progress[i].rate
+                driveStates[d]?.activity = reading ? .verifying(bytesPerSecond: rate) : .writing(bytesPerSecond: rate)
+                driveStates[d]?.mount = .readWrite
+            }
+        case .unit(let u, .fileFailed(let dest, let f)):
+            say("\(prefix(job)) · \(u)\(job.kind == .duplicate && dest < job.tapes.count ? " on \(job.tapes[dest])" : ""): \(f)", .error)
+        case .unit(let u, .warning(let w)): say("\(prefix(job)) · \(u): \(w)", .warning)
+        default: break
+        }
+    }
+
+    private func finished(_ job: TapeJob, _ r: Result<[TapeSession.Result], Error>) {
+        job.session = nil
+        job.finished = Date()
+        for i in job.tapes.indices { job.progress[i].tick() }
+        for (i, d) in job.drives.enumerated() {
+            driveStates[d]?.activity = nil
+            driveStates[d]?.mount = nil
+            driveStates[d]?.info = nil   // its free space changed: the catalogue tells until the next look
+            if case .success = r {
+                driveStates[d]?.holds = .tape(job.tapes[i])
+                scheduler.giveBack(d, holds: .tape(job.tapes[i]))
+            } else {
+                driveStates[d]?.holds = .unknown
+                scheduler.giveBack(d)
+            }
+        }
         switch r {
         case .failure(let e):
-            say("\(a.tape): \(e)", .error)
-            reloadTapes()   // units sealed before the session stopped are in the catalogue
+            job.phase = .failed("\(e)")
+            say("\(prefix(job)): \(e)", .error)
+            reloadTapes()   // items sealed before the session stopped are in the catalogue
             export()        // and Cockpit reads them from the export
             Notifier.post(title: "Tape session stopped", body: "\(e)", failure: true, settings: app.settings.notifications)
-        case .success(let res):
-            for (u, why) in res.failedUnits { say("\(u) not archived: \(why)", .error) }
-            for w in res.warnings { say(w, .warning) }
-            if let why = res.stopped { say("Session stopped: \(why)", .error) }
-            say(res.isComplete ? "\(a.tape) sealed: \(res.sealedUnits.joined(separator: ", "))" : "\(a.tape): \(res.sealedUnits.count) of \(a.units.count) archived",
-                res.isComplete ? .info : .error)
-            units.removeAll { res.sealedUnits.contains($0.name) }
+        case .success(let results):
+            for (i, res) in results.enumerated() where i < job.tapes.count {
+                job.sealed[i] = res.sealedUnits
+                job.failed[i] = Dictionary(res.failedUnits.map { ($0.unit, $0.why) }, uniquingKeysWith: { a, _ in a })
+                for (u, why) in res.failedUnits { say("\(job.tapes[i]): \(u) not archived: \(why)", .error) }
+                for w in res.warnings { say(w, .warning) }
+                if let why = res.stopped { say("\(job.tapes[i]): session stopped: \(why)", .error) }
+            }
+            let all = job.sealedEverywhere
+            let n = job.items.count
+            if all.count == n {
+                job.phase = .sealed(Date())
+                say("\(prefix(job)) sealed: \(all.joined(separator: ", "))\(job.kind == .duplicate ? " (on both tapes)" : "")")
+            } else if all.isEmpty {
+                job.phase = .failed(job.kind == .duplicate ? "No film is sealed on both tapes" : "Nothing was archived")
+                say("\(prefix(job)): nothing archived", .error)
+            } else {
+                job.phase = .partial("\(all.count) of \(n) archived")
+                say("\(prefix(job)): \(all.count) of \(n) archived\(job.kind == .duplicate ? " on both tapes" : "")", .error)
+            }
+            // A film leaves the list once archived (a duplicate's: sealed on both tapes).
+            units.removeAll { all.contains($0.name) }
             reloadTapes()
             export()
-            writeLabel(a.tape)
-            loadedTape = a.tape
-            loadedTapeFree = nil   // read again with the drive; the catalogue knows the whole tape now
-            Notifier.post(title: res.isComplete ? "\(a.tape) written and verified" : "\(a.tape) needs attention",
-                          body: "\(res.sealedUnits.count) of \(a.units.count) items archived.", failure: !res.isComplete, settings: app.settings.notifications)
-            if let c = composition, units.isEmpty, let bridge = cockpit {
-                let report = CockpitBridge.Archived(tapes: [.init(tape: a.tape, items: res.sealedUnits)], failed: res.failedUnits.map(\.unit))
+            for (i, t) in job.tapes.enumerated() where !job.sealed[i].isEmpty { writeLabel(t) }
+            Notifier.post(title: all.count == n ? "\(job.title) written and verified" : "\(job.title) needs attention",
+                          body: "\(all.count) of \(n) items archived\(job.kind == .duplicate ? " on both tapes" : "").", failure: all.count != n,
+                          settings: app.settings.notifications)
+            if let c = job.composition, units.isEmpty, !jobs.contains(where: { $0 !== job && $0.phase.isActive && $0.composition?.id == c.id }),
+               let bridge = cockpit {
+                let report = CockpitBridge.Archived(tapes: job.tapes.indices.map { .init(tape: job.tapes[$0], items: job.sealed[$0]) },
+                                                    failed: job.items.map(\.name).filter { !all.contains($0) })
                 Task { do { try await bridge.reportArchived(c.id, report); say("Cockpit told: composition \(c.id) archived") }
                        catch { say("Could not report to Cockpit: \(error)", .warning) } }
                 fromComposition = nil
             }
         }
+        stopTickerIfIdle()
+        tryStartWaiting()
     }
 
-    func stop() { session?.cancel() }
+    /// Stop: every running session (the top bar).
+    func stop() { for j in jobs where j.phase.isActive { stop(j) } }
+
+    /// Stop one job: a waiting job is cancelled, a running session stops after the buffer in flight.
+    func stop(_ job: TapeJob) {
+        if job.phase.isWaiting {
+            job.phase = .stopped
+            job.finished = Date()
+            say("\(job.title): cancelled before it started")
+            return
+        }
+        job.session?.cancel()
+    }
+
+    /// The job running or waiting on a drive.
+    func job(on drive: String) -> TapeJob? { jobs.first { $0.phase.isActive && $0.drives.contains(drive) } }
+
+    func clearFinished() { jobs.removeAll { !$0.phase.isActive } }
+
+    private func startTicker() {
+        guard sessionTicker == nil else { return }
+        sessionTicker = Timer.scheduledTimer(withTimeInterval: TapeSessionProgress.pointInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for j in self.jobs where j.phase.isActive && !j.phase.isWaiting { for i in j.progress.indices { j.progress[i].tick() } }
+            }
+        }
+    }
+
+    private func stopTickerIfIdle() {
+        if !jobs.contains(where: { $0.phase.isActive && !$0.phase.isWaiting }) { sessionTicker?.invalidate(); sessionTicker = nil }
+    }
+
+    // MARK: Waiting for tapes
+
+    private func ensureWaitTimer() {
+        guard waitTimer == nil else { return }
+        // Simulated tapes arrive at once; real drives are looked at as the scheduler says (an empty
+        // drive every 15 s, one holding another tape every 5 minutes or when Check is pressed).
+        if isSimulated { scheduler.emptyEvery = 1; scheduler.otherTapeEvery = 2 }
+        waitTimer = Timer.scheduledTimer(withTimeInterval: isSimulated ? 1 : 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollWaiting() }
+        }
+    }
+
+    private func pollWaiting() {
+        guard !waitingJobs.isEmpty else { waitTimer?.invalidate(); waitTimer = nil; return }
+        tryStartWaiting()
+        guard !driveStates.values.contains(where: { $0.activity == .checking }) else { return }
+        let look = scheduler.drivesToLook().filter { driveStates[$0].map { $0.isIdle && $0.mount == nil } ?? false }
+        if !look.isEmpty { checkDrives(look) }
+    }
+
+    /// Jobs whose tapes are now where they need to be start. A named tape is used in whichever idle
+    /// drive holds it; a new tape is the blank one in the drive proposed for it.
+    func tryStartWaiting() {
+        for job in jobs.reversed() where job.phase.isWaiting {
+            func ready(_ id: String, _ i: Int) -> Bool {
+                guard let d = driveStates[id], d.isIdle else { return false }
+                return job.isNew.count > i && job.isNew[i] ? d.holds == .blank : d.holds == .tape(job.tapes[i])
+            }
+            func holding(_ tape: String) -> String? {
+                let busy = Set(jobs.filter { $0 !== job && $0.phase.isActive }.flatMap(\.drives))
+                return orderedDrives.first { $0.isIdle && $0.tape == tape && !busy.contains($0.id) }?.id
+            }
+            switch job.kind {
+            case .restore:
+                if let d = holding(job.tapes[0]) { job.drives = [d]; runRestore(job) }
+            case .write:
+                if !job.isNew[0], let d = holding(job.tapes[0]) { job.drives = [d] }
+                if ready(job.drives[0], 0) { run(job) }
+            case .duplicate:
+                if job.drives.indices.allSatisfy({ ready(job.drives[$0], $0) }) { run(job) }
+            }
+        }
+    }
 
     func writeLabel(_ tape: String) {
         guard let catalog, let t = try? catalog.tape(tape) else { return }
@@ -546,35 +1047,98 @@ final class TapeModel: ObservableObject {
         } catch { say("Could not write the label: \(error)", .warning) }
     }
 
+    /// Label: the case insert of the tape (PDF), opened to print.
+    func printLabel(_ tape: String) {
+        writeLabel(tape)
+        if let l = lastLabel, l.lastPathComponent == "\(TapeName.safeFileName(tape)).pdf" { NSWorkspace.shared.open(l) }
+        else { say("\(tape): no label yet (the catalogue has nothing on it).", .warning) }
+    }
+
     // MARK: Restore
 
+    /// Restores the selected files (one tape at a time) into `destination`: from the idle drive that
+    /// holds the tape, else once it is inserted (the job waits). Read-only mount; the files are proved
+    /// against the catalogue; then the tape is ejected (Paul's decision 4: after a restore, never after
+    /// a write).
     func restoreSelected(to destination: URL) {
-        guard let catalog = catalogueFor("Restore") else { return }
+        guard catalogueFor("Restore") != nil else { return }
         let rows = results.filter { selected.contains("\($0.tape)\u{1}\($0.path)") }
         let byTape = Dictionary(grouping: rows, by: \.tape)
         guard byTape.count == 1, let (tape, files) = byTape.first else {
             say(byTape.isEmpty ? "Select files to restore." : "Select files from one tape at a time (\(byTape.keys.sorted().joined(separator: ", "))).", .warning)
             return
         }
-        guard loadedTape == tape else { say("Insert \(tape), then press Restore again.", .warning); return }
-        let d = driver, drive = settings.drive
-        busy = "Restoring from \(tape)"
+        let total = files.reduce(UInt64(0)) { $0 + $1.size }
+        let job = TapeJob(kind: .restore, mode: .single, tapes: [tape], drives: [],
+                          items: [TapeSession.Unit(name: "restore", source: destination, pathOnTape: "", bytes: total)], isNew: [false],
+                          phase: .waiting("Insert \(tape) in a free drive"))
+        job.restoreFiles = files
+        job.destination = destination
+        jobs.insert(job, at: 0)
+        tryStartWaiting()
+        if job.phase.isWaiting {
+            say("Restore of \(files.count) file\(files.count == 1 ? "" : "s"): insert \(tape) in a free drive.", .warning)
+            ensureWaitTimer()
+        }
+    }
+
+    private func runRestore(_ job: TapeJob) {
+        guard let d = job.drives.first, let tape = job.tapes.first, let destination = job.destination,
+              let catalog = catalogueFor("Restore from \(job.tapes.first ?? "")") else { return }
+        do { try scheduler.take(d, for: job.id.uuidString) } catch { say("\(error)", .error); return }
+        let browse: Bool = { if case .readOnly? = driveStates[d]?.mount { return true }; return false }()
+        driveStates[d]?.activity = .restoring
+        job.phase = .restoring
+        startTicker()
+        let drv = driver, paths = job.restoreFiles.map(\.path)
+        say("Drive \(d) · \(tape): restoring \(paths.count) file\(paths.count == 1 ? "" : "s") to \(destination.path)")
         Task.detached(priority: .userInitiated) {
-            let r = Result { try TapeRestore.restore(paths: files.map(\.path), tape: tape, drive: drive, driver: d, catalog: catalog, destination: destination) }
-            await MainActor.run {
-                self.busy = nil
-                switch r {
-                case .success(let res):
-                    if res.isVerified { self.say("Restored \(res.copy.fileCount) files from \(tape) to \(destination.path), verified against the catalogue") }
-                    else {
-                        self.say("Restore from \(tape) is NOT verified", .error)
-                        for m in res.catalogMismatches.prefix(10) { self.say("✗ \(m) differs from what was archived", .error) }
-                    }
-                    for w in res.warnings { self.say(w, .warning) }
-                case .failure(let e): self.say("Restore failed: \(e)", .error)
+            if browse { try? drv.unmount(drive: d); await MainActor.run { self.driveStates[d]?.mount = nil } }
+            let r = Result {
+                try TapeRestore.restore(paths: paths, tape: tape, drive: d, driver: drv, catalog: catalog, destination: destination) { e in
+                    if case .progress(let p) = e { DispatchQueue.main.async { job.progress[0].update(item: "restore", p); job.currentFile = p.currentFile } }
                 }
             }
+            // The tape comes out once the restore is over (identified again first).
+            await MainActor.run { job.phase = .ejecting; self.driveStates[d]?.activity = .ejecting }
+            let ejected = Result { try drv.eject(drive: d, tape: tape) }
+            await MainActor.run { self.restored(job, drive: d, r, ejected: ejected) }
         }
+    }
+
+    private func restored(_ job: TapeJob, drive d: String, _ r: Result<TapeRestore.Result, Error>, ejected: Result<Void, Error>) {
+        let tape = job.tapes[0]
+        job.finished = Date()
+        driveStates[d]?.activity = nil
+        switch r {
+        case .success(let res):
+            if res.isVerified {
+                job.phase = .sealed(Date())
+                job.summary = "\(res.copy.fileCount) files restored to \(job.destination?.path ?? "") and verified against the catalogue"
+                say("Restored \(res.copy.fileCount) files from \(tape) to \(job.destination?.path ?? ""), verified against the catalogue")
+            } else {
+                job.phase = .failed("Not verified")
+                say("Restore from \(tape) is NOT verified", .error)
+                for m in res.catalogMismatches.prefix(10) { say("✗ \(m) differs from what was archived", .error) }
+            }
+            for w in res.warnings { say(w, .warning) }
+        case .failure(let e):
+            job.phase = .failed("\(e)")
+            say("Restore failed: \(e)", .error)
+        }
+        switch ejected {
+        case .success:
+            driveStates[d]?.holds = .empty
+            driveStates[d]?.info = nil
+            scheduler.giveBack(d, holds: .empty)
+            say("Drive \(d) · \(tape) ejected")
+        case .failure(let e):
+            driveStates[d]?.holds = .unknown
+            scheduler.giveBack(d)
+            say("Drive \(d): \(tape) was not ejected after the restore (\(e)); take it out by hand.", .warning)
+        }
+        stopTickerIfIdle()
+        tryStartWaiting()
     }
 
     // MARK: Cockpit

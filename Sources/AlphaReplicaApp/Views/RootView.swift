@@ -13,7 +13,9 @@ enum Workspace: String, CaseIterable {
 struct RootView: View {
     @EnvironmentObject var model: OffloadModel
     @State private var workspace: Workspace
-    init(workspace: Workspace = .offload) { _workspace = State(initialValue: workspace) }
+    /// Snapshots: TAPE's left and right tabs.
+    private let tapeTabs: (Int, Int)
+    init(workspace: Workspace = .offload, tapeTabs: (Int, Int) = (0, 0)) { _workspace = State(initialValue: workspace); self.tapeTabs = tapeTabs }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -22,13 +24,13 @@ struct RootView: View {
                 switch workspace {
                 case .offload: TransferWorkspace(mode: .offload)
                 case .copy: TransferWorkspace(mode: .copy)
-                case .tape: TapeWorkspace()
+                case .tape: TapeWorkspace(leftTab: tapeTabs.0, rightTab: tapeTabs.1)
                 case .history: HistoryView()
                 case .automation: AutomationView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            StatusBar()
+            if workspace == .tape { TapeStatusBar() } else { StatusBar() }
         }
         .background(Theme.b1)
         .foregroundStyle(Theme.t1)
@@ -96,6 +98,7 @@ struct TopBar: View {
                 ProjectMenu()
                 ShootDayButton()
             }
+            if workspace == .tape { TapeChips() }
             if let mode = workspace.mode {
                 let p = model.settings.preset(for: mode)
                 Chip(text: p.algorithms.map(\.name).joined(separator: " · "))
@@ -116,8 +119,13 @@ struct TopBar: View {
                 }
             }
             Spacer(minLength: 8)
+            if workspace == .tape {
+                TapeStatusStrip()
+                TapeStartStop()
+            } else {
             StatusStrip(destinations: workspace == .offload ? model.settings.destinations(for: .offload) : model.settings.destinations)
-            if model.isRunning {
+            }
+            if model.isRunning && workspace != .tape {
                 Button("Stop") { model.stop() }.buttonStyle(ConsoleButtonStyle())
             }
             if let mode = workspace.mode {

@@ -249,7 +249,15 @@ struct TapeSettingsView: View {
                 Text("Simulated library").tag("simulated")
             }
             .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 12)
-            row("Device") { TextField("0", text: $app.settings.tape.drive).textFieldStyle(.roundedBorder) }
+            row("First drive") { TextField("0", text: $app.settings.tape.drive).textFieldStyle(.roundedBorder) }
+                .help("The drive One drive writes with, and the one proposed first in Spread and Duplicate (TAPE › Drives: click a card)")
+            if tape.isSimulated {
+                row("Drives") {
+                    Stepper("\(app.settings.tape.simulatedDrives) simulated drive\(app.settings.tape.simulatedDrives == 1 ? "" : "s")",
+                            value: Binding(get: { app.settings.tape.simulatedDrives }, set: { app.settings.tape.simulatedDrives = $0; tape.driverChanged() }), in: 1...4)
+                }
+                .disabled(tape.busy != nil)
+            }
             Toggle("Keep the Mac at full speed while writing", isOn: $app.settings.tape.fullSpeed)
                 .font(Theme.ui(11.5)).padding(.horizontal, 12).padding(.top, 6)
                 .disabled(!FullSpeedHold.isSupported)
@@ -326,6 +334,8 @@ struct TapeSettingsView: View {
             }
             Text("Reads Canister's Catalogs and Media Hash Lists, so tapes Canister wrote can be searched here. Sizes and hashes AlphaReplica recorded are kept; a tape AlphaReplica formatted since is skipped. Also: replica catalog import-canister.")
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
+            SectionLabel(title: "Maintenance", note: "drives, firmware, macFUSE, LTFS")
+            TapeMaintenanceView()
         }
     }
 

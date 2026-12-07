@@ -23,6 +23,8 @@ enum Snapshot {
 
     /// `--writing`: the TAPE snapshot shows a session part-way through.
     static var writing = false
+    /// `--left 1` (with --tape): FIND & RESTORE on the left.
+    static var tapeLeft = 0
 
     static func run(to url: URL, workspace: Workspace, size: CGSize, pane: Int? = nil) {
         Notifier.offline = true
@@ -32,7 +34,7 @@ enum Snapshot {
         let model = demoModel()
         if let pane, let mode = workspace.mode { model.paneTab[mode] = pane }
         let tape = demoTape(model)
-        let host = NSHostingView(rootView: RootView(workspace: workspace).environmentObject(model).environmentObject(tape)
+        let host = NSHostingView(rootView: RootView(workspace: workspace, tapeTabs: (tapeLeft, pane ?? 0)).environmentObject(model).environmentObject(tape)
             .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
         host.frame = CGRect(origin: .zero, size: size)
         let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -156,7 +158,7 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
-    /// Two LTO-8 drives, a tape in drive 1 (blank, or an LTFS tape with --erase): the drive pane and the Format sheet.
+    /// Two LTO-8 drives, a tape in drive 1 (blank, or an LTFS tape with --erase): the drives pane and the Format sheet.
     static func renderTapeDrive(to url: URL, erase: Bool) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
@@ -166,27 +168,76 @@ enum Snapshot {
         m.settings.tape.driver = "ltfs"
         m.settings.tape.drive = "1"
         let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
-        t.drives = [TapeDrive(id: "0", model: "QUANTUM ULTRIUM-HH8", serial: "10WT000001"), TapeDrive(id: "1", model: "QUANTUM ULTRIUM-HH8", serial: "10WT000002")]
-        t.loadedTape = erase ? "ARCLTO8_117" : nil
-        t.tapeInDrive = true
-        t.driveStatus = erase ? "ARCLTO8_117 in drive 1" : "Blank tape in drive 1"
-        t.preflight = [PreflightCheck(title: "LTFS 2.4.8.2", state: .ok, detail: "/usr/local/canister/bin/ltfs (installed by Canister)"),
+        t.setDriveList([TapeDrive(id: "0", model: "LTO-8 HH", serial: "10WT000001"), TapeDrive(id: "1", model: "LTO-8 HH", serial: "10WT000002")])
+        t.driveStates["0"]?.holds = .empty
+        t.driveStates["1"]?.holds = erase ? .tape("ARCLTO8_117") : .blank
+        t.preflight = [PreflightCheck(title: "LTFS 2.4.9.1", state: .ok, detail: "shipped with AlphaReplica"),
                        PreflightCheck(title: "macFUSE 5.5.0", state: .ok, detail: "installed")]
         let view = HStack(alignment: .top, spacing: 0) {
-            DrivePane().frame(width: 320, height: 520)
-            FormatTapeSheet().background(Theme.b1)
+            DrivesPane(tab: 0).frame(width: 350, height: 560)
+            FormatTapeSheet(drive: "1").background(Theme.b1)
         }
         .environmentObject(m).environmentObject(t)
-        let host = NSHostingView(rootView: view)
-        host.frame = CGRect(x: 0, y: 0, width: 760, height: 520)
+        render(view, size: CGSize(width: 790, height: 560), to: url)
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
+    /// `--snapshot-tape-states out.png`: one drive card per state (free, not mounted, mounted
+    /// read-only, writing, asked by Cockpit, held by another program, unmounting, blank).
+    static func renderTapeStates(to url: URL) {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        Notifier.offline = true
+        let m = demoModel()
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-states-\(UUID().uuidString)", isDirectory: true)
+        m.settings.tape.driver = "ltfs"
+        m.settings.tape.drive = "none"   // no card drawn as the selected one
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
+        seedCatalogue(t)
+        let states: [(String, (inout DriveInfo) -> Void)] = [
+            ("Free", { $0.holds = .empty }),
+            ("Not mounted", { $0.holds = .tape("ARCLTO8_117"); $0.seen = Date() }),
+            ("Mounted read-only", { $0.holds = .tape("ARCLTO8_116"); $0.mount = .readOnly(URL(fileURLWithPath: "/Volumes/ARCLTO8_116")) }),
+            ("Writing", { $0.holds = .tape("ARCLTO8_118"); $0.mount = .readWrite; $0.activity = .writing(bytesPerSecond: 258e6) }),
+            ("Asked by Cockpit", { $0.holds = .empty; $0.activity = .waitingForTape("ARCLTO8_115") }),
+            ("Held by another program", { $0.holds = .unknown; $0.heldBy = DriveHolder(owner: "Canister", tape: "ARCLTO8_114", mountPoint: nil, isAlphaReplica: false) }),
+            ("Unmounting", { $0.holds = .tape("ARCLTO8_117"); $0.mount = .readWrite; $0.activity = .unmounting }),
+            ("Blank", { $0.holds = .blank }),
+        ]
+        t.setDriveList(states.indices.map { TapeDrive(id: "\($0)", model: "LTO-8 HH", serial: String(format: "10WT%06d", $0 + 1)) })
+        for (i, s) in states.enumerated() { s.1(&t.driveStates["\(i)"]!) }
+        let grid = VStack(alignment: .leading, spacing: 0) {
+            ForEach(0..<2) { row in
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<4) { col in
+                        let i = row * 4 + col
+                        VStack(alignment: .leading, spacing: 0) {
+                            SectionLabel(title: states[i].0, note: "drive \(i)")
+                            DriveCardView(d: t.driveStates["\(i)"]!, format: {})
+                        }
+                        .frame(width: 350)
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 8)
+        .background(Theme.b2)
+        .environmentObject(m).environmentObject(t)
+        render(grid, size: CGSize(width: 1400, height: 440), to: url)
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
+    static func render<V: View>(_ view: V, size: CGSize, to url: URL) {
+        let host = NSHostingView(rootView: view.preferredColorScheme(.dark).foregroundStyle(Theme.t1))
+        host.frame = CGRect(origin: .zero, size: size)
         let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
-        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
         host.layoutSubtreeIfNeeded()
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
-        try? FileManager.default.removeItem(at: tmp)
+        print(url.path)
     }
 
     /// RAW tools as they are on this Mac (what is installed, strays in the Plugins folder).
@@ -341,70 +392,135 @@ enum Snapshot {
         return m
     }
 
-    /// A simulated library with one written tape and a Canister-style imported one, and a session planned.
+    /// `--tape-demo spread|duplicate|restore` (with --tape): two drives at work; without it, two idle
+    /// drives and a plan (`--writing`: drive 0 part-way through a session).
+    static var tapeDemo: String?
+
+    static func seedCatalogue(_ t: TapeModel) {
+        guard let c = t.catalog else { return }
+        let TB: UInt64 = 1_000_000_000_000
+        for (name, used, origin) in [("ARCLTO8_115", 11 * TB + TB / 3, "canister"), ("ARCLTO8_116", 11 * TB + TB / 10, "canister"),
+                                     ("ARCLTO8_117", 2_600_000_000_000, "replica"), ("ARCLTO7_029(ltfs)", 5_900_000_000_000, "canister")] {
+            try? c.upsertTape(name, generation: TapeName.generation(name), capacity: TapeName.generation(name).flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: origin)
+            try? c.addFiles([TapeCatalog.FileRow(tape: name, path: "Film/MASTER/reel1.mov", size: used, modified: Date(), xxh64: "00ab12cd34ef5678", xxh128: nil)])
+        }
+        try? c.setLocation("ARCLTO8_115", "Vault A3")
+        t.reloadTapes()
+    }
+
+    /// A session `seconds` in: every item written at about `rate` MB/s (a dip at each new file, the
+    /// first seconds spent mounting), the tape rewound, then read back.
+    static func demoProgress(tape: String, items: [TapeSessionProgress.Item], alreadyUsed: UInt64, rate: Double, seconds: Double) -> TapeSessionProgress {
+        let t0 = Date().addingTimeInterval(-seconds)
+        var s = TapeSessionProgress(tape: tape, items: items, alreadyUsed: alreadyUsed, startedAt: t0)
+        func p(_ phase: CopyPhase, _ total: UInt64, _ n: UInt64, file: String) -> CopyProgress {
+            CopyProgress(phase: phase, currentFile: file, totalBytes: total, totalFiles: 40, sourceBytesRead: phase == .copying ? n : 0,
+                         destinationBytes: [n], filesDone: 0)
+        }
+        var clock = 0.0
+        s.tick(at: t0)
+        func run(_ item: TapeSessionProgress.Item, _ phase: CopyPhase, base: Double) -> Bool {
+            var done: UInt64 = 0
+            while done < item.bytes {
+                clock += 2
+                if clock > seconds { return false }
+                let wobble = sin(clock / 37) * 4 + sin(clock / 11) * 2
+                let dip = Int(clock) % 150 < 2 ? 0.35 : 1
+                done = min(item.bytes, done + UInt64((base + wobble) * 1e6 * 2 * dip))
+                s.update(item: item.name, p(phase, item.bytes, done, file: "\(item.name)/MASTER/reel\(Int(clock) / 150 % 9 + 1).mov"),
+                         at: t0.addingTimeInterval(clock))
+            }
+            s.update(item: item.name, p(.done, item.bytes, item.bytes, file: ""), at: t0.addingTimeInterval(clock))
+            return true
+        }
+        func idle(_ n: Double) { let end = clock + n; while clock < end && clock < seconds { clock += 2; s.tick(at: t0.addingTimeInterval(clock)) } }
+        idle(16)                                     // mounting, finding the end of data
+        for it in items where !run(it, .copying, base: rate) { return s }
+        idle(40)                                     // rewinding to the first item
+        for it in items {
+            s.update(item: it.name, p(.copying, it.bytes, 0, file: ""), at: t0.addingTimeInterval(clock))
+            if !run(it, .verifying, base: rate + 10) { return s }
+        }
+        return s
+    }
+
+    static func demoJob(_ t: TapeModel, kind: TapeJob.Kind, mode: TapeWriteMode, tapes: [String], drives: [String], units: [TapeSession.Unit],
+                        isNew: [Bool], rates: [Double], seconds: Double) -> TapeJob {
+        let used = tapes.map { n in t.tapes.first { $0.name == n }?.used ?? 0 }
+        let job = TapeJob(kind: kind, mode: mode, tapes: tapes, drives: drives, items: units, isNew: isNew, phase: .writing, alreadyUsed: used)
+        job.progress = tapes.indices.map { i in
+            demoProgress(tape: tapes[i], items: units.map { .init(name: $0.name, bytes: $0.bytes) }, alreadyUsed: used[i], rate: rates[i], seconds: seconds)
+        }
+        let p = job.progress[0]
+        job.phase = p.isReadingBack ? .readingBack : .writing
+        job.writeStarted = p.startedAt.addingTimeInterval(16)
+        job.currentFile = p.currentFile
+        job.filesTotal = 40 * units.count
+        job.filesDone = Int(Double(job.filesTotal) * p.fraction * 2) % max(job.filesTotal, 1)
+        for i in tapes.indices { job.sealed[i] = units.map(\.name).filter { job.progress[i].finished.contains($0) } }
+        for (i, d) in drives.enumerated() {
+            t.driveStates[d]?.holds = .tape(tapes[i])
+            t.driveStates[d]?.mount = .readWrite
+            let r = job.progress[i].rate ?? rates[i] * 1e6
+            t.driveStates[d]?.activity = job.progress[i].isReadingBack ? .verifying(bytesPerSecond: r) : .writing(bytesPerSecond: r)
+        }
+        t.jobs.append(job)
+        return job
+    }
+
+    /// A library of two LTO-8 drives, the catalogue with written and Canister-imported tapes, Cockpit's
+    /// composition, and (`tapeDemo`) sessions at work.
     static func demoTape(_ m: OffloadModel) -> TapeModel {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo", isDirectory: true)
-        m.settings.tape.driver = "simulated"
-        m.settings.tape.simulatedLibrary = tmp.appendingPathComponent("library").path
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-\(UUID().uuidString)", isDirectory: true)
+        m.settings.tape.driver = "ltfs"     // never started: the drive states are set below
         m.settings.tape.newTapePrefix = "ARCLTO8_"
         m.settings.tape.padDigits = 3
         m.settings.tape.cockpitURL = "https://cockpit.example.org"
+        m.settings.tape.writeMode = tapeDemo == "duplicate" || tapeDemo == "restore" ? "duplicate" : tapeDemo == "spread" ? "spread" : "single"
         let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
-        if let c = t.catalog {
-            let TB: UInt64 = 1_000_000_000_000
-            for (name, used, origin) in [("ARCLTO8_115", 11 * TB + TB / 3, "canister"), ("ARCLTO8_116", 11 * TB + TB / 10, "canister"),
-                                         ("ARCLTO8_117", 2_600_000_000_000, "replica"), ("ARCLTO7_029(ltfs)", 5_900_000_000_000, "canister")] {
-                try? c.upsertTape(name, generation: TapeName.generation(name), capacity: TapeName.generation(name).flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: origin)
-                try? c.addFiles([TapeCatalog.FileRow(tape: name, path: "Film/MASTER/reel1.mov", size: used, modified: Date(), xxh64: "00ab12cd34ef5678", xxh128: nil)])
-            }
-            try? c.setLocation("ARCLTO8_115", "Vault A3")
-        }
-        t.reloadTapes()
-        t.loadedTape = "ARCLTO8_117"
-        t.driveStatus = "ARCLTO8_117 in drive 0"
-        t.preflight = [PreflightCheck(title: "Simulated library", state: .ok, detail: "~/Library/Application Support/AlphaReplica/SimulatedTapes")]
-        t.units = [TapeSession.Unit(name: "Projet Exemple", source: URL(fileURLWithPath: "/Volumes/RAID_A/PEX"), pathOnTape: "ProjetExemple", bytes: 6_800_000_000_000),
-                   TapeSession.Unit(name: "Second Projet", source: URL(fileURLWithPath: "/Volumes/NAS_A/SECOND"), pathOnTape: "SecondProjet", bytes: 2_100_000_000_000),
-                   TapeSession.Unit(name: "Court métrage", source: URL(fileURLWithPath: "/Volumes/NAS_A/COURT"), pathOnTape: "CourtMetrage", bytes: 1_500_000_000_000)]
+        seedCatalogue(t)
+        t.setDriveList([TapeDrive(id: "0", model: "LTO-8 HH", serial: "10WT000001"), TapeDrive(id: "1", model: "LTO-8 HH", serial: "10WT000002")])
+        t.driveStates["0"]?.holds = .tape("ARCLTO8_117")
+        t.driveStates["0"]?.seen = Date()
+        t.driveStates["1"]?.holds = .blank
+        t.driveStates["1"]?.seen = Date()
+        t.preflight = [PreflightCheck(title: "LTFS 2.4.9.1", state: .ok, detail: "shipped with AlphaReplica")]
+        let TB: UInt64 = 1_000_000_000_000, GB: UInt64 = 1_000_000_000
+        let films = [TapeSession.Unit(name: "Projet Exemple", source: URL(fileURLWithPath: "/Volumes/RAID_A/PEX"), pathOnTape: "ProjetExemple", bytes: 2 * TB + 400 * GB),
+                     TapeSession.Unit(name: "Second Projet", source: URL(fileURLWithPath: "/Volumes/NAS_A/SECOND"), pathOnTape: "SecondProjet", bytes: 450 * GB),
+                     TapeSession.Unit(name: "Court métrage", source: URL(fileURLWithPath: "/Volumes/NAS_A/COURT"), pathOnTape: "CourtMetrage", bytes: 300 * GB)]
+        t.units = films
         t.compositions = [CockpitBridge.Composition(id: "41", name: "Composition #41", author: "Alex", created: Date(), generation: 8, tape: nil,
-                                                    items: [.init(name: "Projet Exemple", path: "/Volumes/RAID_A/PEX", bytes: 6_800_000_000_000, pathOnTape: nil)])]
+                                                    items: [.init(name: "Projet Exemple", path: "/Volumes/RAID_A/PEX", bytes: films[0].bytes, pathOnTape: nil)])]
         t.say("Canister: 3 tapes, 4 files, 3 hash lists")
-        t.say("Composition “Composition #41” by Alex: 1 items, 6.80 TB")
-        if writing, let a = t.writableNow {
-            // A session an hour in: both items written at about 195 MB/s (a dip at each new file, the
-            // first seconds spent mounting), the tape rewound, the first item being read back.
-            let names = t.units.filter { a.units.contains($0.name) }.map(\.name)
-            let sizes: [UInt64] = [300_000_000_000, 250_000_000_000]
-            let items = zip(names.isEmpty ? ["Film A", "Film B"] : names + ["Film B"], sizes).map { TapeSessionProgress.Item(name: $0, bytes: $1) }
-            let t0 = Date().addingTimeInterval(-3720)
-            var s = TapeSessionProgress(tape: a.tape, items: items, alreadyUsed: t.tapes.first { $0.name == a.tape }?.used ?? 0, startedAt: t0)
-            func p(_ phase: CopyPhase, _ total: UInt64, _ n: UInt64, file: String) -> CopyProgress {
-                CopyProgress(phase: phase, currentFile: file, totalBytes: total, totalFiles: 40, sourceBytesRead: phase == .copying ? n : 0,
-                             destinationBytes: [n], filesDone: 0)
+        t.say("Composition “Composition #41” by Alex: 1 items, 2.40 TB")
+        switch tapeDemo {
+        case "spread":
+            let a = demoJob(t, kind: .write, mode: .spread, tapes: ["ARCLTO8_117"], drives: ["0"], units: [films[0]], isNew: [false], rates: [252], seconds: 2900)
+            let b = demoJob(t, kind: .write, mode: .spread, tapes: ["ARCLTO8_118"], drives: ["1"], units: [films[1], films[2]], isNew: [true], rates: [247], seconds: 2900)
+            t.say("\(t.prefix(a)): 1 film")
+            t.say("\(t.prefix(b)): 2 films (new tape)")
+            t.say("Drive 1 · ARCLTO8_118 · Formatted (serial 4F1A2B), mounted read-write")
+        case "duplicate", "restore":
+            t.units = [films[1], films[2]]
+            let d = demoJob(t, kind: .duplicate, mode: .duplicate, tapes: ["ARCLTO8_118", "ARCLTO8_119"], drives: ["0", "1"], units: [films[1], films[2]],
+                            isNew: [true, true], rates: [255, 249], seconds: 3400)
+            t.say("\(t.prefix(d)): 2 films, two copies (new tapes)")
+            if tapeDemo == "restore" {
+                let r = TapeJob(kind: .restore, mode: .single, tapes: ["ARCLTO8_115"], drives: [],
+                                items: [TapeSession.Unit(name: "restore", source: URL(fileURLWithPath: "/Volumes/RAID_A/RESTORE"), pathOnTape: "", bytes: 180 * GB)],
+                                isNew: [false], phase: .waiting("Insert ARCLTO8_115 in a free drive"))
+                r.restoreFiles = (1...12).map { TapeCatalog.FileRow(tape: "ARCLTO8_115", path: "Film/MASTER/reel\($0).mov", size: 15 * GB, modified: Date(), xxh64: nil, xxh128: nil) }
+                r.destination = URL(fileURLWithPath: "/Volumes/RAID_A/RESTORE")
+                r.requestedBy = "Cockpit · Alex"
+                t.jobs.insert(r, at: 0)
+                t.say("Cockpit asks for a restore from ARCLTO8_115: insert it in a free drive.", .warning)
             }
-            var clock = 0.0
-            s.tick(at: t0)
-            func run(_ item: TapeSessionProgress.Item, _ phase: CopyPhase, base: Double, until limit: Double? = nil) {
-                var done: UInt64 = 0
-                while done < item.bytes {
-                    clock += 2
-                    if let limit, clock > limit { return }
-                    let wobble = sin(clock / 37) * 4 + sin(clock / 11) * 2
-                    let dip = Int(clock) % 150 < 2 ? 0.35 : 1
-                    done = min(item.bytes, done + UInt64((base + wobble) * 1e6 * 2 * dip))
-                    s.update(item: item.name, p(phase, item.bytes, done, file: "\(item.name)/MASTER/reel\(Int(clock) / 150 % 9 + 1).mov"),
-                             at: t0.addingTimeInterval(clock))
-                }
-                s.update(item: item.name, p(.done, item.bytes, item.bytes, file: ""), at: t0.addingTimeInterval(clock))
+        default:
+            if writing {
+                _ = demoJob(t, kind: .write, mode: .single, tapes: ["ARCLTO8_117"], drives: ["0"], units: [films[1], films[2]], isNew: [false], rates: [195], seconds: 3720)
+                t.units = [films[0], films[1], films[2]]
             }
-            func idle(_ seconds: Double) { let end = clock + seconds; while clock < end { clock += 2; s.tick(at: t0.addingTimeInterval(clock)) } }
-            idle(16)                                     // mounting, finding the end of data
-            for it in items { run(it, .copying, base: 195) }
-            idle(40)                                     // rewinding to the first item
-            s.update(item: items[0].name, p(.copying, items[0].bytes, 0, file: ""), at: t0.addingTimeInterval(clock))
-            run(items[0], .verifying, base: 205, until: 3720)
-            t.sessionProgress = s
-            t.busy = "Writing \(a.tape)"
         }
         return t
     }

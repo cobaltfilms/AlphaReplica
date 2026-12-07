@@ -477,9 +477,12 @@ enum SelfTest {
         t.selected = Set(t.results.map { "\($0.tape)\u{1}\($0.path)" })
         let back = tmp.appendingPathComponent("RESTORED")
         t.restoreSelected(to: back)
-        wait(m, seconds: 30) { t.busy == nil && t.log.last.map { $0.text.contains("Restored") || $0.level == .error } == true }
+        wait(m, seconds: 30) { t.busy == nil && t.jobs.allSatisfy { !$0.phase.isActive } }
         ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("ProjetExemple/MASTER/reel1.mov").path)
-                   && t.log.last?.text.contains("verified against the catalogue") == true, "restore from tape verified against the catalogue") && ok
+                   && t.log.contains { $0.text.hasPrefix("Restored") && $0.text.contains("verified against the catalogue") },
+                   "restore from tape verified against the catalogue") && ok
+        ok = check(t.driveStates["0"]?.holds == .empty && (t.driver as? FolderTapeDriver)?.slot("0") == .empty,
+                   "the tape is ejected after the restore (never after a write)") && ok
 
         // The export says when each tape was formatted: the blank tape the session formatted, a tape
         // formatted from the pane, and one erased under another name (whose entries and .jsonl go).
@@ -516,7 +519,106 @@ enum SelfTest {
                    && ((try? JSONSerialization.jsonObject(with: Data(contentsOf: export.appendingPathComponent("erased.json")))) as? [[String: Any]])?
                         .contains { $0["name"] as? String == "ARCLTO8_002" && $0["renamed"] as? String == "ARCLTO8_003" } == true,
                    "an erased tape leaves the catalogue and the export (erased.json names it); the others stay") && ok
+        ok = twoDrives(t, m, tmp: tmp, check: check) && ok
         if !ok { for l in t.log { print("   log: \(l.text)") } }
+        return ok
+    }
+
+    /// Two simulated drives: Spread (one session per drive, at the same time), Duplicate (every film
+    /// on two tapes), Mount / Unmount / Eject and their refusals, a restore waiting for its tape.
+    static func twoDrives(_ t: TapeModel, _ m: OffloadModel, tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        guard let lib = t.driver as? FolderTapeDriver else { return check(false, "the simulated library has two drives") }
+        ok = check(t.drives.count == 2, "the simulated library has two drives") && ok
+        func film(_ name: String, files: Int) -> URL {
+            let u = tmp.appendingPathComponent("RAID/\(name)")
+            try? FileManager.default.createDirectory(at: u.appendingPathComponent("MASTER"), withIntermediateDirectories: true)
+            for i in 0..<files { try? Data(repeating: UInt8(i + 7), count: 300_000).write(to: u.appendingPathComponent("MASTER/clip\(i).mov")) }
+            return u
+        }
+        func settle() { wait(m, seconds: 15) { t.isIdle && t.driveStates.values.allSatisfy { $0.holds != .unknown } } }
+        func both(_ condition: () -> Bool) -> Bool { var seen = false; wait(m, seconds: 60) { seen = seen || condition(); return t.jobs.allSatisfy { !$0.phase.isActive } }; return seen }
+
+        // Spread: a blank tape in each drive, two films, one per drive, written at the same time.
+        lib.load(nil, in: "0"); lib.load(nil, in: "1")
+        t.checkAllDrives(); settle()
+        t.addUnit(film("Spread A", files: 4)); t.addUnit(film("Spread B", files: 3))
+        wait(m, seconds: 10) { t.units.count == 2 && t.units.allSatisfy { $0.bytes > 0 } }
+        t.writeMode = .spread
+        let spread = t.writePlan
+        ok = check(spread.sessions.count == 2 && Set(spread.sessions.flatMap(\.drives)) == ["0", "1"] && spread.sessions.allSatisfy { $0.units.count == 1 && $0.isReady }
+                   && spread.sessions.map(\.tapes[0]).sorted() == ["ARCLTO8_004", "ARCLTO8_005"],
+                   "Spread plans one whole film per drive on two new tapes with consecutive names") && ok
+        for d in ["0", "1"] { lib.simulate(drive: d, bytesPerSecond: 1_500_000) }
+        t.start()
+        let together = both { t.jobs.filter { $0.phase.isActive && !$0.phase.isWaiting }.count == 2 }
+        for d in ["0", "1"] { lib.simulate(drive: d) }
+        let a = t.tapes.first { $0.name == "ARCLTO8_004" }, b = t.tapes.first { $0.name == "ARCLTO8_005" }
+        ok = check(together && a != nil && b != nil && (a!.fileCount + b!.fileCount) == 7 && t.units.isEmpty
+                   && t.jobs.prefix(2).allSatisfy { if case .sealed = $0.phase { return true }; return false },
+                   "Spread: both sessions ran at the same time, each sealed its tape, both catalogued") && ok
+        ok = check(t.driveStates.values.allSatisfy { $0.tape != nil } && lib.slot("0") != .empty && lib.slot("1") != .empty,
+                   "no tape is ejected after a write") && ok
+
+        // Duplicate: one film on two new tapes at once; archived only when sealed on both.
+        lib.load(nil, in: "0"); lib.load(nil, in: "1")
+        t.checkAllDrives(); settle()
+        t.addUnit(film("Twice", files: 3))
+        wait(m, seconds: 10) { t.units.first?.bytes ?? 0 > 0 }
+        t.writeMode = .duplicate
+        let dup = t.writePlan.sessions.first
+        ok = check(dup?.tapes == ["ARCLTO8_006", "ARCLTO8_007"] && dup?.drives.sorted() == ["0", "1"] && dup?.isReady == true,
+                   "Duplicate plans the film on two new tapes with consecutive names, one per drive") && ok
+        t.start()
+        wait(m, seconds: 60) { t.jobs.allSatisfy { !$0.phase.isActive } }
+        let one = (try? t.catalog?.files(onTape: "ARCLTO8_006")) ?? [], two = (try? t.catalog?.files(onTape: "ARCLTO8_007")) ?? []
+        ok = check(one.count == 3 && two.count == 3 && Set(one.map { "\($0.path)\($0.xxh64 ?? "")" }) == Set(two.map { "\($0.path)\($0.xxh64 ?? "")" })
+                   && t.units.isEmpty && t.jobs.first?.kind == .duplicate && t.jobs.first?.sealedEverywhere == ["Twice"]
+                   && t.log.contains { $0.text.contains("(on both tapes)") },
+                   "Duplicate: sealed on both tapes, the same hashes catalogued for each") && ok
+
+        // Mount (read-only), Eject refused while mounted, Unmount, then Eject.
+        t.mountReadOnly("0")
+        wait(m, seconds: 10) { t.driveStates["0"]?.mount != nil || t.driveStates["0"]?.activity == nil && t.log.last?.level == .error }
+        let mounted: Bool = { if case .readOnly? = t.driveStates["0"]?.mount { return true }; return false }()
+        let card = t.driveStates["0"].map { t.card($0) }
+        var refused = false
+        do { try lib.eject(drive: "0", tape: nil) } catch { refused = true }
+        t.eject("0")
+        ok = check(mounted && card?.kind == .mountedReadOnly && card?.eject.enabled == false && card?.finder.enabled == true && refused && lib.slot("0") != .empty,
+                   "Mount is read-only; a mounted tape is never ejected (the card and the driver refuse)") && ok
+        t.unmountDrive("0")
+        wait(m, seconds: 10) { t.driveStates["0"]?.mount == nil && t.driveStates["0"]?.activity == nil }
+        t.eject("0")
+        wait(m, seconds: 10) { t.driveStates["0"]?.holds == .empty }
+        ok = check(t.driveStates["0"]?.holds == .empty && lib.slot("0") == .empty && t.log.contains { $0.text.hasSuffix("ejected") },
+                   "Unmount, then Eject: the drive is empty") && ok
+
+        // A drive another program holds: nothing is done to it.
+        lib.holdByOtherProgram("1", owner: "Canister", tape: "OTHER_01")
+        t.checkAllDrives()
+        wait(m, seconds: 10) { t.driveStates["1"]?.heldBy != nil }
+        let held = t.driveStates["1"].map { t.card($0) }
+        var heldRefused = false
+        do { try lib.eject(drive: "1", tape: nil) } catch { heldRefused = true }
+        ok = check(held?.kind == .held && held?.eject.enabled == false && held?.mount.enabled == false && held?.format.enabled == false && heldRefused,
+                   "a drive another program holds is left alone (no mount, eject or format)") && ok
+        lib.holdByOtherProgram("1", owner: nil)
+        t.checkAllDrives(); settle()
+
+        // A restore from a tape that is not in a drive waits for it, starts once it is in, ejects it after.
+        t.writeMode = .single
+        t.query = "clip1"
+        t.search()
+        t.selected = Set(t.results.filter { $0.tape == "ARCLTO8_006" }.map { "\($0.tape)\u{1}\($0.path)" })
+        let back = tmp.appendingPathComponent("RESTORED2")
+        t.restoreSelected(to: back)
+        let waited = t.jobs.first.map { $0.kind == .restore && $0.phase.isWaiting } ?? false
+        t.loadSimulated("ARCLTO8_006", in: "0")
+        wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
+        ok = check(waited && FileManager.default.fileExists(atPath: back.appendingPathComponent("Twice/MASTER/clip1.mov").path)
+                   && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true && lib.slot("0") == .empty,
+                   "a restore waits for its tape, runs once it is inserted, then ejects it") && ok
         return ok
     }
 
