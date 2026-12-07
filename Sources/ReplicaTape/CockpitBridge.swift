@@ -43,6 +43,52 @@ public struct CockpitBridge: Sendable {
         public var tapes: [TapeUnits]
         public var failed: [String]
         public init(tapes: [TapeUnits], failed: [String]) { self.tapes = tapes; self.failed = failed }
+
+        /// One finished job of a composition, as the report needs it.
+        public struct JobOutcome: Equatable, Sendable {
+            public var tapes: [String]
+            /// Per tape (same order), the composition's items sealed there.
+            public var sealed: [[String]]
+            /// The composition's items the job was to write (a hand-dropped folder beside them is not).
+            public var items: [String]
+            /// A duplicate: an item counts as archived only when sealed on every tape of the job.
+            public var duplicate: Bool
+            public init(tapes: [String], sealed: [[String]], items: [String], duplicate: Bool) {
+                self.tapes = tapes; self.sealed = sealed; self.items = items; self.duplicate = duplicate
+            }
+            /// The items this job archived.
+            public var archived: Set<String> {
+                guard let first = sealed.first else { return [] }
+                if duplicate { return Set(first.filter { u in sealed.allSatisfy { $0.contains(u) } && sealed.count == tapes.count }) }
+                return Set(sealed.joined())
+            }
+        }
+
+        /// The report of a composition (`items`, in its order) once nothing more of it can happen:
+        /// nil while a job of it is still running or waiting (`active`), or while an item no job has
+        /// tried yet may still be started (`pending`). A composition written in Spread is two jobs,
+        /// one in One drive mode may be several: the report gathers what each sealed, per tape (a
+        /// tape written by two jobs listed once). `failed`: the items archived by no job (sealed
+        /// nowhere; for a duplicate, not sealed on both of its tapes).
+        public static func report(items: [String], finished: [JobOutcome], active: Int, pending: Set<String>) -> Archived? {
+            guard active == 0, pending.isEmpty, !finished.isEmpty else { return nil }
+            let wanted = Set(items)
+            var order: [String] = []
+            var perTape: [String: Set<String>] = [:]
+            for j in finished {
+                for (i, t) in j.tapes.enumerated() {
+                    let here = Set(i < j.sealed.count ? j.sealed[i] : []).intersection(wanted)
+                    if perTape[t] == nil { order.append(t); perTape[t] = [] }
+                    perTape[t]!.formUnion(here)
+                }
+            }
+            let archived = finished.reduce(into: Set<String>()) { $0.formUnion($1.archived) }
+            return Archived(tapes: order.compactMap { t in
+                                let on = items.filter { perTape[t]!.contains($0) }
+                                return on.isEmpty ? nil : TapeUnits(tape: t, items: on)
+                            },
+                            failed: items.filter { !archived.contains($0) })
+        }
     }
 
     public var baseURL: URL

@@ -619,6 +619,23 @@ enum SelfTest {
         ok = check(waited && FileManager.default.fileExists(atPath: back.appendingPathComponent("Twice/MASTER/clip1.mov").path)
                    && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true && lib.slot("0") == .empty,
                    "a restore waits for its tape, runs once it is inserted, then ejects it") && ok
+
+        // A restore from a tape mounted to browse: the mount is handed over (unmounted under the
+        // restore's own claim), the files restored from one ejecting mount, the drive found empty.
+        t.mountReadOnly("1")
+        wait(m, seconds: 10) { t.driveStates["1"]?.mount != nil }
+        let browsing: Bool = { if case .readOnly? = t.driveStates["1"]?.mount { return true }; return false }()
+        t.query = "clip2"
+        t.search()
+        t.selected = Set(t.results.filter { $0.tape == "ARCLTO8_007" }.map { "\($0.tape)\u{1}\($0.path)" })
+        let back3 = tmp.appendingPathComponent("RESTORED3")
+        t.restoreSelected(to: back3)
+        wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
+        ok = check(browsing && FileManager.default.fileExists(atPath: back3.appendingPathComponent("Twice/MASTER/clip2.mov").path)
+                   && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true
+                   && lib.slot("1") == .empty && t.driveStates["1"]?.holds == .empty && t.driveStates["1"]?.mount == nil
+                   && !t.log.contains { $0.text.contains("runs another job") },
+                   "a restore from a tape mounted to browse takes the mount over, restores, ejects") && ok
         return ok
     }
 

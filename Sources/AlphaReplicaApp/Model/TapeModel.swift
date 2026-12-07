@@ -45,7 +45,22 @@ final class TapeModel: ObservableObject {
     @Published var selected: Set<String> = []          // "tape\u{1}path"
     @Published var units: [TapeSession.Unit] = []
     @Published var compositions: [CockpitBridge.Composition] = []
+    /// The composition the list was planned from (cleared once it is reported to Cockpit).
     @Published var fromComposition: CockpitBridge.Composition?
+    /// Per composition used: its items, and what each of its finished jobs sealed, until it is
+    /// reported (version 1, docs/bridge.md § 12: once, when nothing more of it can happen).
+    private var compositionTracks: [String: CompositionTrack] = [:]
+    private struct CompositionTrack {
+        var composition: CockpitBridge.Composition
+        /// Its items as planned (`unitKey`): a folder dropped by hand beside them is not one.
+        var keys: Set<String>
+        var outcomes: [CockpitBridge.Archived.JobOutcome] = []
+        var reported = false
+    }
+    /// An item's identity in a composition: where it is read from and where it lands on the tape.
+    static func unitKey(_ u: TapeSession.Unit) -> String { u.source.standardizedFileURL.path + "\u{1}" + u.pathOnTape }
+    /// Names of tapes the catalogue records as erased (under another name): never proposed again.
+    private var erasedNames: [String] = []
     @Published var preflight: [PreflightCheck] = []
     /// The drives LTFS listed the last time it could (it lists none while a drive is held: the list is
     /// kept, and a held drive another program uses is added from the process list).
@@ -216,7 +231,10 @@ final class TapeModel: ObservableObject {
 
     // MARK: Catalogue
 
-    func reloadTapes() { tapes = (try? catalog?.tapes()) ?? [] }
+    func reloadTapes() {
+        tapes = (try? catalog?.tapes()) ?? []
+        erasedNames = ((try? catalog?.erasedTapes()) ?? []).map(\.name)
+    }
 
     func search() {
         results = (try? catalog?.search(query, limit: 1000)) ?? []
@@ -346,7 +364,9 @@ final class TapeModel: ObservableObject {
     /// (a session, a mount, a look) is left alone.
     func checkDrives(_ ids: [String]?, list: Bool = false) {
         let d = driver, sim = isSimulated
-        let inUse = Set(driveStates.values.filter { !$0.isIdle || $0.mount != nil }.map(\.id))
+        // In use by this AlphaReplica (an activity, a mount). A drive another program held at the last
+        // look is not: who holds it is asked again (without opening it), and it is read once let go.
+        let inUse = Set(driveStates.values.filter { $0.activity != nil || $0.mount != nil }.map(\.id))
         let known = Set(driveStates.keys).union(ids ?? [])
         let targets = (ids ?? orderedDrives.map(\.id)).filter { !inUse.contains($0) }
         for id in targets { driveStates[id, default: DriveInfo(id: id)].activity = .checking }
@@ -503,26 +523,54 @@ final class TapeModel: ObservableObject {
         driveStates[id]?.activity = .ejecting
         let what = d.tape ?? "the blank tape"
         say("Drive \(id) · ejecting \(what)")
-        let drv = driver
+        let drv = driver, identified = recentlyIdentified(d)
         Task.detached(priority: .userInitiated) {
-            let r = Result { try drv.eject(drive: id, tape: d.tape) }
+            // The drive is looked at right after: « ejected » only when it answers empty.
+            let r = Result { try TapeEject.ejectAndLook(driver: drv, drive: id, tape: d.tape, identified: identified) }
             await MainActor.run { self.ejected(id, what: what, r) }
         }
     }
 
-    private func ejected(_ id: String, what: String, _ r: Result<Void, Error>) {
+    /// The drive's tape was named by a look a moment ago (two minutes, the age docs/bridge.md § 7
+    /// asks of a planner's view too): an eject need not mount it once more to read its name.
+    func recentlyIdentified(_ d: DriveInfo, now: Date = Date()) -> Bool {
+        d.tape != nil && d.mount == nil && (d.seen.map { now.timeIntervalSince($0) < 120 } ?? false)
+    }
+
+    private func ejected(_ id: String, what: String, _ r: Result<TapeEject.Outcome, Error>) {
         driveStates[id]?.activity = nil
         switch r {
-        case .success:
-            driveStates[id]?.holds = .empty
-            driveStates[id]?.info = nil
-            scheduler.giveBack(id, holds: .empty)
-            say("Drive \(id) · \(what) ejected")
+        case .success(let outcome):
+            sawAfterEject(id, outcome)
+            say("Drive \(id) · " + outcome.words(drive: id, tape: what).dropFirst("drive \(id): ".count), outcome == .ejected ? .info : .error)
             tryStartWaiting()
         case .failure(let e):
+            // Refused, or failed half-way: what the drive holds is not known; it is looked at again.
             scheduler.giveBack(id)
             driveStates[id]?.holds = .unknown
+            driveStates[id]?.info = nil
             say("Drive \(id): \(what) was not ejected: \(e)", .error)
+        }
+    }
+
+    /// What the look after an eject found, for the card and the scheduler.
+    private func sawAfterEject(_ id: String, _ outcome: TapeEject.Outcome) {
+        driveStates[id]?.info = nil
+        switch outcome {
+        case .ejected:
+            driveStates[id]?.holds = .empty
+            driveStates[id]?.problem = nil
+            driveStates[id]?.seen = Date()
+            scheduler.giveBack(id, holds: .empty)
+        case .stillIn(let t):
+            let holds: TapeDriveScheduler.Holds = t.map { .tape($0) } ?? .blank
+            driveStates[id]?.holds = holds
+            driveStates[id]?.seen = Date()
+            scheduler.giveBack(id, holds: holds)
+        case .unknown(let why):
+            driveStates[id]?.holds = .unknown
+            driveStates[id]?.problem = why
+            scheduler.giveBack(id)
         }
     }
 
@@ -645,6 +693,11 @@ final class TapeModel: ObservableObject {
         }
         fromComposition = c
         units = planned
+        var track = compositionTracks[c.id] ?? CompositionTrack(composition: c, keys: [])
+        track.composition = c
+        track.keys = Set(planned.map(Self.unitKey))
+        track.reported = false
+        compositionTracks[c.id] = track
         say("Composition “\(c.name)”\(c.author.map { " by \($0)" } ?? ""): \(c.items.count) items, \(ByteCount.format(c.bytes))")
         for u in planned { say("  \(u.source.path) → tape:/\(u.pathOnTape)") }
     }
@@ -652,7 +705,8 @@ final class TapeModel: ObservableObject {
     /// The next new tape name: after every number the catalogue, the drives and the jobs know.
     func nextNewTapeName(_ n: Int) -> String {
         let prefix = settings.newTapePrefix
-        let names = tapes.map(\.name) + driveStates.values.compactMap(\.tape) + jobs.filter { $0.kind != .restore }.flatMap(\.tapes)
+        // Erased names too: the export's erased.json still names them, and a planner may know them.
+        let names = tapes.map(\.name) + erasedNames + driveStates.values.compactMap(\.tape) + jobs.filter { $0.kind != .restore }.flatMap(\.tapes)
         let used = names.compactMap { t -> Int? in t.hasPrefix(prefix) ? Int(t.dropFirst(prefix.count).prefix { $0.isNumber }) : nil }
         let next = (used.max() ?? 0) + 1 + n
         let digits = max(settings.padDigits, 1)
@@ -804,7 +858,10 @@ final class TapeModel: ObservableObject {
         let job = TapeJob(kind: s.mode == .duplicate ? .duplicate : .write, mode: s.mode, tapes: s.tapes, drives: s.drives, items: items,
                           isNew: s.isNew, phase: s.isReady ? .preparing : .waiting(s.missing.joined(separator: " · ")),
                           alreadyUsed: s.tapes.map { t in tapes.first { $0.name == t }?.used ?? 0 })
-        job.composition = fromComposition
+        // Only a job that writes items of the composition reports to it (not one of folders dropped by hand).
+        if let c = fromComposition, let keys = compositionTracks[c.id]?.keys, items.contains(where: { keys.contains(Self.unitKey($0)) }) {
+            job.composition = c
+        }
         jobs.insert(job, at: 0)
         if s.isReady { run(job) }
         else {
@@ -821,16 +878,19 @@ final class TapeModel: ObservableObject {
 
     private func run(_ job: TapeJob) {
         guard let catalog = catalogueFor("Writing \(job.title)") else { job.phase = .failed("The tape catalogue is not open"); return }
+        // A drive this AlphaReplica mounted read-only to browse is handed over to the job (below:
+        // unmounted under the job's own claim).
+        let browse = job.drives.filter { if case .readOnly? = driveStates[$0]?.mount { return true }; return false }
         var taken: [String] = []
         for d in job.drives {
-            do { try scheduler.take(d, for: job.id.uuidString); taken.append(d) } catch {
+            do { try scheduler.take(d, for: job.id.uuidString, handingOver: browse.contains(d) ? ["mount"] : []); taken.append(d) } catch {
                 for t in taken { scheduler.giveBack(t, holds: driveStates[t]?.holds) }
                 job.phase = .failed("\(error)")
+                job.finished = Date()
                 say("\(job.title): \(error)", .error)
                 return
             }
         }
-        let browse = job.drives.filter { if case .readOnly? = driveStates[$0]?.mount { return true }; return false }
         for d in job.drives { driveStates[d]?.activity = .preparing }
         job.phase = .preparing
         let s = TapeSession(driver: driver, catalog: catalog)
@@ -844,8 +904,16 @@ final class TapeModel: ObservableObject {
         let items = job.items, tapes = job.tapes, drives = job.drives, isNew = job.isNew, duplicate = job.kind == .duplicate
         say("\(prefix(job)): \(items.count) film\(items.count == 1 ? "" : "s")\(duplicate ? ", two copies" : "")\(isNew.contains(true) ? " (new tape\(isNew.filter { $0 }.count > 1 ? "s" : ""))" : "")")
         Task.detached(priority: .userInitiated) {
-            // A tape this AlphaReplica mounted to browse is unmounted first: the session mounts it for writing.
-            for b in browse { try? drv.unmount(drive: b) }
+            // A tape this AlphaReplica mounted to browse is unmounted first, under a claim the job keeps
+            // until it is over: the session mounts it for writing, and nothing takes the drive between.
+            var handed: [String] = []
+            defer { for b in handed { drv.release(drive: b) } }
+            do { for b in browse { try drv.takeOverBrowseMount(drive: b); handed.append(b) } }
+            catch {
+                let e = error
+                await MainActor.run { self.finished(job, .failure(TapeError("The tape mounted to browse could not be unmounted for the session: \(e)"))) }
+                return
+            }
             if !browse.isEmpty { await MainActor.run { for b in browse { self.driveStates[b]?.mount = nil } } }
             let handler: (TapeSession.Event) -> Void = { e in DispatchQueue.main.async { self.handle(e, job) } }
             let r: Result<[TapeSession.Result], Error>
@@ -901,7 +969,9 @@ final class TapeModel: ObservableObject {
             driveStates[d]?.activity = nil
             driveStates[d]?.mount = nil
             driveStates[d]?.info = nil   // its free space changed: the catalogue tells until the next look
-            if case .success = r {
+            // The drive holds the job's tape only when its session ended with that tape identified and
+            // cleanly unmounted; a tape that left, or one still mounted, is looked at again.
+            if case .success(let results) = r, i < results.count, results[i].stopped == nil, results[i].unresolved.isEmpty {
                 driveStates[d]?.holds = .tape(job.tapes[i])
                 scheduler.giveBack(d, holds: .tape(job.tapes[i]))
             } else {
@@ -944,15 +1014,8 @@ final class TapeModel: ObservableObject {
             Notifier.post(title: all.count == n ? "\(job.title) written and verified" : "\(job.title) needs attention",
                           body: "\(all.count) of \(n) items archived\(job.kind == .duplicate ? " on both tapes" : "").", failure: all.count != n,
                           settings: app.settings.notifications)
-            if let c = job.composition, units.isEmpty, !jobs.contains(where: { $0 !== job && $0.phase.isActive && $0.composition?.id == c.id }),
-               let bridge = cockpit {
-                let report = CockpitBridge.Archived(tapes: job.tapes.indices.map { .init(tape: job.tapes[$0], items: job.sealed[$0]) },
-                                                    failed: job.items.map(\.name).filter { !all.contains($0) })
-                Task { do { try await bridge.reportArchived(c.id, report); say("Cockpit told: composition \(c.id) archived") }
-                       catch { say("Could not report to Cockpit: \(error)", .warning) } }
-                fromComposition = nil
-            }
         }
+        if let c = job.composition { compositionJobEnded(job, c) }
         stopTickerIfIdle()
         tryStartWaiting()
     }
@@ -966,6 +1029,7 @@ final class TapeModel: ObservableObject {
             job.phase = .stopped
             job.finished = Date()
             say("\(job.title): cancelled before it started")
+            if let c = job.composition { reportCompositionIfDone(c.id) }
             return
         }
         job.session?.cancel()
@@ -1085,28 +1149,43 @@ final class TapeModel: ObservableObject {
     private func runRestore(_ job: TapeJob) {
         guard let d = job.drives.first, let tape = job.tapes.first, let destination = job.destination,
               let catalog = catalogueFor("Restore from \(job.tapes.first ?? "")") else { return }
-        do { try scheduler.take(d, for: job.id.uuidString) } catch { say("\(error)", .error); return }
         let browse: Bool = { if case .readOnly? = driveStates[d]?.mount { return true }; return false }()
+        do { try scheduler.take(d, for: job.id.uuidString, handingOver: browse ? ["mount"] : []) } catch {
+            // Said once, not at every poll while the job waits.
+            if job.lastProblem != "\(error)" { job.lastProblem = "\(error)"; say("\(job.title): \(error)", .error) }
+            return
+        }
+        job.lastProblem = nil
+        // Named by the look that found it a moment ago, or mounted by this AlphaReplica to browse.
+        let identified = browse || driveStates[d].map { recentlyIdentified($0) && $0.tape == tape } == true
         driveStates[d]?.activity = .restoring
         job.phase = .restoring
         startTicker()
         let drv = driver, paths = job.restoreFiles.map(\.path)
         say("Drive \(d) · \(tape): restoring \(paths.count) file\(paths.count == 1 ? "" : "s") to \(destination.path)")
         Task.detached(priority: .userInitiated) {
-            if browse { try? drv.unmount(drive: d); await MainActor.run { self.driveStates[d]?.mount = nil } }
-            let r = Result {
-                try TapeRestore.restore(paths: paths, tape: tape, drive: d, driver: drv, catalog: catalog, destination: destination) { e in
-                    if case .progress(let p) = e { DispatchQueue.main.async { job.progress[0].update(item: "restore", p); job.currentFile = p.currentFile } }
+            var handed = false
+            defer { if handed { drv.release(drive: d) } }
+            let r: Result<TapeRestore.Result, Error>
+            do {
+                if browse { try drv.takeOverBrowseMount(drive: d); handed = true; await MainActor.run { self.driveStates[d]?.mount = nil } }
+                // One read-only mount, with LTFS's eject option: the tape comes out at its unmount
+                // (not a mount of its own afterwards).
+                r = Result {
+                    try TapeRestore.restore(paths: paths, tape: tape, drive: d, driver: drv, catalog: catalog, destination: destination,
+                                            eject: true, identified: identified) { e in
+                        if case .progress(let p) = e { DispatchQueue.main.async { job.progress[0].update(item: "restore", p); job.currentFile = p.currentFile } }
+                    }
                 }
-            }
-            // The tape comes out once the restore is over (identified again first).
+            } catch { r = .failure(error) }
+            // Whether the tape came out: the drive is looked at (an empty drive answers without a mount).
             await MainActor.run { job.phase = .ejecting; self.driveStates[d]?.activity = .ejecting }
-            let ejected = Result { try drv.eject(drive: d, tape: tape) }
-            await MainActor.run { self.restored(job, drive: d, r, ejected: ejected) }
+            let outcome = TapeEject.look(driver: drv, drive: d)
+            await MainActor.run { self.restored(job, drive: d, r, ejected: outcome) }
         }
     }
 
-    private func restored(_ job: TapeJob, drive d: String, _ r: Result<TapeRestore.Result, Error>, ejected: Result<Void, Error>) {
+    private func restored(_ job: TapeJob, drive d: String, _ r: Result<TapeRestore.Result, Error>, ejected: TapeEject.Outcome) {
         let tape = job.tapes[0]
         job.finished = Date()
         driveStates[d]?.activity = nil
@@ -1126,22 +1205,48 @@ final class TapeModel: ObservableObject {
             job.phase = .failed("\(e)")
             say("Restore failed: \(e)", .error)
         }
+        sawAfterEject(d, ejected)
         switch ejected {
-        case .success:
-            driveStates[d]?.holds = .empty
-            driveStates[d]?.info = nil
-            scheduler.giveBack(d, holds: .empty)
-            say("Drive \(d) · \(tape) ejected")
-        case .failure(let e):
-            driveStates[d]?.holds = .unknown
-            scheduler.giveBack(d)
-            say("Drive \(d): \(tape) was not ejected after the restore (\(e)); take it out by hand.", .warning)
+        case .ejected: say("Drive \(d) · \(tape) ejected")
+        case .stillIn, .unknown: say("Drive \(d): " + ejected.words(drive: d, tape: tape).dropFirst("drive \(d): ".count) + "; take it out by hand.", .warning)
         }
         stopTickerIfIdle()
         tryStartWaiting()
     }
 
-    // MARK: Cockpit
+    // MARK: Cockpit (version 1)
+
+    /// A job of composition `c` is over: what it sealed is kept, and the composition is reported
+    /// once nothing more of it can happen.
+    private func compositionJobEnded(_ job: TapeJob, _ c: CockpitBridge.Composition) {
+        guard var track = compositionTracks[c.id] else { return }
+        let mine = job.items.filter { track.keys.contains(Self.unitKey($0)) }.map(\.name)
+        track.outcomes.append(.init(tapes: job.tapes, sealed: job.sealed.map { $0.filter(mine.contains) }, items: mine,
+                                    duplicate: job.kind == .duplicate))
+        compositionTracks[c.id] = track
+        reportCompositionIfDone(c.id)
+    }
+
+    /// Reports a composition to Cockpit (docs/bridge.md § 12) once no job of it is running or waiting
+    /// and every item still listed has been tried: per tape, what all its jobs sealed there; `failed`,
+    /// what none archived. Once: `fromComposition` is then cleared, if it is still that composition.
+    func reportCompositionIfDone(_ id: String) {
+        guard var track = compositionTracks[id], !track.reported else { return }
+        let active = jobs.filter { $0.phase.isActive && $0.composition?.id == id }.count
+        let names = track.composition.items.map(\.name)
+        let tried = Set(track.outcomes.flatMap(\.items))
+        let listed = Set(units.filter { track.keys.contains(Self.unitKey($0)) }.map(\.name))
+        let pending = Set(names).subtracting(tried).intersection(listed)
+        guard let report = CockpitBridge.Archived.report(items: names, finished: track.outcomes, active: active, pending: pending),
+              let bridge = cockpit else { return }
+        track.reported = true
+        compositionTracks[id] = track
+        if fromComposition?.id == id { fromComposition = nil }
+        Task {
+            do { try await bridge.reportArchived(id, report); say("Cockpit told: composition \(id) archived (\(report.tapes.map(\.tape).joined(separator: ", "))\(report.failed.isEmpty ? "" : "; \(report.failed.count) not archived"))") }
+            catch { say("Could not report to Cockpit: \(error)", .warning) }
+        }
+    }
 
     /// The bridge, when a Cockpit address is set and acceptable: https, or http to this Mac only.
     var cockpit: CockpitBridge? {

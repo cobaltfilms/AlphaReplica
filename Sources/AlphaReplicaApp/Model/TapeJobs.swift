@@ -107,6 +107,8 @@ final class TapeJob: ObservableObject, Identifiable {
     @Published var writeStarted: Date?
     @Published var readBackStarted: Date?
     var session: TapeSession?
+    /// The last problem said in the log while the job waits (a refusal at each poll is said once).
+    var lastProblem: String?
     // A restore.
     var restoreFiles: [TapeCatalog.FileRow] = []
     var destination: URL?
