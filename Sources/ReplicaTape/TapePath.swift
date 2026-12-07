@@ -23,8 +23,16 @@ public enum TapePath {
             if c.isEmpty { throw Refusal("The tape path “\(shown)” has an empty folder name.") }
             if c == "." || c == ".." { throw Refusal("The tape path “\(shown)” uses “\(c)”; only plain folder names are allowed.") }
         }
+        // AlphaReplica keeps the tape's own index at AlphaReplica/<TAPE>.jsonl: an item is never put
+        // there itself (a folder below it is fine).
+        if path.compare(reserved, options: [.caseInsensitive]) == .orderedSame {
+            throw Refusal("The tape path “\(shown)” is AlphaReplica's own folder on the tape; choose another name.")
+        }
         return path
     }
+
+    /// The tape folder AlphaReplica writes the tape's own index into.
+    public static let reserved = "AlphaReplica"
 
     /// The unit's folder on the tape mounted at `root`. Refuses anything that would land outside the tape.
     public static func destination(for path: String, root: URL) throws -> URL {
@@ -36,9 +44,15 @@ public enum TapePath {
         let dest = URL(fileURLWithPath: base, isDirectory: true).appendingPathComponent(rel, isDirectory: true)
         guard inside(dest.path, base) else { throw Refusal("The tape path “\(printable(path))” leads outside the tape.") }
         // A folder already on the tape may be a symbolic link: what exists of the path must resolve inside the tape too.
+        // A link that leads nowhere (yet) counts as existing: it is checked, not walked past.
+        func exists(_ u: URL) -> Bool { var st = stat(); return lstat(u.path, &st) == 0 }
         var existing = dest
-        while !FileManager.default.fileExists(atPath: existing.path) && existing.path != base {
+        while !exists(existing) && existing.path != base {
             existing = existing.deletingLastPathComponent()
+        }
+        if existing.path != base, (try? FileManager.default.destinationOfSymbolicLink(atPath: existing.path)) != nil,
+           !FileManager.default.fileExists(atPath: existing.path) {
+            throw Refusal("The tape path “\(printable(path))” goes through a link that leads nowhere.")
         }
         guard inside(existing.resolvingSymlinksInPath().path, root.standardizedFileURL.resolvingSymlinksInPath().path, orEqual: true) else {
             throw Refusal("The tape path “\(printable(path))” goes through a link that leads outside the tape.")

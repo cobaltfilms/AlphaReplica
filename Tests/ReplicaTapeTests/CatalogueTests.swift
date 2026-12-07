@@ -202,9 +202,10 @@ final class CatalogueTests: XCTestCase {
             if case .status(let s) = e { lock.lock(); status.append(s); lock.unlock() }
         }
         XCTAssertTrue(r.isComplete, "\(r.failedUnits)")
-        XCTAssertTrue(status.contains { $0.contains("holds 2 files the catalogue does not know") }, "\(status)")
+        // Every file on the tape, hidden ones too (a session archives them), except the tape's own index.
+        XCTAssertTrue(status.contains { $0.contains("holds 3 files the catalogue does not know") }, "\(status)")
         let files = Dictionary(uniqueKeysWithValues: try cat.files(onTape: "ARCLTO8_300").map { ($0.path, $0) })
-        XCTAssertEqual(Set(files.keys), ["Before/MASTER/old.mov", "Before/notes.txt", "New/MASTER/reel0.mov", "New/MASTER/reel1.mov"])
+        XCTAssertEqual(Set(files.keys), ["Before/.DS_Store", "Before/MASTER/old.mov", "Before/notes.txt", "New/MASTER/reel0.mov", "New/MASTER/reel1.mov"])
         XCTAssertEqual(files["Before/MASTER/old.mov"]?.xxh64, h64, "hash from the tape's own index")
         XCTAssertEqual(files["Before/MASTER/old.mov"]?.xxh128, h128)
         XCTAssertNil(files["Before/notes.txt"]?.xxh64, "the index's size differs: no hash is taken from it")
@@ -214,13 +215,13 @@ final class CatalogueTests: XCTestCase {
         let out = root.appendingPathComponent("Export")
         XCTAssertEqual(try CatalogExport.exportAll(catalog: cat, to: out), 1)
         let lines = try String(contentsOf: out.appendingPathComponent("tapes/ARCLTO8_300.jsonl"), encoding: .utf8).split(separator: "\n")
-        XCTAssertEqual(lines.count, 4)
+        XCTAssertEqual(lines.count, 5)
         let t = try XCTUnwrap(exported(out).first)
-        XCTAssertEqual(t["fileCount"] as? Int, 4)
-        XCTAssertEqual((t["used"] as? NSNumber)?.uint64Value, 3000 + 40_000 + 40_001)
+        XCTAssertEqual(t["fileCount"] as? Int, 5)
+        XCTAssertEqual((t["used"] as? NSNumber)?.uint64Value, 3010 + 40_000 + 40_001)
         // The tape's own index now lists the whole tape too.
         let own = try String(contentsOf: tape.appendingPathComponent("AlphaReplica/ARCLTO8_300.jsonl"), encoding: .utf8)
-        XCTAssertEqual(own.split(separator: "\n").count, 4)
+        XCTAssertEqual(own.split(separator: "\n").count, 5)
     }
 
     /// A tape the catalogue knows is not listed again (the list of a full LTO tape is long).
@@ -247,7 +248,7 @@ final class CatalogueTests: XCTestCase {
         driver.load(nil)
         let when = Date(timeIntervalSince1970: 1_796_000_000)
         try TapeFormatting.format(TapeFormat(name: "ARCLTO8_117", serial: "261207"), drive: "0", driver: driver, catalog: cat,
-                                  generation: 8, current: nil, now: when)
+                                  generation: 8, confirmed: nil, now: when)
         XCTAssertEqual(try cat.tape("ARCLTO8_117")?.formatted, when)
         XCTAssertEqual(try cat.tape("ARCLTO8_117")?.origin, "replica")
         let out = root.appendingPathComponent("Export")
@@ -260,10 +261,10 @@ final class CatalogueTests: XCTestCase {
         _ = try CatalogExport.exportAll(catalog: cat, to: out)
         XCTAssertTrue(FileManager.default.fileExists(atPath: out.appendingPathComponent("tapes/ARCLTO8_117.jsonl").path))
         var erase = TapeFormat(name: "ARCLTO8_118", serial: "261207")
-        XCTAssertThrowsError(try TapeFormatting.format(erase, drive: "0", driver: driver, catalog: cat, generation: 8, current: "ARCLTO8_117"),
-                             "a tape that holds a volume is not formatted without erase")
+        XCTAssertThrowsError(try TapeFormatting.format(erase, drive: "0", driver: driver, catalog: cat, generation: 8, confirmed: nil),
+                             "a tape that holds a volume is not formatted unless its name is confirmed")
         erase.erase = true
-        try TapeFormatting.format(erase, drive: "0", driver: driver, catalog: cat, generation: 8, current: "ARCLTO8_117", now: when + 60)
+        try TapeFormatting.format(erase, drive: "0", driver: driver, catalog: cat, generation: 8, confirmed: "ARCLTO8_117", now: when + 60)
         XCTAssertNil(try cat.tape("ARCLTO8_117"))
         XCTAssertEqual(try cat.tape("ARCLTO8_118")?.formatted, when + 60)
         XCTAssertEqual(try driver.loadedTape(in: "0"), "ARCLTO8_118")
@@ -273,7 +274,7 @@ final class CatalogueTests: XCTestCase {
 
         // Erased under its own name: its old files are gone from the catalogue.
         try cat.addFiles([row("ARCLTO8_118", "x")])
-        try TapeFormatting.format(erase, drive: "0", driver: driver, catalog: cat, generation: 8, current: "ARCLTO8_118", now: when + 120)
+        try TapeFormatting.format(erase, drive: "0", driver: driver, catalog: cat, generation: 8, confirmed: "ARCLTO8_118", now: when + 120)
         XCTAssertEqual(try cat.tape("ARCLTO8_118")?.fileCount, 0)
         XCTAssertEqual(try cat.tape("ARCLTO8_118")?.formatted, when + 120)
     }
@@ -286,7 +287,7 @@ final class CatalogueTests: XCTestCase {
         let driver = FolderTapeDriver(library: root.appendingPathComponent("library"))
         driver.load(nil)
         XCTAssertThrowsError(try TapeFormatting.format(TapeFormat(name: "ARCLTO8_117", serial: "261207"), drive: "0", driver: driver,
-                                                       catalog: cat, generation: 8, current: nil))
+                                                       catalog: cat, generation: 8, confirmed: nil))
         XCTAssertNil(try driver.loadedTape(in: "0"), "the drive was not touched")
         XCTAssertEqual(try cat.tape("ARCLTO8_117")?.fileCount, 1)
     }

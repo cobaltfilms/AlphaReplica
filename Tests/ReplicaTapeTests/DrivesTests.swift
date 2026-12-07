@@ -46,7 +46,9 @@ final class DrivesTests: XCTestCase {
         XCTAssertThrowsError(try s.take("0", for: "job-c"), "a drive another program holds is never taken")
         XCTAssertThrowsError(try s.take("1", for: "job-c"), "one job per drive")
         s.giveBack("2")
-        XCTAssertEqual(s.decide(tape: "ARCLTO8_117"), .use(drive: "2"))
+        XCTAssertEqual(s.decide(tape: "ARCLTO8_117"), .look(drives: ["2"]), "a drive given back is looked at again: the job may have changed its tape")
+        s.giveBack("2", holds: .tape("ARCLTO8_117"))
+        XCTAssertEqual(s.decide(tape: "ARCLTO8_117"), .use(drive: "2"), "unless the job says what it left there")
     }
 
     func testWhenToLookAgain() {
@@ -80,8 +82,8 @@ final class DrivesTests: XCTestCase {
         XCTAssertNil(d.opens["1"])
         XCTAssertTrue(d.preflight().contains { $0.title == "Drive 1" && $0.state == .warning })
         d.holdByOtherProgram("1", owner: nil)
-        s.look(with: d, drives: ["1"])
-        XCTAssertNil(s.drive("1")?.heldBy)
+        s.look(with: d)
+        XCTAssertNil(s.drive("1")?.heldBy, "the next ordinary look sees the drive given back, and reads it at once")
         XCTAssertEqual(s.drive("1")?.holds, .blank, "a drive never loaded holds a blank tape")
     }
 
@@ -114,7 +116,7 @@ final class DrivesTests: XCTestCase {
         XCTAssertEqual(first.map(\.job.id), ["b"], "b was asked after a, but its tape came first")
         XCTAssertEqual(first.first?.drive, "1")
         XCTAssertTrue(s.start().isEmpty, "c waits for the drive b uses")
-        s.giveBack("1")
+        s.giveBack("1", holds: .tape("ARCLTO8_117"))
         XCTAssertEqual(s.start().map(\.job.id), ["c"], "the tape stays in: the next job for it runs")
         XCTAssertEqual(s.waiting.map(\.id), ["a"])
     }

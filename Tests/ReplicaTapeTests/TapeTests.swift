@@ -432,6 +432,9 @@ final class TapeSessionTests: XCTestCase {
             func format(drive: String, _ format: TapeFormat) throws { try inner.format(drive: drive, format) }
             func mount(drive: String, readOnly: Bool) throws -> URL { try inner.mount(drive: drive, readOnly: readOnly) }
             func unmount(drive: String) throws { try inner.unmount(drive: drive) }
+            func verifyMount(drive: String, root: URL, tape: String, writable: Bool) throws {
+                try inner.verifyMount(drive: drive, root: root, tape: tape, writable: writable)
+            }
             func syncIndex(drive: String) throws { syncs += 1 }
             func preflight() -> [PreflightCheck] { inner.preflight() }
         }

@@ -571,7 +571,7 @@ struct FormatTapeSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(running)
                 Button(erasing == nil ? "Format" : "Erase") {
                     running = true; failure = nil
-                    tape.format(format) { e in
+                    tape.format(format, confirmed: erasing) { e in
                         running = false
                         if let e { failure = "\(e)" } else { dismiss() }
                     }

@@ -72,7 +72,7 @@ public final class TapeCatalog {
     }
 
     /// How `addFiles` treats a path the catalogue already lists.
-    public enum AddMode: Sendable {
+    public enum AddMode: String, Sendable, Codable {
         /// The new row replaces the old one (AlphaReplica wrote and verified the file).
         case replace
         /// A Canister import, or a tape's file list read from its LTFS index: a known size, date or
@@ -106,34 +106,68 @@ public final class TapeCatalog {
     }
 
     /// Opens (or creates) the catalogue. The app and `replica` may write to it at the same time:
-    /// a writer waits up to `busyTimeout` for the other. A file from an earlier version gets the
-    /// columns it lacks. Rows a session could not add earlier (`keepForLater`) are added now when
-    /// they can be.
-    public init(url: URL = TapeCatalog.defaultURL, busyTimeout: TimeInterval = TapeCatalog.busyTimeout) throws {
+    /// a writer waits up to `busyTimeout` for the other. Opening a catalogue that is up to date only
+    /// reads it, so it never waits for another writer; a new file, or one from an earlier version
+    /// (it gets the tables and columns it lacks), waits up to `openTimeout`. Rows a session could not
+    /// add earlier (`keepForLater`) are added by `addPending`, which sessions, exports and the app at
+    /// launch call — not here.
+    public init(url: URL = TapeCatalog.defaultURL, busyTimeout: TimeInterval = TapeCatalog.busyTimeout,
+                openTimeout: TimeInterval? = nil) throws {
         self.url = url
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(db)
             throw CatalogError("cannot open \(url.path)")
         }
-        sqlite3_busy_timeout(db, Int32(clamping: Int(busyTimeout * 1000)))
-        try exec("PRAGMA journal_mode=WAL;")
-        try transaction {
-            try execLocked("""
-            CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
-                origin TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, formatted REAL);
-            CREATE TABLE IF NOT EXISTS files(tape TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL,
-                xxh64 TEXT, xxh128 TEXT, PRIMARY KEY(tape, path));
-            CREATE INDEX IF NOT EXISTS files_name ON files(path COLLATE NOCASE);
-            """)
-            // Before 0.3 the tapes table had no format date.
-            var columns: Set<String> = []
-            let st = try prepare("PRAGMA table_info(tapes)", [])
-            defer { sqlite3_finalize(st) }
-            while sqlite3_step(st) == SQLITE_ROW { if let n = Self.text(st, 1) { columns.insert(n) } }
-            if !columns.contains("formatted") { try execLocked("ALTER TABLE tapes ADD COLUMN formatted REAL") }
+        sqlite3_busy_timeout(db, Int32(clamping: Int((openTimeout ?? busyTimeout) * 1000)))
+        do {
+            var mode = ""
+            try query("PRAGMA journal_mode", []) { mode = Self.text($0, 0) ?? "" }
+            if mode.lowercased() != "wal" { try exec("PRAGMA journal_mode=WAL;") }
+            if try schemaIsOld() {
+                try transaction {
+                    try execLocked("""
+                    CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
+                        origin TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, formatted REAL);
+                    CREATE TABLE IF NOT EXISTS files(tape TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime REAL,
+                        xxh64 TEXT, xxh128 TEXT, PRIMARY KEY(tape, path));
+                    CREATE INDEX IF NOT EXISTS files_name ON files(path COLLATE NOCASE);
+                    CREATE TABLE IF NOT EXISTS erased(name TEXT PRIMARY KEY, erased REAL NOT NULL, renamed TEXT);
+                    """)
+                    // Before 0.3 the tapes table had no format date.
+                    if !(try columnsLocked("tapes")).contains("formatted") { try execLocked("ALTER TABLE tapes ADD COLUMN formatted REAL") }
+                }
+            }
+        } catch {
+            sqlite3_close(db); db = nil
+            throw error
         }
-        _ = try? addPending()
+        sqlite3_busy_timeout(db, Int32(clamping: Int(busyTimeout * 1000)))
     }
+
+    /// Whether the file lacks a table or column this version uses (read only).
+    private func schemaIsOld() throws -> Bool {
+        var tables: Set<String> = []
+        try query("SELECT name FROM sqlite_master WHERE type IN ('table','index')", []) { if let n = Self.text($0, 0) { tables.insert(n) } }
+        guard tables.isSuperset(of: ["tapes", "files", "files_name", "erased"]) else { return true }
+        lock.lock(); defer { lock.unlock() }
+        return !(try columnsLocked("tapes")).contains("formatted")
+    }
+
+    private func columnsLocked(_ table: String) throws -> Set<String> {
+        var columns: Set<String> = []
+        let st = try prepare("PRAGMA table_info(\(table))", [])
+        defer { sqlite3_finalize(st) }
+        while sqlite3_step(st) == SQLITE_ROW { if let n = Self.text(st, 1) { columns.insert(n) } }
+        return columns
+    }
+
+    /// Paths are kept in Unicode's composed form (NFC, as LTFS stores names): one file named in
+    /// either form is one row.
+    static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping }
+
+    /// Format dates are kept to the second, as exported: the value read back is the value written.
+    static func second(_ d: Date) -> Date { Date(timeIntervalSince1970: d.timeIntervalSince1970.rounded(.down)) }
 
     deinit { sqlite3_close(db) }
 
@@ -154,20 +188,64 @@ public final class TapeCatalog {
     }
 
     /// AlphaReplica formatted (or erased) a tape as `name` at `date`: whatever the catalogue listed
-    /// under that name, and under `erased` (the volume the format destroyed), is gone.
+    /// under that name, and under `erased` (the volume the format destroyed), is gone, rows kept for
+    /// later included. An erased name that is not `name` leaves a record (`erasedTapes`), so a
+    /// Canister catalogue of it is not imported again and the export can say it is gone.
     public func recordFormat(_ name: String, generation: Int?, capacity: UInt64, erased: String? = nil, at date: Date = Date()) throws {
+        let when = Self.second(date)
         try transaction {
             for gone in Set([name] + (erased.map { [$0] } ?? [])) {
                 try runLocked("DELETE FROM files WHERE tape=?", [.text(gone)])
-                if gone != name { try runLocked("DELETE FROM tapes WHERE name=?", [.text(gone)]) }
+                if gone != name {
+                    try runLocked("DELETE FROM tapes WHERE name=?", [.text(gone)])
+                    try runLocked("INSERT OR REPLACE INTO erased(name, erased, renamed) VALUES(?,?,?)", [.text(gone), .real(when.timeIntervalSince1970), .text(name)])
+                }
             }
+            try runLocked("DELETE FROM erased WHERE name=?", [.text(name)])
             try runLocked("""
                 INSERT INTO tapes(name, generation, capacity, origin, location, updated, formatted) VALUES(?,?,?,'replica','',?,?)
                 ON CONFLICT(name) DO UPDATE SET generation=COALESCE(excluded.generation, generation),
                   capacity=MAX(excluded.capacity, capacity), origin='replica', updated=excluded.updated, formatted=excluded.formatted
                 """, [.text(name), generation.map { .int(Int64($0)) } ?? .null, .int(Int64(clamping: capacity)),
-                      .real(date.timeIntervalSince1970), .real(date.timeIntervalSince1970)])
+                      .real(date.timeIntervalSince1970), .real(when.timeIntervalSince1970)])
         }
+        dropPending(tapes: Set([name] + (erased.map { [$0] } ?? [])), before: when)
+    }
+
+    /// `recordFormat`, for a tape the drive has just formatted: the catalogue must not go on listing
+    /// the old files. Tried three times; then the record waits beside the catalogue
+    /// (`keepForLater`) and is applied first at the next `addPending`, with a warning returned.
+    /// Throws only when neither worked — the tape is formatted, and the message says the catalogue
+    /// still lists what it held.
+    public func recordFormatSafely(_ name: String, generation: Int?, capacity: UInt64, erased: String?, at date: Date) throws -> [String] {
+        var last: Error?
+        for attempt in 0..<3 {
+            do { try recordFormat(name, generation: generation, capacity: capacity, erased: erased, at: date); return [] }
+            catch { last = error; if attempt < 2 { Thread.sleep(forTimeInterval: 0.5) } }
+        }
+        do {
+            try keep(PendingBatch(tape: name, created: Self.second(date), mode: .replace, rows: nil,
+                                  format: .init(generation: generation, capacity: capacity, erased: erased)))
+            return ["\(name) is formatted, but the catalogue could not record it now (\(last!)); it is recorded at the next session or export."]
+        } catch {
+            throw TapeError("\(name) is formatted, but the catalogue could not record it (\(last!); \(error)): it still lists what \(erased ?? name) held before. Format it again, or remove \(erased ?? name) from the catalogue.")
+        }
+    }
+
+    public struct ErasedTape: Equatable, Sendable, Codable {
+        public var name: String
+        public var erased: Date
+        /// The name it was formatted under (nil when unknown).
+        public var renamed: String?
+    }
+
+    /// Tapes AlphaReplica erased under another name: they no longer exist.
+    public func erasedTapes() throws -> [ErasedTape] {
+        var out: [ErasedTape] = []
+        try query("SELECT name, erased, renamed FROM erased ORDER BY name", []) { st in
+            out.append(ErasedTape(name: Self.text(st, 0) ?? "", erased: Date(timeIntervalSince1970: sqlite3_column_double(st, 1)), renamed: Self.text(st, 2)))
+        }
+        return out
     }
 
     /// AlphaReplica read the whole tape (an index job): its rows become `rows`. A file no longer on
@@ -175,10 +253,13 @@ public final class TapeCatalog {
     /// had when `rows` brings none. The tape becomes AlphaReplica's (`origin` "replica"), its format
     /// date is kept, `updated` is now.
     public func recordIndex(_ name: String, rows: [FileRow], generation: Int?, capacity: UInt64, at date: Date = Date()) throws {
-        let before = Dictionary(try files(onTape: name).map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-        let merged = rows.map { r -> FileRow in
+        let before = Dictionary(try files(onTape: name).map { (Self.key($0.path), $0) }, uniquingKeysWith: { a, _ in a })
+        var seen: Set<String> = []
+        let merged = rows.compactMap { r -> FileRow? in
             var r = r
             r.tape = name
+            r.path = Self.key(r.path)
+            guard seen.insert(r.path).inserted else { return nil }
             if let old = before[r.path], old.size == r.size {
                 r.xxh64 = r.xxh64 ?? old.xxh64
                 r.xxh128 = r.xxh128 ?? old.xxh128
@@ -231,49 +312,107 @@ public final class TapeCatalog {
             defer { sqlite3_finalize(st) }
             for r in rows {
                 sqlite3_reset(st)
-                bind(st, [.text(r.tape), .text(r.path), .int(Int64(clamping: r.size)), r.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
+                bind(st, [.text(r.tape), .text(Self.key(r.path)), .int(Int64(clamping: r.size)), r.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
                           r.xxh64.map { .text($0) } ?? .null, r.xxh128.map { .text($0) } ?? .null])
                 guard sqlite3_step(st) == SQLITE_DONE else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
             }
         }
     }
 
+    /// The tape leaves the catalogue, with the rows kept for it for later.
     public func removeTape(_ name: String) throws {
         try transaction {
             try runLocked("DELETE FROM files WHERE tape=?", [.text(name)])
             try runLocked("DELETE FROM tapes WHERE name=?", [.text(name)])
         }
+        dropPending(tapes: [name], before: nil)
     }
 
     // MARK: rows kept for later
 
     /// Where rows wait that a session sealed on tape but could not add (the catalogue was locked,
-    /// the disk full…): beside the catalogue, one JSON file per batch.
+    /// the disk full…): beside the catalogue, one JSON file per batch, with its tape, when it was
+    /// kept and how to add it.
     public var pendingFolder: URL {
         url.deletingLastPathComponent().appendingPathComponent(url.deletingPathExtension().lastPathComponent + "-pending", isDirectory: true)
     }
 
-    /// Keeps rows that could not be added now; `addPending` adds them later.
-    public func keepForLater(_ rows: [FileRow]) throws {
-        try FileManager.default.createDirectory(at: pendingFolder, withIntermediateDirectories: true)
-        let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601
-        try e.encode(rows).write(to: pendingFolder.appendingPathComponent("\(UUID().uuidString).json"), options: .atomic)
+    /// One batch kept for later: rows for one tape, or a format to record.
+    struct PendingBatch: Codable {
+        struct Format: Codable { var generation: Int?; var capacity: UInt64; var erased: String? }
+        var tape: String
+        var created: Date
+        var mode: AddMode
+        var rows: [FileRow]?
+        var format: Format?
     }
 
-    /// Adds the rows kept for later, oldest first, and forgets each batch once it is in. Returns the rows added.
+    /// Keeps rows that could not be added now (one batch per tape); `addPending` adds them later,
+    /// the same way (`mode`).
+    public func keepForLater(_ rows: [FileRow], mode: AddMode = .replace, at date: Date = Date()) throws {
+        for (tape, batch) in Dictionary(grouping: rows, by: \.tape) {
+            try keep(PendingBatch(tape: tape, created: date, mode: mode, rows: batch, format: nil))
+        }
+    }
+
+    private func keep(_ batch: PendingBatch) throws {
+        try FileManager.default.createDirectory(at: pendingFolder, withIntermediateDirectories: true)
+        let e = JSONEncoder(); e.dateEncodingStrategy = .secondsSince1970
+        try e.encode(batch).write(to: pendingFolder.appendingPathComponent("\(UUID().uuidString).json"), options: .atomic)
+    }
+
+    /// The batches waiting, oldest first (a format before rows kept at the same time). A file of
+    /// 0.3's first days (rows only) is one `replace` batch dated by the file.
+    private func pendingBatches() -> [(url: URL, batch: PendingBatch)] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: pendingFolder.path) else { return [] }
+        let d = JSONDecoder(); d.dateDecodingStrategy = .secondsSince1970
+        let old = JSONDecoder(); old.dateDecodingStrategy = .iso8601
+        var out: [(URL, PendingBatch)] = []
+        for n in names where n.hasSuffix(".json") {
+            let u = pendingFolder.appendingPathComponent(n)
+            guard let data = try? Data(contentsOf: u) else { continue }
+            if let b = try? d.decode(PendingBatch.self, from: data) { out.append((u, b)); continue }
+            if let rows = try? old.decode([FileRow].self, from: data), let tape = rows.first?.tape {
+                let date = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                out.append((u, PendingBatch(tape: tape, created: date, mode: .replace, rows: rows, format: nil)))
+            }
+            // Anything else is left for a person to look at.
+        }
+        return out.sorted { a, b in
+            a.1.created != b.1.created ? a.1.created < b.1.created : (a.1.format != nil && b.1.format == nil)
+        }
+    }
+
+    /// Forgets the batches of `tapes` (kept before `before`, or all): the tape was formatted or removed.
+    private func dropPending(tapes: Set<String>, before: Date?) {
+        for (u, b) in pendingBatches() where tapes.contains(b.tape) && b.format == nil && (before.map { b.created < $0 } ?? true) {
+            try? FileManager.default.removeItem(at: u)
+        }
+    }
+
+    /// Adds what was kept for later, oldest first, and forgets each batch once it is in. A batch of
+    /// rows kept before its tape's last format is dropped (those files are gone); a tape the
+    /// catalogue does not list is added with them. Returns the rows added.
     @discardableResult
     public func addPending() throws -> Int {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: pendingFolder.path) else { return 0 }
-        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
-        let files = names.filter { $0.hasSuffix(".json") }.map { pendingFolder.appendingPathComponent($0) }
-            .sorted { ((try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
-                    < ((try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
         var added = 0
-        for f in files {
-            guard let rows = try? d.decode([FileRow].self, from: Data(contentsOf: f)) else { continue }   // left for a person to look at
-            try addFiles(rows)
-            try? fm.removeItem(at: f)
+        for (u, b) in pendingBatches() {
+            if let f = b.format {
+                try recordFormat(b.tape, generation: f.generation, capacity: f.capacity, erased: f.erased, at: b.created)
+                try? FileManager.default.removeItem(at: u)
+                continue
+            }
+            guard FileManager.default.fileExists(atPath: u.path) else { continue }   // dropped by a format just applied
+            let tape = try self.tape(b.tape)
+            if let formatted = tape?.formatted, b.created < formatted { try? FileManager.default.removeItem(at: u); continue }
+            let rows = b.rows ?? []
+            if tape == nil, !rows.isEmpty {
+                let gen = TapeName.generation(b.tape)
+                try upsertTape(b.tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
+            }
+            try addFiles(rows, mode: b.mode)
+            try? FileManager.default.removeItem(at: u)
             added += rows.count
         }
         return added
@@ -302,7 +441,7 @@ public final class TapeCatalog {
         var out: [FileRow] = []
         let sql = prefix.isEmpty ? "SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE tape=? ORDER BY path"
                                  : "SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE tape=? AND (path=? OR path LIKE ? ESCAPE '\\') ORDER BY path"
-        let p = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let p = Self.key(prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         let like = Self.escapeLike(p) + "/%"
         try query(sql, prefix.isEmpty ? [.text(tape)] : [.text(tape), .text(p), .text(like)]) { out.append(Self.row($0)) }
         return out
@@ -310,7 +449,7 @@ public final class TapeCatalog {
 
     /// Files whose path contains `text` (case-insensitive), across all tapes.
     public func search(_ text: String, limit: Int = 500) throws -> [FileRow] {
-        let q = text.trimmingCharacters(in: .whitespaces)
+        let q = Self.key(text.trimmingCharacters(in: .whitespaces))
         guard !q.isEmpty else { return [] }
         var out: [FileRow] = []
         try query("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE path LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY tape, path LIMIT ?",

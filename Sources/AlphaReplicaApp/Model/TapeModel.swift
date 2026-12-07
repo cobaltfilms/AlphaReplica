@@ -10,7 +10,14 @@ import ReplicaReports
 @MainActor
 final class TapeModel: ObservableObject {
     unowned let app: OffloadModel
-    let catalog: TapeCatalog?
+    let catalogURL: URL
+    private var openedCatalog: TapeCatalog?
+    /// The catalogue, opened again when it could not be at launch (another program migrating or
+    /// locking it): opening an up-to-date catalogue only reads it, and waits a second at most.
+    var catalog: TapeCatalog? {
+        if openedCatalog == nil { openedCatalog = try? TapeCatalog(url: catalogURL, openTimeout: 1) }
+        return openedCatalog
+    }
     @Published var tapes: [TapeCatalog.Tape] = []
     @Published var query = ""
     @Published var results: [TapeCatalog.FileRow] = []
@@ -52,9 +59,17 @@ final class TapeModel: ObservableObject {
 
     init(app: OffloadModel, catalogURL: URL = TapeCatalog.defaultURL) {
         self.app = app
-        self.catalog = try? TapeCatalog(url: catalogURL)
+        self.catalogURL = catalogURL
         self.driver = Self.makeDriver(app.settings.tape)
         reloadTapes()
+        // Rows a session sealed but could not catalogue are added now, away from the main thread
+        // (the CLI may hold the catalogue for a while).
+        if let c = catalog {
+            Task.detached(priority: .utility) {
+                let n = (try? c.addPending()) ?? 0
+                if n > 0 { await MainActor.run { self.reloadTapes() } }
+            }
+        }
     }
 
     static func makeDriver(_ s: TapeSettings) -> TapeDriver {
@@ -139,9 +154,13 @@ final class TapeModel: ObservableObject {
         tapeInDrive = false
         Task.detached(priority: .userInitiated) {
             let checks = d.preflight()
-            let list = (try? d.drives()) ?? []
+            // LTFS lists drives by opening each one: never while another program (Canister) or
+            // another AlphaReplica holds one. The held drives are named from the process list.
+            let busy = sim ? [:] : LTFSDriver.busyDrives()
+            let list = busy.isEmpty ? ((try? d.drives()) ?? []) : busy.keys.sorted().map { TapeDrive(id: $0, model: "", serial: "") }
+            // tapeInfo leaves the drive as it found it; nothing is unmounted here (a mount there may
+            // be another AlphaReplica process's, writing).
             let tape: Result<TapeInfo?, Error> = Result { try d.tapeInfo(in: drive) }
-            if !sim { try? d.unmount(drive: drive) }
             await MainActor.run {
                 self.preflight = checks
                 self.drives = list
@@ -163,21 +182,24 @@ final class TapeModel: ObservableObject {
         refreshDrive()
     }
 
-    /// Formats (or erases) the tape in the drive, then records it in the catalogue. An erased tape's
-    /// old catalogue entries are dropped: its files are gone.
-    func format(_ f: TapeFormat, done: @escaping (Error?) -> Void) {
+    /// Formats (or erases) the tape in the drive, then records it in the catalogue. `confirmed` is
+    /// the volume the operator typed to erase (nil: a blank tape): the tape is read again under the
+    /// drive's claim, and formatted only if it is that one. An erased tape's old catalogue entries
+    /// are dropped: its files are gone.
+    func format(_ f: TapeFormat, confirmed: String?, done: @escaping (Error?) -> Void) {
         guard busy == nil, session == nil else { return }
-        let d = driver, drive = settings.drive, gen = settings.generation, old = loadedTape, catalog = catalog
-        busy = f.erase ? "Erasing \(old ?? "the tape")" : "Formatting \(f.name)"
-        say(f.erase ? "Erasing \(old ?? "the tape") in drive \(drive) as \(f.name)…" : "Formatting the tape in drive \(drive) as \(f.name)…")
+        let d = driver, drive = settings.drive, gen = settings.generation, catalog = catalog
+        busy = confirmed.map { "Erasing \($0)" } ?? "Formatting \(f.name)"
+        say(confirmed.map { "Erasing \($0) in drive \(drive) as \(f.name)…" } ?? "Formatting the tape in drive \(drive) as \(f.name)…")
         Task.detached(priority: .userInitiated) {
             // The catalogue gets the tape and its format date; an erased tape's entries go.
-            let r = Result { try TapeFormatting.format(f, drive: drive, driver: d, catalog: catalog, generation: gen, current: old) }
+            let r = Result { try TapeFormatting.format(f, drive: drive, driver: d, catalog: catalog, generation: gen, confirmed: confirmed) }
             await MainActor.run {
                 self.busy = nil
                 switch r {
-                case .success:
+                case .success(let warnings):
                     self.say("\(f.name) formatted (serial \(f.serial)\(f.netflix ? ", no compression" : "")).")
+                    for w in warnings { self.say(w, .warning) }
                     self.simulatedLoad = f.name
                     self.reloadTapes()
                     self.export()
@@ -185,6 +207,7 @@ final class TapeModel: ObservableObject {
                     done(nil)
                 case .failure(let e):
                     self.say("Format failed: \(e)", .error)
+                    if e is TapeFormatting.NotTheTapeConfirmed { self.refreshDrive() }
                     done(e)
                 }
             }
@@ -364,6 +387,7 @@ final class TapeModel: ObservableObject {
         case .success(let res):
             for (u, why) in res.failedUnits { say("\(u) not archived: \(why)", .error) }
             for w in res.warnings { say(w, .warning) }
+            if let why = res.stopped { say("Session stopped: \(why)", .error) }
             say(res.isComplete ? "\(a.tape) sealed: \(res.sealedUnits.joined(separator: ", "))" : "\(a.tape): \(res.sealedUnits.count) of \(a.units.count) archived",
                 res.isComplete ? .info : .error)
             units.removeAll { res.sealedUnits.contains($0.name) }

@@ -92,13 +92,16 @@ USAGE
       Format the tape in drive N (default 0) as AlphaReplica's TAPE pane does: LTFS, Discovery layout
       (metadata.xml in the index partition) unless --no-discovery, compression on unless
       --no-compression, serial = today (yyMMdd) unless given. A tape that already holds an LTFS volume
-      is destroyed only with --erase and that volume's exact name. Never opens a drive another program holds.
+      is destroyed only with --erase and that volume's exact name, read again from the tape right before
+      formatting (a cartridge swapped meanwhile is left alone). Never opens a drive another program holds.
       The catalogue records the tape and its format date (tapes.json's "formatted"); an erased tape's
-      entries are removed. Refused when the catalogue lists files under NAME on another tape.
+      entries are removed (erased.json names it). Refused when the catalogue knows NAME as another tape.
 
   The tape commands take --simulated LIBRARY [--drives N] to work on a simulated library (a folder
   per tape, N drives, default 2; what each drive holds is kept in LIBRARY/.drives.json), to try
-  them without a drive. One AlphaReplica process uses a drive at a time, app and CLI alike.
+  them without a drive. Their catalogue is then LIBRARY/.catalogue/tapes.sqlite unless --catalog
+  says otherwise: a simulated tape never enters the real catalogue. One AlphaReplica process uses a
+  drive at a time, app and CLI alike.
 
   replica drive [--json]
       Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
@@ -642,28 +645,30 @@ func main() -> Int32 {
                 print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
-            var format = TapeFormat(name: name, serial: a.value("--serial") ?? TapeFormat.defaultSerial(),
+            let format = TapeFormat(name: name, serial: a.value("--serial") ?? TapeFormat.defaultSerial(),
                                     discovery: !a.flags.contains("--no-discovery"), netflix: a.flags.contains("--no-compression"))
             if let why = format.problems.first { throw UsageError(why) }
-            print("Checking the tape in drive \(t(drive))")
-            let current = try d.loadedTape(in: drive)
-            if let current {
-                guard a.value("--erase") == current else {
-                    print("✗ drive \(t(drive)) holds the LTFS volume \(t(current)): to destroy it, add --erase \(t(current)); nothing was done")
-                    return 1
-                }
-                format.erase = true
-            }
-            print("Formatting drive \(t(drive)) as \(t(name)) (serial \(format.serial)\(format.erase ? ", erasing the volume on it" : ""))")
+            // The volume to destroy is the one named after --erase, checked against the tape itself
+            // under the drive's claim, right before mkltfs: nothing read earlier is trusted.
+            let confirmed = a.value("--erase")
+            let catalog = try TapeCatalog(url: catalogURL(a))
+            print("Formatting drive \(t(drive)) as \(t(name)) (serial \(format.serial)\(confirmed.map { ", erasing the volume \(t($0))" } ?? ""))")
             let start = Date()
             // As the TAPE pane: the catalogue records the tape and its format date, and an erased
             // tape's entries go (its files are gone).
-            let catalog = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
-            try TapeFormatting.format(format, drive: drive, driver: d, catalog: catalog, generation: nil, current: current)
+            let warnings: [String]
+            do {
+                warnings = try TapeFormatting.format(format, drive: drive, driver: d, catalog: catalog, generation: nil, confirmed: confirmed)
+            } catch let e as TapeFormatting.NotTheTapeConfirmed {
+                if let found = e.found, confirmed == nil { print("✗ drive \(t(drive)) holds the LTFS volume \(t(found)): to destroy it, add --erase \(t(found)); nothing was done") }
+                else { print("✗ \(t(e.description))") }
+                return 1
+            }
             let now = try d.loadedTape(in: drive)
             guard now == name else { print("✗ after formatting, drive \(t(drive)) reads \(t(now ?? "a blank tape"))"); return 1 }
             print("✓ \(t(name)) formatted in \(Int(Date().timeIntervalSince(start))) s and mounted back")
-            if format.erase, let current, current != name { print("  \(t(current)) removed from the catalogue (its files are gone)") }
+            if let confirmed, confirmed != name { print("  \(t(confirmed)) removed from the catalogue (its files are gone)") }
+            for w in warnings { print("! \(t(w))") }
             print("  recorded in the catalogue (\(t(catalog.url.path)))")
             return 0
 
@@ -680,7 +685,7 @@ func main() -> Int32 {
                 print("✗ drive \(t(drive)) is in use by \(t(h.description))\(h.mountPoint.map { " (\(t($0)))" } ?? ""); nothing was done")
                 return 1
             }
-            let catalog = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
+            let catalog = try TapeCatalog(url: catalogURL(a))
             var opt = CopyOptions()
             if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
             opt.incremental = true
@@ -714,6 +719,7 @@ func main() -> Int32 {
             }
             for u in r.sealedUnits { print("✓ \(t(u)) sealed on \(t(tape))") }
             for w in r.warnings { print("! \(t(w))") }
+            if let why = r.stopped { print("✗ stopped: \(t(why))") }
             for f in r.failedUnits { print("✗ \(t(f.unit)): \(t(f.why))") }
             return r.isComplete ? 0 : 1
 
@@ -789,7 +795,7 @@ func main() -> Int32 {
             return 0
 
         case "catalog":
-            let cat = try TapeCatalog(url: a.value("--catalog").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? TapeCatalog.defaultURL)
+            let cat = try TapeCatalog(url: catalogURL(a))
             let sub = a.positional.first ?? "list"
             switch sub {
             case "import-canister":
@@ -828,6 +834,16 @@ func main() -> Int32 {
     } catch {
         stderr("replica: \(t("\(error)"))"); return 1
     }
+}
+
+/// `--catalog FILE`; else, with `--simulated LIBRARY`, the library's own catalogue
+/// (`LIBRARY/.catalogue/tapes.sqlite`: a simulated tape never enters the real one); else the real one.
+func catalogURL(_ a: Args) -> URL {
+    if let c = a.value("--catalog") { return URL(fileURLWithPath: (c as NSString).expandingTildeInPath) }
+    if let lib = a.value("--simulated") {
+        return URL(fileURLWithPath: (lib as NSString).expandingTildeInPath, isDirectory: true).appendingPathComponent(".catalogue/tapes.sqlite")
+    }
+    return TapeCatalog.defaultURL
 }
 
 /// LTFS, or with `--simulated LIBRARY` a simulated library (`--drives N`, default 2) shared with

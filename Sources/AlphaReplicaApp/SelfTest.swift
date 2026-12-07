@@ -464,9 +464,9 @@ enum SelfTest {
             return Dictionary(a.compactMap { o in (o["name"] as? String).map { ($0, o) } }, uniquingKeysWith: { a, _ in a })
         }
         ok = check(exported()["ARCLTO8_001"]?["formatted"] is String, "tapes.json: the blank tape the session formatted has its format date") && ok
-        func format(_ f: TapeFormat) -> Bool {
+        func format(_ f: TapeFormat, confirmed: String? = nil) -> Bool {
             var done = false, failed = false
-            t.format(f) { e in done = true; failed = e != nil }
+            t.format(f, confirmed: confirmed) { e in done = true; failed = e != nil }
             wait(m, seconds: 30) { done }
             wait(m, seconds: 10) { t.busy == nil && !t.driveStatus.hasPrefix("Checking") }
             return done && !failed
@@ -478,12 +478,18 @@ enum SelfTest {
         wait(m, seconds: 10) { exported()["ARCLTO8_002"] != nil }
         ok = check(formatted && exported()["ARCLTO8_002"]?["formatted"] is String && t.loadedTape == "ARCLTO8_002",
                    "a tape formatted from the pane is exported with its format date") && ok
-        let erased = format(TapeFormat(name: "ARCLTO8_003", serial: "261207", erase: true))
+        // The pane's name is not trusted: confirming another volume than the one in the drive erases nothing.
+        let wrong = format(TapeFormat(name: "ARCLTO8_003", serial: "261207", erase: true), confirmed: "ARCLTO8_001")
+        ok = check(!wrong && t.tapes.contains { $0.name == "ARCLTO8_002" } && t.tapes.allSatisfy { $0.name != "ARCLTO8_003" },
+                   "an erase confirmed for another tape than the one in the drive is refused") && ok
+        let erased = format(TapeFormat(name: "ARCLTO8_003", serial: "261207", erase: true), confirmed: "ARCLTO8_002")
         wait(m, seconds: 10) { exported()["ARCLTO8_003"] != nil }
         ok = check(erased && exported()["ARCLTO8_002"] == nil && exported()["ARCLTO8_003"]?["formatted"] is String
                    && !FileManager.default.fileExists(atPath: export.appendingPathComponent("tapes/ARCLTO8_002.jsonl").path)
-                   && t.tapes.contains { $0.name == "ARCLTO8_001" && $0.fileCount == 3 },
-                   "an erased tape leaves the catalogue and the export; the others stay") && ok
+                   && t.tapes.contains { $0.name == "ARCLTO8_001" && $0.fileCount == 3 }
+                   && ((try? JSONSerialization.jsonObject(with: Data(contentsOf: export.appendingPathComponent("erased.json")))) as? [[String: Any]])?
+                        .contains { $0["name"] as? String == "ARCLTO8_002" && $0["renamed"] as? String == "ARCLTO8_003" } == true,
+                   "an erased tape leaves the catalogue and the export (erased.json names it); the others stay") && ok
         if !ok { for l in t.log { print("   log: \(l.text)") } }
         return ok
     }

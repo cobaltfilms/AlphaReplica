@@ -31,6 +31,9 @@ public final class TapeSession {
         public var copyResults: [CopyResult]
         /// Sealed on tape, but something to know (rows kept to be catalogued later…).
         public var warnings: [String] = []
+        /// Why the session stopped before its end (the tape was no longer mounted…): every item not
+        /// sealed by then is in `failedUnits`.
+        public var stopped: String?
         public var isComplete: Bool { failedUnits.isEmpty }
     }
 
@@ -82,16 +85,18 @@ public final class TapeSession {
         // process (the CLI beside the app) can take it in between.
         try driver.claim(drive: drive)
         defer { driver.release(drive: drive) }
-        let hooks = driver.copyHooks(for: [drive])
+        let baseHooks = driver.copyHooks(for: [drive])
         onEvent(.status("Checking the tape in drive \(drive)"))
         let loaded = try driver.loadedTape(in: drive)
         let gen = generation ?? TapeName.generation(tape)
         var blank = false
+        var formatWarnings: [String] = []
         if loaded == nil {
             guard formatIfBlank else { throw TapeError("The tape in the drive is blank. Format it as \(tape) first.") }
             onEvent(.status("Formatting \(tape)"))
-            try TapeFormatting.format(TapeFormat(name: tape, serial: Self.serial(for: tape)), drive: drive, driver: driver,
-                                      catalog: catalog, generation: gen, current: nil)
+            // Identified again under the claim: formatted only if it is still blank.
+            formatWarnings = try TapeFormatting.format(TapeFormat(name: tape, serial: Self.serial(for: tape)), drive: drive, driver: driver,
+                                                       catalog: catalog, generation: gen, confirmed: nil)
             blank = true
         } else if loaded != tape {
             // The loaded name comes from the tape itself; it is only compared, never used as a path.
@@ -99,22 +104,36 @@ public final class TapeSession {
         }
         try catalog.upsertTape(tape, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: "replica")
         var result = Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
+        result.warnings += formatWarnings
         if let n = try? catalog.addPending(), n > 0 { onEvent(.status("\(n) files sealed in an earlier session added to the catalogue")) }
 
         onEvent(.status("Mounting \(tape)"))
         let root = try driver.mount(drive: drive)
         defer { try? driver.unmount(drive: drive) }
+        // Before each item and each seal: still this tape, still mounted for writing (else a write
+        // would land in the empty mount point, on the Mac's own disk).
+        let stillMounted = { try self.driver.verifyMount(drive: drive, root: root, tape: tape, writable: true) }
+        try stillMounted()
+        // And while an item is written, about every second: a write stops within a buffer of the
+        // tape going away, instead of filling the Mac's disk until the next item.
+        var hooks = baseHooks ?? CopyTestHooks()
+        let watch = MountWatch(check: stillMounted)
+        let previous = hooks.beforeChunk
+        hooks.beforeChunk = { path, offset in try previous?(path, offset); try watch.check() }
 
         // A tape that holds files the catalogue does not know (written by Canister, by another Mac, or
         // catalogued in a file since lost): its file list is read from the LTFS index first, so the
-        // catalogue and the export describe the whole tape, not only what this session adds.
+        // catalogue and the export describe the whole tape, not only what this session adds. A list
+        // that cannot be read whole stops the session before anything is written.
         if !blank, try catalog.files(onTape: tape).isEmpty {
-            let before = try TapeIndexer.list(root: root, tape: tape)
+            let before: [TapeCatalog.FileRow]
+            do { before = try TapeIndexer(root: root, tape: tape, verify: stillMounted).list() }
+            catch { throw TapeError("The files already on \(tape) could not be listed (\(error)); nothing was written.") }
             if !before.isEmpty {
                 onEvent(.status("\(tape) holds \(before.count) file\(before.count == 1 ? "" : "s") the catalogue does not know: reading them from its index"))
                 do { try catalog.addFiles(before, mode: .keepKnown) }
                 catch {
-                    try? catalog.keepForLater(before)
+                    try? catalog.keepForLater(before, mode: .keepKnown)
                     result.warnings.append("The files already on \(tape) could not be catalogued now (\(error)); they are kept and added later.")
                 }
             }
@@ -152,14 +171,18 @@ public final class TapeSession {
         let hold = holdFullSpeed ? FullSpeedHold() : nil
         defer { hold?.stop() }
         if hold?.start() == true { onEvent(.status("Keeping the Mac at full speed while writing")) }
+        /// The tape went away: every item not sealed fails with the reason, and nothing more is written.
+        func stop(_ error: Error) { if result.stopped == nil { result.stopped = "\(error)"; onEvent(.status("Stopped: \(error)")) } }
         for u in units {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            if result.stopped == nil { do { try stillMounted() } catch { stop(error) } }
+            if let why = result.stopped { result.failedUnits.append((u.name, why)); continue }
             let dest: URL
             do { dest = try TapePath.destination(for: u.pathOnTape, root: root) }
             catch { result.failedUnits.append((u.name, "\(error)")); continue }
             onEvent(.status("Writing \(u.name) to \(tape)/\(u.pathOnTape)"))
             let engine = CopyEngine(journal: jobs)
-            if let hooks { engine.hooks = hooks }
+            engine.hooks = hooks
             self.engine = engine
             var spec = CopyJobSpec(source: u.source, destinations: [dest], options: writeOnly)
             do {
@@ -179,7 +202,7 @@ public final class TapeSession {
         // The index of what was just written goes to the tape now, while the drive stands at the end of
         // the data: left to LTFS's timer, it would be written in the middle of the read-back, and the
         // drive would wind to the end of the data and back for it.
-        if !written.isEmpty && !cancelled {
+        if !written.isEmpty && !cancelled && result.stopped == nil {
             onEvent(.status("Writing the LTFS index"))
             do { try driver.syncIndex(drive: drive) }
             catch { onEvent(.status("The index was not written now (\(error)); LTFS writes it later")) }
@@ -187,9 +210,11 @@ public final class TapeSession {
 
         for (u, spec, dest) in written {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            if result.stopped == nil { do { try stillMounted() } catch { stop(error) } }
+            if let why = result.stopped { result.failedUnits.append((u.name, why)); continue }
             onEvent(.status("Reading back \(u.name) from \(tape)"))
             let engine = CopyEngine(journal: jobs)
-            if let hooks { engine.hooks = hooks }
+            engine.hooks = hooks
             self.engine = engine
             do {
                 let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }
@@ -200,7 +225,11 @@ public final class TapeSession {
                                         modified: (try? dest.appendingPathComponent(path).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                                         xxh64: h[.xxh64], xxh128: h[.xxh128])
                 }
-                if r.isSealed {
+                // What was read back came from this tape only if it is still mounted.
+                if r.isSealed, result.stopped == nil { do { try stillMounted() } catch { stop(error) } }
+                if let why = result.stopped {
+                    result.failedUnits.append((u.name, why))
+                } else if r.isSealed {
                     // Sealed on tape is sealed: rows the catalogue cannot take now (another program
                     // holds it too long, the disk is full) are kept beside it and added later.
                     do { try catalog.addFiles(rows) }
@@ -224,9 +253,11 @@ public final class TapeSession {
         try? catalog.touch(tape)
 
         // The tape's own index of everything AlphaReplica knows is on it.
-        onEvent(.status("Writing the tape index"))
-        try? CatalogExport.writeJSONL(tape: tape, catalog: catalog,
-                                      to: root.appendingPathComponent("AlphaReplica", isDirectory: true).appendingPathComponent("\(TapeName.safeFileName(tape)).jsonl"))
+        if result.stopped == nil, (try? stillMounted()) != nil {
+            onEvent(.status("Writing the tape index"))
+            try? CatalogExport.writeJSONL(tape: tape, catalog: catalog,
+                                          to: root.appendingPathComponent("AlphaReplica", isDirectory: true).appendingPathComponent("\(TapeName.safeFileName(tape)).jsonl"))
+        }
         return result
     }
 
@@ -234,6 +265,22 @@ public final class TapeSession {
     static func serial(for tape: String) -> String {
         let alnum = tape.uppercased().filter { $0.isLetter || $0.isNumber }
         return String(alnum.suffix(6)).padding(toLength: 6, withPad: "0", startingAt: 0)
+    }
+}
+
+/// Checks the mount at most once a second (each check is a statfs and an attribute read).
+final class MountWatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = Date.distantPast
+    private var failure: Error?
+    private let checkNow: () throws -> Void
+    init(check: @escaping () throws -> Void) { checkNow = check }
+    func check() throws {
+        lock.lock(); defer { lock.unlock() }
+        if let failure { throw failure }
+        guard Date().timeIntervalSince(last) >= 1 else { return }
+        last = Date()
+        do { try checkNow() } catch { failure = error; throw error }
     }
 }
 
@@ -253,10 +300,12 @@ public enum TapeRestore {
         defer { driver.release(drive: drive) }
         let loaded = try driver.loadedTape(in: drive)
         guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
-        let root = try driver.mount(drive: drive)
+        // Read-only: a restore never writes to the tape.
+        let root = try driver.mount(drive: drive, readOnly: true)
         defer { try? driver.unmount(drive: drive) }
+        try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false)
         let expected = try catalog.files(onTape: tape)
-        let byPath = Dictionary(expected.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+        let byPath = Dictionary(expected.map { (TapeCatalog.key($0.path), $0) }, uniquingKeysWith: { a, _ in a })
         // Hash with what the catalogue has: xxh128 for our tapes, xxh64 for Canister's.
         var algos: [HashAlgorithm] = [.xxh128]
         if expected.contains(where: { $0.xxh128 == nil && $0.xxh64 != nil }) { algos.append(.xxh64) }
@@ -264,7 +313,7 @@ public enum TapeRestore {
         let r = try CopyEngine(journal: nil).run(CopyJobSpec(source: root, destinations: [destination], options: o, include: paths), onEvent: onEvent)
         var mismatches: [String] = []
         for (path, h) in r.sourceHashes {
-            guard let row = byPath[path] else { continue }
+            guard let row = byPath[TapeCatalog.key(path)] else { continue }
             if let want = row.xxh128, let got = h[.xxh128], want != got { mismatches.append(path) }
             else if row.xxh128 == nil, let want = row.xxh64, let got = h[.xxh64], want.lowercased() != got.lowercased() { mismatches.append(path) }
         }
@@ -291,8 +340,10 @@ public enum CatalogExport {
     }
 
     /// `<folder>/tapes/<TAPE>.jsonl` for every tape, then `<folder>/tapes.json` (the list, with each
-    /// tape's `formatted` date when known), then the `.jsonl` no tape claims any more (a tape erased
-    /// or removed) are deleted. One export at a time, app and CLI alike (`<folder>/.export.lock`).
+    /// tape's `formatted` date when known), then `<folder>/erased.json` (tapes AlphaReplica erased
+    /// under another name), then the `.jsonl` no tape claims any more (a tape erased or removed) are
+    /// deleted — unless the catalogue lists no tape at all (a new or wrong catalogue must not empty
+    /// an export folder). One export at a time, app and CLI alike (`<folder>/.export.lock`).
     public static func exportAll(catalog: TapeCatalog, to folder: URL) throws -> Int {
         try FileManager.default.createDirectory(at: folder.appendingPathComponent("tapes", isDirectory: true), withIntermediateDirectories: true)
         let fd = open(folder.appendingPathComponent(".export.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
@@ -311,6 +362,8 @@ public enum CatalogExport {
         }
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
         try e.encode(tapes).write(to: folder.appendingPathComponent("tapes.json"), options: .atomic)
+        try e.encode(try catalog.erasedTapes()).write(to: folder.appendingPathComponent("erased.json"), options: .atomic)
+        guard !tapes.isEmpty else { return 0 }
         let dir = folder.appendingPathComponent("tapes", isDirectory: true)
         for n in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where n.hasSuffix(".jsonl") && !claimed.contains(n) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent(n))

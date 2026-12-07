@@ -11,9 +11,16 @@ public protocol TapeDriver: AnyObject {
     /// Throws when the drive is empty or another program holds it.
     func tapeInfo(in drive: String) throws -> TapeInfo?
     func format(drive: String, _ format: TapeFormat) throws
-    /// Mounts the tape as a folder (read-only when asked). The drive stays claimed until `unmount`.
+    /// Mounts the tape as a folder (read-only when asked: never a writable mount then). The drive
+    /// stays claimed until `unmount`.
     func mount(drive: String, readOnly: Bool) throws -> URL
+    /// Unmounts the tape this driver mounted or claimed. Refused for a drive this driver does not
+    /// hold: another AlphaReplica process may be writing to it.
     func unmount(drive: String) throws
+    /// Throws unless `root` is still the mount, by this driver, of the volume `tape` in `drive`
+    /// (writable when asked): a session checks it before each item and before sealing, so it never
+    /// writes into a mount point whose tape went away (the Mac's own disk), nor onto another tape.
+    func verifyMount(drive: String, root: URL, tape: String, writable: Bool) throws
     /// Writes the tape's index now (the tape is mounted for writing). A driver that cannot does nothing.
     func syncIndex(drive: String) throws
     func preflight() -> [PreflightCheck]
@@ -129,6 +136,10 @@ public struct PreflightCheck: Equatable, Sendable {
 public struct TapeError: Error, CustomStringConvertible {
     public let description: String
     public init(_ d: String) { description = d }
+    /// The tape a session writes to is no longer mounted where it was (or is another one).
+    public static func mountGone(_ drive: String, _ tape: String, _ why: String) -> TapeError {
+        TapeError("\(tape) is no longer mounted in drive \(drive) (\(why)); nothing more is written.")
+    }
     /// The drive holds no cartridge.
     public static func noTape(_ drive: String) -> TapeError { TapeError("No tape in drive \(drive).") }
     public var isNoTape: Bool { description.hasPrefix("No tape in drive ") }
@@ -166,6 +177,10 @@ public final class FolderTapeDriver: TapeDriver {
     private let locks: DriveLocks
     private var mountHeld: Set<String> = []
     private var mounted: [String: URL] = [:]
+    private var mountedReadOnly: [String: Bool] = [:]
+    private var savedModes: [String: [String: mode_t]] = [:]
+    /// Every mount, in order, and whether it was read-only (tests check a restore never mounts for writing).
+    public private(set) var mountLog: [(drive: String, readOnly: Bool)] = []
     /// How many times each drive was opened (a look, a mount, a format): a drive another program holds stays at 0.
     public private(set) var opens: [String: Int] = [:]
 
@@ -252,7 +267,9 @@ public final class FolderTapeDriver: TapeDriver {
         return total
     }
 
-    /// As mkltfs: a tape that holds a volume is only reformatted with `erase`, and then its files are gone.
+    /// As mkltfs: a tape that holds a volume is only reformatted with `erase`, and then its files are
+    /// gone. A name the library already has a folder for (another tape) is refused: formatting
+    /// never removes a folder other than the erased tape's.
     public func format(drive: String, _ format: TapeFormat) throws {
         let name = format.name
         guard TapeName.isSafe(name) else { throw TapeError("“\(TapeName.safeFileName(name))” is not a usable tape name.") }
@@ -261,18 +278,32 @@ public final class FolderTapeDriver: TapeDriver {
         opened(drive)
         let s = slot(drive)
         if s == .empty { throw TapeError.noTape(drive) }
-        if case .tape(let current) = s, isFormatted(current) {
-            guard format.erase else { throw TapeError("The tape in drive \(drive) holds the LTFS volume \(current); erase it to format it again.") }
-            try? FileManager.default.removeItem(at: library.appendingPathComponent(current))
+        var current: String?
+        if case .tape(let t) = s, isFormatted(t) { current = t }
+        if current != nil && !format.erase {
+            throw TapeError("The tape in drive \(drive) holds the LTFS volume \(current!); erase it to format it again.")
         }
         let u = library.appendingPathComponent(name)
-        try? FileManager.default.removeItem(at: u)
+        if name != current && FileManager.default.fileExists(atPath: u.path) {
+            throw TapeError("The simulated library already holds a folder named \(name) (another tape); nothing was done.")
+        }
+        if let current { try FileManager.default.removeItem(at: library.appendingPathComponent(current)) }
         try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         load(name, in: drive)
     }
 
+    /// As LTFS's `-o ro`: a read-only mount refuses writes (its folders lose their write permission
+    /// until unmounted), and a drive mounted for writing is not handed out read-only.
     public func mount(drive: String, readOnly: Bool) throws -> URL {
-        lock.lock(); let held = mountHeld.contains(drive); lock.unlock()
+        lock.lock(); let held = mountHeld.contains(drive); let wasReadOnly = mountedReadOnly[drive]; lock.unlock()
+        if held, wasReadOnly == false, readOnly {
+            throw TapeError("Drive \(drive) is mounted for writing by this AlphaReplica: it is not handed out read-only meanwhile.")
+        }
+        if held, wasReadOnly == true, !readOnly {
+            // Mounted again for writing: the folders get their modes back.
+            lock.lock(); let modes = savedModes.removeValue(forKey: drive); lock.unlock()
+            for (path, mode) in modes ?? [:] { chmod(path, mode) }
+        }
         if !held { try claim(drive: drive) }
         opened(drive)
         guard case .tape(let t) = slot(drive), isFormatted(t) else {
@@ -280,13 +311,52 @@ public final class FolderTapeDriver: TapeDriver {
             throw TapeError(slot(drive) == .empty ? "No tape in drive \(drive)." : "No LTFS tape in drive \(drive).")
         }
         let root = library.appendingPathComponent(t, isDirectory: true)
-        lock.lock(); mountHeld.insert(drive); mounted[drive] = root; lock.unlock()
+        let modes = readOnly && wasReadOnly != true ? Self.makeReadOnly(root) : nil
+        lock.lock(); if let modes { savedModes[drive] = modes }; mountHeld.insert(drive); mounted[drive] = root; mountedReadOnly[drive] = readOnly; mountLog.append((drive, readOnly)); lock.unlock()
         return root
     }
 
+    /// Refused when another driver holds the drive (another AlphaReplica process may be writing).
     public func unmount(drive: String) throws {
-        lock.lock(); let held = mountHeld.remove(drive) != nil; mounted[drive] = nil; lock.unlock()
+        lock.lock()
+        let held = mountHeld.contains(drive)
+        let modes = savedModes[drive]
+        lock.unlock()
+        guard held || locks.isClaimed(drive) else {
+            if let h = locks.holder(drive) { throw TapeError("Drive \(drive) is held by \(h.owner): not unmounted.") }
+            return
+        }
+        if let modes { for (path, mode) in modes { chmod(path, mode) } }
+        lock.lock(); mountHeld.remove(drive); mounted[drive] = nil; mountedReadOnly[drive] = nil; savedModes[drive] = nil; lock.unlock()
         if held { release(drive: drive) }
+    }
+
+    public func verifyMount(drive: String, root: URL, tape: String, writable: Bool) throws {
+        lock.lock(); let m = mounted[drive], ro = mountedReadOnly[drive] ?? true; lock.unlock()
+        guard let m, m.standardizedFileURL.path == root.standardizedFileURL.path else { throw TapeError.mountGone(drive, tape, "not mounted by this AlphaReplica") }
+        guard slot(drive) == .tape(tape), isFormatted(tape), m.lastPathComponent == tape else {
+            throw TapeError.mountGone(drive, tape, "the drive holds \(slot(drive))")
+        }
+        if writable && ro { throw TapeError.mountGone(drive, tape, "mounted read-only") }
+    }
+
+    /// Folders of a read-only mount lose their write permission (files keep theirs), so a write is
+    /// refused; `unmount` gives each its mode back. Returns the modes it changed.
+    static func makeReadOnly(_ root: URL) -> [String: mode_t] {
+        var dirs = [root.path]
+        if let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [], errorHandler: { _, _ in true }) {
+            while let u = e.nextObject() as? URL {
+                if let v = try? u.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), v.isDirectory == true, v.isSymbolicLink != true { dirs.append(u.path) }
+            }
+        }
+        var saved: [String: mode_t] = [:]
+        for d in dirs {
+            var st = stat()
+            guard lstat(d, &st) == 0 else { continue }
+            let mode = st.st_mode & 0o7777
+            if mode & 0o222 != 0 { saved[d] = mode; chmod(d, mode & ~0o222) }
+        }
+        return saved
     }
 
     public func preflight() -> [PreflightCheck] {
@@ -507,13 +577,18 @@ public final class LTFSDriver: TapeDriver {
     }
 
     /// Another LTFS process holding a drive (Canister, another AlphaReplica…): read from the process list only.
-    public struct Busy: Equatable, Sendable { public var pid: Int32; public var owner: String; public var tape: String?; public var mountPoint: String }
+    /// `tool` is the program's path: `ltfs` (a mount), `mkltfs` (a format) or `ltfsck` (a check).
+    public struct Busy: Equatable, Sendable {
+        public var pid: Int32; public var owner: String; public var tape: String?; public var mountPoint: String
+        public var tool: String = ""
+    }
 
     public static func busy(drive: String, processList: String? = nil) -> Busy? {
         busyDrives(processList: processList)[drive]
     }
 
-    /// Every drive an ltfs process holds, by device name, read from the process list only.
+    /// Every drive an LTFS tool holds, by device name, read from the process list only: an `ltfs`
+    /// mount (`-o devname=`), and an `mkltfs` or `ltfsck` at work (`--device=`, `-d`), whoever runs them.
     public static func busyDrives(processList: String? = nil) -> [String: Busy] {
         let text: String
         if let processList { text = processList } else {
@@ -528,25 +603,53 @@ public final class LTFSDriver: TapeDriver {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard let sp = line.firstIndex(of: " "), let pid = Int32(line[..<sp]) else { continue }
             let cmd = String(line[line.index(after: sp)...])
-            guard cmd.contains("/ltfs "), let r = cmd.range(of: #"devname=[^ ]+"#, options: .regularExpression) else { continue }
-            let drive = String(cmd[r].dropFirst(8))
-            // AlphaReplica may run Canister's ltfs binary: tell them apart by the mount point.
-            let owner = cmd.contains("AlphaReplica/Mounts/") ? "AlphaReplica" : cmd.contains("/canister/") ? "Canister" : "another program"
-            let tape = cmd.range(of: #"volname=[^ ]+"#, options: .regularExpression).map { String(cmd[$0].dropFirst(8)) }
-            let afterTool = cmd.components(separatedBy: "/ltfs ").dropFirst().first ?? ""
-            let mp = afterTool.components(separatedBy: " -o ").first ?? ""
-            if found[drive] == nil { found[drive] = Busy(pid: pid, owner: owner, tape: tape, mountPoint: mp) }
+            // AlphaReplica may run Canister's LTFS binaries: tell them apart by the mount point (ltfs)
+            // or by the tool's own folder.
+            func owner(_ tool: String) -> String {
+                cmd.contains("AlphaReplica/Mounts/") || tool.contains("AlphaReplica") || tool.contains("/build/ltfs/") ? "AlphaReplica"
+                    : cmd.contains("/canister/") ? "Canister" : "another program"
+            }
+            if cmd.contains("/ltfs "), let r = cmd.range(of: #"devname=[^ ]+"#, options: .regularExpression) {
+                let drive = String(cmd[r].dropFirst(8))
+                let tool = cmd.components(separatedBy: "/ltfs ").first.map { $0 + "/ltfs" } ?? ""
+                let tape = cmd.range(of: #"volname=[^ ]+"#, options: .regularExpression).map { String(cmd[$0].dropFirst(8)) }
+                let afterTool = cmd.components(separatedBy: "/ltfs ").dropFirst().first ?? ""
+                let mp = afterTool.components(separatedBy: " -o ").first ?? ""
+                if found[drive] == nil { found[drive] = Busy(pid: pid, owner: owner(tool), tape: tape, mountPoint: mp, tool: tool) }
+                continue
+            }
+            for name in ["mkltfs", "ltfsck"] {
+                guard let t = cmd.range(of: "/\(name) ") ?? (cmd.hasSuffix("/\(name)") ? cmd.range(of: "/\(name)", options: .backwards) : nil) else { continue }
+                let tool = String(cmd[..<t.upperBound]).trimmingCharacters(in: .whitespaces)
+                let args = String(cmd[t.upperBound...])
+                let drive = args.range(of: #"--device=[^ ]+"#, options: .regularExpression).map { String(args[$0].dropFirst(9)) }
+                    ?? args.range(of: #"(^| )-d +[^ -][^ ]*"#, options: .regularExpression).map {
+                        String(args[$0]).trimmingCharacters(in: .whitespaces).dropFirst(2).trimmingCharacters(in: .whitespaces)
+                    }
+                if let drive, found[drive] == nil {
+                    let tape = args.range(of: #"--volume-name=[^ ]+"#, options: .regularExpression).map { String(args[$0].dropFirst(14)) }
+                    found[drive] = Busy(pid: pid, owner: owner(tool), tape: tape, mountPoint: "", tool: tool)
+                }
+                break
+            }
         }
         return found
     }
 
-    /// Another program's ltfs on the drive (not on this driver's mount point), else another
-    /// AlphaReplica process holding the drive's lock. The drive itself is not opened.
+    /// Another program's LTFS tool on the drive (an ltfs not on this driver's mount point, an mkltfs
+    /// or ltfsck this driver did not start), else another AlphaReplica process holding the drive's
+    /// lock. The drive itself is not opened.
     public func holder(of drive: String) -> DriveHolder? {
-        if let b = Self.busy(drive: drive), b.mountPoint != mountPoint(drive).path {
-            return DriveHolder(owner: b.owner, pid: b.pid, tape: b.tape, mountPoint: b.mountPoint)
+        if let b = Self.busy(drive: drive), !isOurs(b, drive: drive) {
+            return DriveHolder(owner: b.owner, pid: b.pid, tape: b.tape, mountPoint: b.mountPoint.isEmpty ? nil : b.mountPoint)
         }
         return locks.holder(drive)
+    }
+
+    /// This driver's own ltfs mount, or its own mkltfs while it holds the drive.
+    func isOurs(_ b: Busy, drive: String) -> Bool {
+        if !b.mountPoint.isEmpty { return b.mountPoint == mountPoint(drive).path }
+        return locks.isClaimed(drive) && b.tool == mkltfs?.path
     }
 
     public func claim(drive: String) throws { try locks.claim(drive) }
@@ -569,7 +672,7 @@ public final class LTFSDriver: TapeDriver {
                                 detail: Self.macFUSEInstalled ? "installed" : "LTFS mounts through macFUSE; it is not installed (macfuse.github.io)."))
         let busy = Self.busyDrives()
         for (id, b) in busy.sorted(by: { $0.key < $1.key }) {
-            let ours = b.mountPoint == mountPoint(id).path
+            let ours = isOurs(b, drive: id)
             c.append(PreflightCheck(title: "Drive \(id)", state: ours ? .ok : .warning,
                                     detail: ours ? "Mounted by AlphaReplica\(b.tape.map { ": \($0)" } ?? "")."
                                                  : "In use by \(b.owner)\(b.tape.map { ": \($0) is mounted" } ?? ""). AlphaReplica leaves it alone until it is unmounted."))
@@ -646,7 +749,7 @@ public final class LTFSDriver: TapeDriver {
 
     func refuseIfBusy(_ drive: String) throws {
         guard ltfs != nil else { throw TapeError("LTFS is not installed on this Mac.") }
-        if let b = Self.busy(drive: drive), b.mountPoint != mountPoint(drive).path {
+        if let b = Self.busy(drive: drive), !isOurs(b, drive: drive) {
             throw TapeError("Drive \(drive) is in use by \(b.owner)\(b.tape.map { " (\($0) mounted)" } ?? ""). Unmount it there first.")
         }
     }
@@ -658,13 +761,14 @@ public final class LTFSDriver: TapeDriver {
         try refuseIfBusy(drive)
         try claim(drive: drive)
         defer { release(drive: drive) }
+        // Already mounted here (this driver holds the drive): read it as it is, writable or not.
         let wasMounted = Self.mountState(mountPoint(drive)) != nil
         let mp: URL
-        do { mp = try mount(drive: drive, readOnly: true) } catch let e as TapeError {
+        if wasMounted { mp = mountPoint(drive) } else { do { mp = try mount(drive: drive, readOnly: true) } catch let e as TapeError {
             if e.description.contains(Self.notPartitioned) { return nil }
             if e.description.contains(Self.noMedium) { throw TapeError.noTape(drive) }
             throw e
-        }
+        } }
         defer { if !wasMounted { try? unmount(drive: drive) } }
         guard let name = Self.volumeName(mp) else { return nil }
         var s = statfs()
@@ -721,13 +825,18 @@ public final class LTFSDriver: TapeDriver {
     public func mount(drive: String, readOnly: Bool) throws -> URL { try mount(drive: drive, readOnly: readOnly, ejectAtUnmount: false) }
 
     /// Starts `ltfs -f` (it stays running while the tape is mounted) and waits until the mount
-    /// point is an LTFS volume, ltfs gives up, or `timeout` passes. A writable mount already in
-    /// place is reused; a read-only one is unmounted first when writing is asked for. The drive is
-    /// claimed until `unmount`. `ejectAtUnmount`: LTFS's `eject` option, the cartridge comes out
-    /// once unmounted (to confirm on the archive Mac's drives, SPEC § 3.8 step 0).
+    /// point is an LTFS volume, ltfs gives up, or `timeout` passes. A mount already in place is
+    /// reused when it fits: a writable one is never handed out read-only — refused while this driver
+    /// writes through it, else (left by an earlier run) unmounted and mounted again read-only — and a
+    /// read-only one is mounted again for writing. The drive is claimed until `unmount`.
+    /// `ejectAtUnmount`: LTFS's `eject` option, the cartridge comes out once unmounted (to confirm on
+    /// the archive Mac's drives, SPEC § 3.8 step 0).
     public func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool, timeout: TimeInterval = 600) throws -> URL {
         try refuseIfBusy(drive)
         stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
+        if held, readOnly, Self.mountState(mountPoint(drive)) == false {
+            throw TapeError("Drive \(drive) is mounted for writing by this AlphaReplica: it is not handed out read-only meanwhile.")
+        }
         if !held { try claim(drive: drive) }
         do {
             let mp = try mountClaimed(drive: drive, readOnly: readOnly, eject: ejectAtUnmount, timeout: timeout)
@@ -746,8 +855,9 @@ public final class LTFSDriver: TapeDriver {
     private func mountClaimed(drive: String, readOnly: Bool, eject: Bool, timeout: TimeInterval) throws -> URL {
         let mp = mountPoint(drive)
         if let ro = Self.mountState(mp) {
-            if readOnly || !ro { return mp }
-            try unmount(drive: drive)
+            if ro == readOnly { return mp }
+            // The claim stays as it is: only the mount changes.
+            try unmountClaimed(drive: drive)
         }
         guard let ltfs else { throw TapeError("LTFS is not installed on this Mac.") }
         let fm = FileManager.default
@@ -802,13 +912,24 @@ public final class LTFSDriver: TapeDriver {
     }
 
     /// Unmounts and waits for ltfs to write its index and exit; the mount's claim on the drive ends.
+    /// Refused unless this driver holds the drive: a mount there is then another AlphaReplica
+    /// process's, which may be writing.
     public func unmount(drive: String) throws {
-        let mp = mountPoint(drive)
-        defer {
-            stateLock.lock(); let held = mountHeld.remove(drive) != nil; stateLock.unlock()
-            if held && Self.mountState(mp) == nil { release(drive: drive) }
-            else if held { stateLock.lock(); mountHeld.insert(drive); stateLock.unlock() }
+        stateLock.lock(); let held = mountHeld.contains(drive); stateLock.unlock()
+        guard held || locks.isClaimed(drive) else {
+            guard Self.mountState(mountPoint(drive)) != nil else { return }
+            throw TapeError("Drive \(drive) is mounted by \(locks.holder(drive)?.owner ?? "another AlphaReplica process"): not unmounted.")
         }
+        try unmountClaimed(drive: drive)
+        if held {
+            stateLock.lock(); mountHeld.remove(drive); stateLock.unlock()
+            release(drive: drive)
+        }
+    }
+
+    /// The unmount itself, the claims left as they are.
+    private func unmountClaimed(drive: String) throws {
+        let mp = mountPoint(drive)
         guard Self.mountState(mp) != nil else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/sbin/umount")
@@ -821,5 +942,17 @@ public final class LTFSDriver: TapeDriver {
         }
         let deadline = Date().addingTimeInterval(600)
         while let b = Self.busy(drive: drive), b.mountPoint == mp.path, Date() < deadline { Thread.sleep(forTimeInterval: 0.5) }
+    }
+
+    /// The mount point is still an LTFS mount (statfs: mounted there, from `ltfs`), writable when
+    /// asked, of the volume named `tape`, and this driver holds the drive.
+    public func verifyMount(drive: String, root: URL, tape: String, writable: Bool) throws {
+        let mp = mountPoint(drive)
+        guard root.standardizedFileURL.path == mp.standardizedFileURL.path else { throw TapeError.mountGone(drive, tape, "\(root.path) is not its mount point") }
+        guard locks.isClaimed(drive) else { throw TapeError.mountGone(drive, tape, "this AlphaReplica no longer holds the drive") }
+        guard let ro = Self.mountState(mp) else { throw TapeError.mountGone(drive, tape, "LTFS is not mounted there any more") }
+        if writable && ro { throw TapeError.mountGone(drive, tape, "mounted read-only") }
+        let name = Self.volumeName(mp)
+        guard name == tape else { throw TapeError.mountGone(drive, tape, "the volume there is \(name ?? "unnamed")") }
     }
 }

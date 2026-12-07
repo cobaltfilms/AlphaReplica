@@ -75,12 +75,14 @@ public enum CanisterImport {
             for t in tapes { listsOf[t, default: []].append(u) }
         }
 
-        let formatted = Dictionary(((try? catalog.tapes()) ?? []).compactMap { t in t.formatted.map { (t.name, $0) } }, uniquingKeysWith: { a, _ in a })
+        // When AlphaReplica formatted each tape, or erased it under another name (the tape is gone).
+        var formatted = Dictionary(((try? catalog.tapes()) ?? []).compactMap { t in t.formatted.map { (t.name, $0) } }, uniquingKeysWith: { a, _ in a })
+        for e in (try? catalog.erasedTapes()) ?? [] { formatted[e.name] = max(formatted[e.name] ?? .distantPast, e.erased) }
         for (tape, c) in chosen.sorted(by: { $0.key < $1.key }) {
           // A catalogue older than AlphaReplica's format of that tape lists files the format destroyed.
-          if let f = formatted[tape], catalogueDate(c.date, folder: catalogs.appendingPathComponent(c.folder)) < f {
+          if let f = formatted[tape], !isAfter(catalogueDay: c.date, folder: catalogs.appendingPathComponent(c.folder), format: f) {
               summary.skipped.append(tape)
-              progress?("\(tape): skipped, formatted by AlphaReplica after this catalogue")
+              progress?("\(tape): skipped, formatted or erased by AlphaReplica after this catalogue")
               continue
           }
           // Foundation temporaries (mapped lists, bridged strings) are released after each tape,
@@ -116,14 +118,22 @@ public enum CanisterImport {
         return summary
     }
 
-    /// When Canister made a catalogue: the " (YYMMDD)" of its folder name, else the folder's date.
-    static func catalogueDate(_ suffix: String, folder: URL) -> Date {
+    /// Whether Canister made the catalogue after AlphaReplica's format at `format` (an instant). The
+    /// folder's " (YYMMDD)" is a day on the Mac's calendar, not an instant: a day before or after the
+    /// format's own day decides; on that very day the folder's modification time does, when it is
+    /// that day; otherwise the catalogue counts as older (bringing back files a format destroyed is
+    /// worse than missing some: an index job, `docs/bridge.md` § 7b, lists them again).
+    static func isAfter(catalogueDay suffix: String, folder: URL, format: Date, calendar: Calendar = .current) -> Bool {
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: folder.path))?[.modificationDate] as? Date
         let digits = suffix.filter(\.isNumber)
-        if digits.count == 6 {
-            let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyMMdd"
-            if let d = f.date(from: digits) { return d }
+        guard digits.count == 6, let yy = Int(digits.prefix(2)), let mm = Int(digits.dropFirst(2).prefix(2)), let dd = Int(digits.suffix(2)),
+              let day = calendar.date(from: DateComponents(year: 2000 + yy, month: mm, day: dd)) else {
+            return mtime.map { $0 > format } ?? false
         }
-        return (try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        let formatDay = calendar.startOfDay(for: format)
+        if day != formatDay { return day > formatDay }
+        if let mtime, calendar.isDate(mtime, inSameDayAs: day) { return mtime > format }
+        return false
     }
 }
 
