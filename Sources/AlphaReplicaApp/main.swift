@@ -36,6 +36,16 @@ if let i = args.firstIndex(of: "--snapshot-tape-drive"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderTapeDrive(to: URL(fileURLWithPath: args[i + 1]), erase: args.contains("--erase")) }
     exit(0)
 }
+// `--snapshot-release-notes out.png` / `--snapshot-update out.png [--beta] [--offline]`: Help › Release Notes…
+// and the update window offering a version three releases ahead, from demo GitHub releases (no network).
+if let i = args.firstIndex(of: "--snapshot-release-notes"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderReleaseNotes(to: URL(fileURLWithPath: args[i + 1]), beta: args.contains("--beta"), offline: args.contains("--offline")) }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--snapshot-update"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderUpdate(to: URL(fileURLWithPath: args[i + 1]), beta: args.contains("--beta"), offline: args.contains("--offline")) }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
     let tab = args.firstIndex(of: "--tab").flatMap { $0 + 1 < args.count ? SettingsTab(rawValue: args[$0 + 1]) : nil } ?? .general
     // `--height N`: a taller page, to see a long tab whole.

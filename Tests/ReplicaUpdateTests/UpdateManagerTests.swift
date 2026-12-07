@@ -98,4 +98,91 @@ final class UpdateManagerTests: XCTestCase {
         guard case .failed(let why) = m.phase else { return XCTFail("\(m.phase)") }
         XCTAssertTrue(why.contains("not hosted"), why)
     }
+
+    // MARK: Release notes (a releases-API answer and appcasts in local files; no network)
+
+    private func useReleasesFixture(_ m: UpdateManager) throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "releases", withExtension: "json", subdirectory: "Fixtures"))
+        let copy = dir.appendingPathComponent("releases.json")
+        try FileManager.default.copyItem(at: fixture, to: copy)
+        m.releasesAPI = copy
+    }
+
+    private func settleNotes(_ m: UpdateManager) async {
+        for _ in 0..<300 {
+            if m.offeredNotes != nil { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    func testRequestsArePlainAndAnonymous() {
+        let m = UpdateManager(feed: .alphaReplica, currentVersion: "0.2.7", defaults: nil)
+        XCTAssertEqual(m.releasesAPI?.absoluteString, "https://api.github.com/repos/cobaltfilms/AlphaReplica/releases?per_page=100")
+        let req = m.plainRequest(m.releasesAPI!, timeout: 15)
+        XCTAssertEqual(req.httpMethod, "GET")
+        XCTAssertNil(req.httpBody)
+        XCTAssertEqual(req.timeoutInterval, 15)
+        XCTAssertEqual(req.allHTTPHeaderFields, ["User-Agent": "AlphaReplica/0.2.7"], "nothing but a generic User-Agent")
+        XCTAssertNil(req.url?.user)
+    }
+
+    func testAllReleaseNotesFromGitHubAndTheAppcast() async throws {
+        try write(#"{"version":"0.10.1","notes":"- not on GitHub yet","url":"https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.10.1/AlphaReplica-0.10.1.zip"}"#)
+        let m = UpdateManager(feed: feed(), currentVersion: "0.9.1", defaults: nil)
+        try useReleasesFixture(m)
+        let load = await m.fetchAllReleaseNotes()
+        XCTAssertTrue(load.fromGitHub)
+        XCTAssertEqual(load.notes.map(\.version), ["0.10.1", "0.10.0", "0.9.1", "0.9.0", "0.8.0"])
+    }
+
+    func testAllReleaseNotesOnTheBetaChannel() async throws {
+        try write(#"{"version":"0.11.0b1","notes":"- beta","url":"https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.11.0b1/AlphaReplica-0.11.0b1.zip"}"#, "appcast-beta.json")
+        let m = UpdateManager(feed: feed(), currentVersion: "0.9.1", defaults: nil)
+        m.channel = .beta
+        try useReleasesFixture(m)
+        let load = await m.fetchAllReleaseNotes()
+        XCTAssertEqual(load.notes.map(\.version), ["0.11.0b1", "0.10.0", "0.10.0b1", "0.9.1", "0.9.1b2", "0.9.0", "0.8.0"])
+    }
+
+    func testUnreachableGitHubFallsBackToTheAppcast() async throws {
+        try write(#"{"version":"0.10.0","notes":"- from the feed","url":"https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.10.0/AlphaReplica-0.10.0.zip"}"#)
+        let m = UpdateManager(feed: feed(), currentVersion: "0.9.1", defaults: nil)
+        m.releasesAPI = dir.appendingPathComponent("missing.json")
+        let load = await m.fetchAllReleaseNotes()
+        XCTAssertFalse(load.fromGitHub)
+        XCTAssertEqual(load.notes.map(\.body), ["- from the feed"])
+        // Not a list (GitHub's rate-limit answer): the same.
+        try write(#"{"message":"API rate limit exceeded"}"#, "limited.json")
+        m.releasesAPI = dir.appendingPathComponent("limited.json")
+        let limited = await m.fetchAllReleaseNotes()
+        XCTAssertFalse(limited.fromGitHub)
+        XCTAssertEqual(limited.notes.map(\.version), ["0.10.0"])
+    }
+
+    func testAnOfferBringsTheNotesOfEverySkippedVersion() async throws {
+        try write(#"{"version":"0.10.0","notes":"- appcast copy","url":"https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.10.0/AlphaReplica-0.10.0.zip"}"#)
+        let m = UpdateManager(feed: feed(), currentVersion: "0.8.0", defaults: nil)
+        try useReleasesFixture(m)
+        m.check(userInitiated: false)
+        await settle(m)
+        await settleNotes(m)
+        let load = try XCTUnwrap(m.offeredNotes)
+        XCTAssertTrue(load.fromGitHub)
+        XCTAssertEqual(load.notes.map(\.version), ["0.10.0", "0.9.1", "0.9.0"])
+        // Leaving the offer drops them.
+        m.phase = .upToDate
+        XCTAssertNil(m.offeredNotes)
+    }
+
+    func testAnOfferWithoutGitHubShowsTheAppcastsNotes() async throws {
+        try write(#"{"version":"0.10.0","notes":"- appcast copy","url":"https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.10.0/AlphaReplica-0.10.0.zip"}"#)
+        let m = UpdateManager(feed: feed(), currentVersion: "0.8.0", defaults: nil)
+        m.releasesAPI = nil
+        m.check(userInitiated: true)
+        await settle(m)
+        await settleNotes(m)
+        let load = try XCTUnwrap(m.offeredNotes)
+        XCTAssertFalse(load.fromGitHub)
+        XCTAssertEqual(load.notes.map(\.body), ["- appcast copy"])
+    }
 }

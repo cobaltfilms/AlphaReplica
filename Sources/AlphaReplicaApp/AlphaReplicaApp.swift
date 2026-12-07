@@ -65,12 +65,16 @@ struct AlphaReplicaApp: App {
                 }
                 .onChange(of: model.settings.updates) { _, u in updater.channel = u.channel }
                 .sheet(isPresented: $updater.showingSheet) { UpdateSheet(updater: updater) }
+                .sheet(isPresented: $updater.showingReleaseNotes) { ReleaseNotesSheet(updater: updater) }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 880)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { updater.check(userInitiated: true) }
+            }
+            CommandGroup(replacing: .help) {
+                ReleaseNotesCommand(updater: updater)
             }
             CommandGroup(replacing: .newItem) {
                 Button("New Project…") { model.showingNewProject = true }

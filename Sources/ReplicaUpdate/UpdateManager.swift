@@ -1,6 +1,6 @@
 // Ported from AlphaShared 1.6.2 (Sources/AlphaSub/UI/Updater.swift, UpdateManager) with AlphaNote's
-// install-location check; AlphaSUB's Secure Mode, crash detector and release-notes browser are left
-// out. Replaced by the AlphaShared package once that is public.
+// install-location check and AlphaSUB's release-notes browser (every version's notes from GitHub); AlphaSUB's
+// Secure Mode and crash detector are left out. Replaced by the AlphaShared package once that is public.
 import Foundation
 import AppKit
 
@@ -139,9 +139,19 @@ public final class UpdateManager: ObservableObject {
     /// Why installing now would hurt (copies or uploads running), or nil.
     public var installBlocker: () -> String? = { nil }
 
-    @Published public var phase: Phase = .idle
+    @Published public var phase: Phase = .idle {
+        didSet { if case .available = phase {} else { offeredNotes = nil } }
+    }
     @Published public var showingSheet = false
     @Published public private(set) var lastChecked: Date?
+    /// Help › Release Notes… and the update window's "All release notes…": every version's notes.
+    @Published public var showingReleaseNotes = false
+    /// What the update window shows of an offer: the notes of every version since the running one
+    /// (`ReleaseNotesCatalog.since`). Nil while GitHub is asked; the window shows the appcast's meanwhile.
+    @Published public var offeredNotes: ReleaseNotesLoad?
+
+    /// Where the notes of every release are read (the feed's GitHub releases API); tests point it at a file.
+    var releasesAPI: URL?
 
     private let session: URLSession
     private var offerIsAcrossChannels = false
@@ -154,6 +164,7 @@ public final class UpdateManager: ObservableObject {
         self.currentVersion = currentVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0")
         self.defaults = defaults
         session = URLSession(configuration: anonymousConfiguration(), delegate: FeedRedirectPolicy(feed: feed), delegateQueue: nil)
+        releasesAPI = feed.releasesAPI
         lastChecked = defaults?.object(forKey: Self.lastCheckedKey) as? Date
     }
 
@@ -185,6 +196,7 @@ public final class UpdateManager: ObservableObject {
                     offerIsAcrossChannels = crossChannel
                     phase = .available(info)
                     showingSheet = true
+                    loadOfferedNotes(info)
                 } else {
                     phase = .upToDate
                 }
@@ -208,15 +220,75 @@ public final class UpdateManager: ObservableObject {
         defaults?.set(lastChecked, forKey: Self.lastCheckedKey)
     }
 
+    /// A plain GET: no cookie, no credential, nothing about the user or this Mac — only a generic
+    /// User-Agent naming the product and version (instead of the system's, which names the OS build).
+    func plainRequest(_ url: URL, timeout: TimeInterval = 30) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        req.setValue("\(feed.product)/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
     private func fetchAppcast(_ url: URL) async throws -> UpdateInfo {
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: plainRequest(url))
         if let http = response as? HTTPURLResponse {
             if http.statusCode == 404 { throw UpdateError.notPublished }
             if http.statusCode != 200 { throw UpdateError.message("The update feed answered HTTP \(http.statusCode).") }
         }
         return try JSONDecoder().decode(UpdateInfo.self, from: data)
+    }
+
+    // MARK: Release notes
+
+    /// The product's releases from GitHub's releases API, newest first (drafts and other products'
+    /// releases left out), or nil when it could not be read: offline, rate-limited, not a list.
+    func fetchReleases() async -> [UpdateFeed.Release]? {
+        guard let api = releasesAPI else { return nil }
+        do {
+            var req = plainRequest(api, timeout: 15)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                throw UpdateError.message("The releases API answered HTTP \(http.statusCode).")
+            }
+            return try feed.ownReleases(fromReleasesJSON: data)
+        } catch {
+            NSLog("Updater: release notes not read: %@", error.localizedDescription)
+            return nil
+        }
+    }
+
+    /// Every published version's notes, newest first (Help › Release Notes…): GitHub's releases, betas
+    /// only on the beta channel, and what the appcasts offer that GitHub does not list yet. When GitHub
+    /// cannot be reached, the appcasts' notes alone.
+    public func fetchAllReleaseNotes() async -> ReleaseNotesLoad {
+        let releases = await fetchReleases()
+        var appcasts: [(info: UpdateInfo, beta: Bool)] = []
+        for (url, beta) in [(feed.stableAppcast, false), (feed.betaAppcast, true)] where !beta || channel == .beta {
+            if let info = try? await fetchAppcast(url) { appcasts.append((info, beta)) }
+        }
+        let notes = ReleaseNotesCatalog.all(releases: releases ?? [], appcasts: appcasts, product: feed.product,
+                                            includeBetas: channel == .beta, running: currentVersion)
+        return ReleaseNotesLoad(notes: notes, fromGitHub: releases != nil)
+    }
+
+    /// The notes of every version from the running one up to `info`, for the update window.
+    public func notesSinceRunning(upTo info: UpdateInfo) async -> ReleaseNotesLoad {
+        let releases = await fetchReleases()
+        let all = ReleaseNotesCatalog.all(releases: releases ?? [], appcasts: [], product: feed.product,
+                                          includeBetas: channel == .beta, running: currentVersion)
+        return ReleaseNotesLoad(notes: ReleaseNotesCatalog.since(running: currentVersion, offered: info, from: all,
+                                                                 includeBetas: channel == .beta, product: feed.product),
+                                fromGitHub: releases != nil)
+    }
+
+    private func loadOfferedNotes(_ info: UpdateInfo) {
+        offeredNotes = nil
+        Task {
+            let load = await notesSinceRunning(upTo: info)
+            // Only for the offer still on screen.
+            if case .available(let now) = phase, now == info { offeredNotes = load }
+        }
     }
 
     static func systemIsAtLeast(_ version: String) -> Bool {
@@ -313,7 +385,7 @@ public final class UpdateManager: ObservableObject {
                 self.phase = .downloading(fraction)
             }
         }
-        let (dest, response) = try await downloader.download(URLRequest(url: url))
+        let (dest, response) = try await downloader.download(plainRequest(url))
         if let refused = downloader.refusedRedirect {
             try? FileManager.default.removeItem(at: dest)
             throw UpdateError.message("The download was redirected to an unexpected address (\(refused.host ?? refused.absoluteString)) and was stopped. The update can be downloaded by hand from the release page.")

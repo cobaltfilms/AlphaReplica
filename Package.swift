@@ -53,6 +53,7 @@ let package = Package(
         .testTarget(name: "ReplicaReportsTests", dependencies: ["ReplicaReports", "ReplicaEngine", "ReplicaKit", "ReplicaMHL", "ReplicaMedia"]),
         .testTarget(name: "ReplicaEngineTests", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
         .testTarget(name: "ReplicaCloudTests", dependencies: ["ReplicaCloud", "ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
-        .testTarget(name: "ReplicaUpdateTests", dependencies: ["ReplicaUpdate"]),
+        .testTarget(name: "ReplicaUpdateTests", dependencies: ["ReplicaUpdate"],
+                    resources: [.copy("Fixtures")]),
     ]
 )

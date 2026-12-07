@@ -43,5 +43,22 @@ Publishing is a separate decision. With `--publish` the script does it in the sa
 pushed and the GitHub release created with the zip and its SHA-256, the asset is checked to download,
 and only then is `main` pushed, which is when `appcast.json` goes live and every copy sees the update.
 
-Release notes are Markdown, shown in the update window (inline formatting; only https links are
-clickable).
+## Release notes
+
+The notes file passed with `--notes` is Markdown. It becomes the appcast's `notes` and the body of the
+GitHub release `v<version>`, and users read it in two places in the app:
+
+- **The update window** shows the notes of *every* version newer than the running one, up to the one
+  offered, newest first: someone who skipped 0.2.8 and 0.2.9 sees them under 0.3.0. They come from
+  GitHub's releases API (`https://api.github.com/repos/cobaltfilms/AlphaReplica/releases`, tags
+  `v<version>`, drafts left out, betas only on the beta channel); while it answers, or when it cannot
+  (offline, rate-limited), the window shows the appcast's notes of the offered version.
+- **Help › Release Notes…** (and *All Release Notes…* in the update window) lists every published version,
+  newest first, the running one marked *Installed*, with Reload; a version an appcast offers that GitHub
+  does not list yet is added from the appcast.
+
+The requests are plain anonymous GETs (no token, no cookie, User-Agent `AlphaReplica/<version>`, 15 s
+timeout for the API). Notes render headings, lists and inline formatting; only `https` links without a
+user or password stay clickable (`ReleaseNotesText`, AlphaShared's rule). A leading
+`## AlphaReplica <version>` line is not repeated under the version's title. Write the notes for users:
+what changed for them, a few bullets, no internal names, paths or hosts — they are public.

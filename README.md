@@ -47,7 +47,8 @@ copy certificate and a picture report. GPL-3.0.
   as unreadable. See SPEC.md §3.2b.
 - **Automatic updates** — from this repository's releases, read anonymously; installed only if signed
   by the same Developer ID team, notarized and newer, never while copies run
-  ([docs/releasing.md](docs/releasing.md)).
+  ([docs/releasing.md](docs/releasing.md)). The update window shows the notes of every version since
+  the running one; *Help › Release Notes…* lists them all.
 - **ARRIRAW → HDE** — "Create HDE" on a sealed ALEXA 35/265 card, via ARRI's `arrirawhde`
   (installed by the user): encoded once from the RAID copy, then copied and sealed elsewhere.
 
@@ -70,6 +71,8 @@ scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (loca
                                                   # TAPE: two drives at work; --pane 1 CATALOGUE, --left 1 FIND & RESTORE
 .build/debug/AlphaReplica --snapshot-tape-states out.png   # one drive card per state (free, mounted, writing, asked, held…)
 .build/debug/AlphaReplica --snapshot-tape-drive out.png [--erase]   # DRIVES and the Format / Erase sheet
+.build/debug/AlphaReplica --snapshot-update out.png [--beta] [--offline]          # the update window, three versions skipped
+.build/debug/AlphaReplica --snapshot-release-notes out.png [--beta] [--offline]   # Help › Release Notes…
 ```
 
 Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2). rclone 1.76.0 (MIT) is
