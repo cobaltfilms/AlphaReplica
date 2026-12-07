@@ -113,8 +113,8 @@ final class TapeFinalReviewTests: XCTestCase {
         XCTAssertTrue(TapeCatalog.isValidCopy(copy, files: 6))
         XCTAssertEqual(scalar(copy, "PRAGMA integrity_check"), "ok")
         XCTAssertEqual(scalar(copy, "SELECT count(*) FROM files WHERE path LIKE '%' || char(768) || '%'"), "3", "the copy is the file as it was")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path + ".partial"))
-        XCTAssertEqual(scalar(url, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"), "erased,files,nfc_pending,tapes")
+        XCTAssertEqual(temporaries(beside: copy), [])
+        XCTAssertEqual(scalar(url, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"), "erased,files,nfc_pending,sqlite_sequence,tapes")
         cat = nil
 
         // Opened again: nothing to merge, nothing written.
@@ -150,24 +150,26 @@ final class TapeFinalReviewTests: XCTestCase {
         XCTAssertThrowsError(try cat2.mergeDecomposedPaths()) { XCTAssertTrue("\($0)".contains("not copied"), "\($0)") }
         XCTAssertEqual(scalar(url2, "SELECT count(*) FROM files WHERE path LIKE '%' || char(768) || '%'"), "3", "nothing merged without a copy")
         XCTAssertTrue(try cat2.hasPathsToMerge(), "tried again at the next opening")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: url2.path + ".before-nfc.partial"))
+        XCTAssertEqual(temporaries(beside: URL(fileURLWithPath: url2.path + ".before-nfc")), [])
     }
 
     /// M3. An empty or partial file at the copy's name (a copy cut short) is not a copy: replaced. A
-    /// stale temporary is removed first.
+    /// stale temporary (of a process that has ended) is removed first.
     func testM3AnEmptyOrPartialCopyIsReplaced() throws {
         for junk in [Data(), Data("SQLite format 3\u{0}".utf8) + Data(repeating: 0, count: 100)] {
             let url = root.appendingPathComponent("\(UUID().uuidString).sqlite")
             oldCatalogue(url)
             try junk.write(to: URL(fileURLWithPath: url.path + ".before-nfc"))
-            try Data("stale".utf8).write(to: URL(fileURLWithPath: url.path + ".before-nfc.partial"))
+            let stale = URL(fileURLWithPath: url.path + ".before-nfc.\(try endedProcess())-1.partial")
+            try Data("stale".utf8).write(to: stale)
             let cat = try TapeCatalog(url: url)
             XCTAssertFalse(TapeCatalog.isValidCopy(cat.beforeNFCURL))
             let m = try cat.mergeDecomposedPaths()
             XCTAssertEqual(m.rows, 3)
             XCTAssertEqual(m.copy, cat.beforeNFCURL, "the invalid file is replaced, not kept as the first copy")
             XCTAssertTrue(TapeCatalog.isValidCopy(cat.beforeNFCURL, files: 6))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path + ".before-nfc.partial"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+            XCTAssertEqual(temporaries(beside: cat.beforeNFCURL), [])
             XCTAssertFalse(FileManager.default.fileExists(atPath: cat.latestBeforeNFCURL.path))
         }
     }

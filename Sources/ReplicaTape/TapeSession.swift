@@ -60,6 +60,10 @@ public final class TapeSession {
 
     public func cancel() { cancelled = true; engine?.cancel() }
 
+    /// Why an item a stop left unsealed failed. Not the copy engine's "resume the job": a tape
+    /// session is not resumed, it is run again; what it sealed stays on the tape and in the catalogue.
+    public static let stoppedWhy = "Stopped: not sealed on the tape. Run the session again to write it; what is already sealed stays."
+
     /// Write `units` onto the tape loaded in `drive`, which must be `tape` (or blank when `formatIfBlank`).
     /// A unit whose tape path is not a plain relative path, or whose source lies outside
     /// `allowedSourceRoots` (when that list is not empty), is refused before the drive is touched.
@@ -198,7 +202,7 @@ public final class TapeSession {
             do { try stillMounted() } catch { stop(error) }
         }
         for u in units {
-            if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            if cancelled { result.failedUnits.append((u.name, Self.stoppedWhy)); continue }
             checkBeforeNext()
             if let why = result.stopped { result.failedUnits.append((u.name, why)); continue }
             watch.rearm()   // the item's first chunk is checked
@@ -222,6 +226,7 @@ public final class TapeSession {
                 // The engine reports a failed check as a failed read of the source: the check's own
                 // reason is the item's, and the session stops.
                 if let f = watch.failure { stop(f); result.failedUnits.append((u.name, result.stopped!)) }
+                else if case CopyError.cancelled = error { result.failedUnits.append((u.name, Self.stoppedWhy)) }
                 else { result.failedUnits.append((u.name, "\(error)")) }
             }
         }
@@ -246,7 +251,7 @@ public final class TapeSession {
         }
 
         for (u, spec, dest) in written {
-            if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
+            if cancelled { result.failedUnits.append((u.name, Self.stoppedWhy)); continue }
             checkBeforeNext()
             if let why = result.stopped { result.failedUnits.append((u.name, why)); continue }
             watch.rearm()
@@ -285,6 +290,7 @@ public final class TapeSession {
                 }
             } catch {
                 if let f = watch.failure { stop(f); result.failedUnits.append((u.name, result.stopped!)) }
+                else if case CopyError.cancelled = error { result.failedUnits.append((u.name, Self.stoppedWhy)) }
                 else { result.failedUnits.append((u.name, "\(error)")) }
             }
         }

@@ -103,7 +103,9 @@ public final class TapeCatalog {
 
     /// The catalogue's schema (`PRAGMA user_version`): 2 since paths are kept in NFC, 3 since rows
     /// another writer adds are watched (`nfc_pending`). A file of an earlier version gets what it
-    /// lacks when it is opened; its rows are then looked at once by `mergeDecomposedPaths`.
+    /// lacks when it is opened; its rows are then looked at once by `mergeDecomposedPaths`. A file a
+    /// development build created at schema 3 with an `nfc_pending` whose ids could be reused gets the
+    /// table again, its notes kept under the same ids.
     static let schemaVersion: Int32 = 3
 
     /// The first copy of the catalogue taken before decomposed paths were merged (kept for good).
@@ -139,6 +141,17 @@ public final class TapeCatalog {
             if try schemaIsOld() {
                 try transaction(keepNotes: true) {
                     let version = try userVersionLocked()
+                    // An `nfc_pending` without AUTOINCREMENT (a development build's schema 3): its notes
+                    // are set aside, the table and its triggers made again, the notes put back.
+                    let rebuild = try nfcPendingReusesIdsLocked()
+                    if rebuild {
+                        try execLocked("""
+                        CREATE TEMP TABLE nfc_pending_kept AS SELECT rowid AS id, tape, path FROM nfc_pending;
+                        DROP TRIGGER IF EXISTS files_nfc_insert;
+                        DROP TRIGGER IF EXISTS files_nfc_update;
+                        DROP TABLE nfc_pending;
+                        """)
+                    }
                     try execLocked("""
                     CREATE TABLE IF NOT EXISTS tapes(name TEXT PRIMARY KEY, generation INTEGER, capacity INTEGER NOT NULL DEFAULT 0,
                         origin TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', updated REAL NOT NULL, formatted REAL);
@@ -148,6 +161,12 @@ public final class TapeCatalog {
                     CREATE TABLE IF NOT EXISTS erased(name TEXT PRIMARY KEY, erased REAL NOT NULL, renamed TEXT);
                     \(Self.watchSQL)
                     """)
+                    if rebuild {
+                        try execLocked("""
+                        INSERT INTO nfc_pending(id, tape, path) SELECT id, tape, path FROM nfc_pending_kept ORDER BY id;
+                        DROP TABLE temp.nfc_pending_kept;
+                        """)
+                    }
                     // Before 0.3 the tapes table had no format date.
                     if !(try columnsLocked("tapes")).contains("formatted") { try execLocked("ALTER TABLE tapes ADD COLUMN formatted REAL") }
                     // Before schema 3 nothing watched the rows: each one is looked at once (the mark
@@ -170,9 +189,11 @@ public final class TapeCatalog {
     /// without knowing it, note every row added or renamed with a path that is not plain ASCII
     /// (ASCII is always NFC) in `nfc_pending`; `mergeDecomposedPaths` looks at those rows only.
     /// AlphaReplica's own writes are all NFC: what its triggers note within its own transactions is
-    /// forgotten before they commit (`forgetOwnNotesLocked`).
+    /// forgotten before they commit (`forgetOwnNotesLocked`). A note's id is never given again, even
+    /// once the table is empty (AUTOINCREMENT): a merge that read the notes up to an id deletes those
+    /// and never one noted after it read them.
     static let watchSQL = """
-        CREATE TABLE IF NOT EXISTS nfc_pending(tape TEXT NOT NULL, path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS nfc_pending(id INTEGER PRIMARY KEY AUTOINCREMENT, tape TEXT NOT NULL, path TEXT NOT NULL);
         CREATE TRIGGER IF NOT EXISTS files_nfc_insert AFTER INSERT ON files WHEN NEW.path GLOB '*[^ -~]*'
             BEGIN INSERT INTO nfc_pending(tape, path) VALUES(NEW.tape, NEW.path); END;
         CREATE TRIGGER IF NOT EXISTS files_nfc_update AFTER UPDATE OF path ON files WHEN NEW.path GLOB '*[^ -~]*'
@@ -186,8 +207,17 @@ public final class TapeCatalog {
         try query("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')", []) { if let n = Self.text($0, 0) { names.insert(n) } }
         guard names.isSuperset(of: ["tapes", "files", "files_name", "erased", "nfc_pending", "files_nfc_insert", "files_nfc_update"]) else { return true }
         lock.lock(); defer { lock.unlock() }
-        guard try userVersionLocked() >= Self.schemaVersion else { return true }
+        guard try userVersionLocked() >= Self.schemaVersion, try !nfcPendingReusesIdsLocked() else { return true }
         return !(try columnsLocked("tapes")).contains("formatted")
+    }
+
+    /// Whether `nfc_pending` exists without AUTOINCREMENT (a development build's schema 3): ids of
+    /// notes deleted could be given again.
+    private func nfcPendingReusesIdsLocked() throws -> Bool {
+        let st = try prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nfc_pending'", [])
+        defer { sqlite3_finalize(st) }
+        guard sqlite3_step(st) == SQLITE_ROW else { return false }
+        return !(Self.text(st, 0) ?? "").uppercased().contains("AUTOINCREMENT")
     }
 
     private func userVersionLocked() throws -> Int32 {
@@ -221,7 +251,7 @@ public final class TapeCatalog {
 
     /// Whether rows may be stored decomposed — an earlier catalogue not looked at yet, or rows an
     /// earlier AlphaReplica added since the last merge —, so `mergeDecomposedPaths` has work.
-    /// One indexed read: cheap enough at every opening.
+    /// One row read (`LIMIT 1`): cheap enough at every opening.
     public func hasPathsToMerge() throws -> Bool {
         lock.lock(); defer { lock.unlock() }
         return try existsLocked("SELECT 1 FROM nfc_pending LIMIT 1")
@@ -238,11 +268,16 @@ public final class TapeCatalog {
     /// forms, the two become one row (`merged`). Looks at the rows noted in `nfc_pending` only, or
     /// at every row not plain ASCII once after an upgrade. When a row is about to change, a copy of
     /// the file is taken first and verified (`copyBeforeMerge`); without it nothing changes. Rows
-    /// are merged a thousand per transaction, so another writer (the CLI, or 0.2.8 which waits for
-    /// nobody) is held up a moment only. Slow on a large catalogue the first time (seconds per
-    /// million rows): the app runs it away from the main thread, on its own connection.
+    /// are merged a thousand per transaction, with a pause after each as long as it took (10 to 100
+    /// ms): a writer that waits (the app, the CLI) gets in between two of them. AlphaReplica 0.2.8
+    /// waits for nobody: a write of it that comes during a transaction is refused, so on a large old
+    /// catalogue it is refused often for as long as the merge runs (a merge of 600,000 rows without
+    /// the pause refused most of its writes for 25 s); the pause lets in those that come between two
+    /// transactions, and makes the merge up to twice as long. Slow on a large catalogue the first
+    /// time: the app runs it away from the main thread, on its own connection.
+    /// `willMerge` is told how many rows are about to be looked at, before the copy is taken.
     @discardableResult
-    public func mergeDecomposedPaths() throws -> NFCMerge {
+    public func mergeDecomposedPaths(willMerge: (Int) -> Void = { _ in }) throws -> NFCMerge {
         var upTo: Int64 = 0, everything = false
         do {
             lock.lock(); defer { lock.unlock() }
@@ -260,18 +295,25 @@ public final class TapeCatalog {
         }
         var copy: URL?
         var changed = 0
+        var pause: TimeInterval = 0.01
         if !candidates.isEmpty {
+            willMerge(candidates.count)
             copy = try copyBeforeMerge()
             var i = 0
             while i < candidates.count {
+                if i > 0 { Thread.sleep(forTimeInterval: pause) }
                 let chunk = candidates[i..<min(i + 1000, candidates.count)]
+                let start = Date()
                 try transaction {
                     for c in chunk where try mergeOneLocked(tape: c.tape, path: c.path) { changed += 1 }
                 }
+                pause = min(0.1, max(0.01, Date().timeIntervalSince(start)))
                 i += chunk.count
             }
         }
-        // Rows noted meanwhile (after `upTo`) wait for the next merge.
+        // The notes this merge read: ids are never given again (AUTOINCREMENT), so a note added
+        // meanwhile, even after another merge emptied the table, is above `upTo` and waits for the
+        // next merge.
         try run("DELETE FROM nfc_pending WHERE rowid <= ?", [.int(upTo)])
         return NFCMerge(rows: changed, copy: copy)
     }
@@ -297,18 +339,27 @@ public final class TapeCatalog {
     /// Before rows are merged, a copy of the catalogue: the first one at `beforeNFCURL`, kept for
     /// good once it is a valid catalogue; any later one at `latestBeforeNFCURL`. A file already at
     /// `beforeNFCURL` that is not a valid catalogue (an empty or partial file a copy that was cut
-    /// short left, a link) is replaced.
+    /// short left, a link) is replaced. Two merges at once (the app and the CLI) take their copies
+    /// one after the other (`<catalogue>.before-nfc.lock`): the second sees the first copy and
+    /// writes the later one, never over the first.
     func copyBeforeMerge() throws -> URL {
+        let fd = open(url.path + ".before-nfc.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw CatalogError("The catalogue was not copied (its lock beside it cannot be opened: \(String(cString: strerror(errno)))); its paths are not merged, nothing changed.") }
+        defer { close(fd) }   // closing releases the lock
+        while flock(fd, LOCK_EX) != 0 { guard errno == EINTR else { throw CatalogError("The catalogue was not copied (its lock: \(String(cString: strerror(errno)))); its paths are not merged, nothing changed.") } }
         let target = Self.isValidCopy(beforeNFCURL) ? latestBeforeNFCURL : beforeNFCURL
         try copy(to: target)
         return target
     }
 
-    /// `VACUUM INTO` a temporary name beside `target` (a stale one is removed first), checked —
+    /// `VACUUM INTO` a temporary name beside `target`, of this process and this copy alone
+    /// (`<target>.<pid>-<n>.partial`: two copies at once never write the same file), checked —
     /// it opens, `quick_check` says ok, it holds as many files as the catalogue —, flushed to the
-    /// disk, then renamed to `target` in one step: `target` is never a partial copy.
+    /// disk, then renamed to `target` in one step: `target` is never a partial copy. Temporaries a
+    /// process that has ended left beside `target` are removed first; another live process's never.
     func copy(to target: URL) throws {
-        let temp = URL(fileURLWithPath: target.path + ".partial")
+        Self.removeStaleTemporaries(of: target)
+        let temp = URL(fileURLWithPath: target.path + ".\(getpid())-\(Self.copyCounter.next()).partial")
         func removeTemp() throws {
             for p in [temp.path, temp.path + "-journal", temp.path + "-wal", temp.path + "-shm"] {
                 var st = stat()
@@ -337,6 +388,28 @@ public final class TapeCatalog {
         }
         try? removeTemp()
         throw CatalogError("The catalogue was not copied to \(target.path) (\(why)); its paths are not merged, nothing changed.")
+    }
+
+    private static let copyCounter = Counter()
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock(); private var n = 0
+        func next() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
+    }
+
+    /// Removes `<target>.<pid>-<n>.partial` (and its `-journal`, `-wal`, `-shm`) left by a process
+    /// that has ended; a live process's temporaries, and every other file, are left alone.
+    static func removeStaleTemporaries(of target: URL) {
+        let dir = target.deletingLastPathComponent(), prefix = target.lastPathComponent + "."
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix(prefix) {
+            let rest = name.dropFirst(prefix.count)
+            guard let dash = rest.firstIndex(of: "-"), let pid = pid_t(rest[..<dash]), pid > 0, pid != getpid() else { continue }
+            let after = rest[rest.index(after: dash)...], digits = after.prefix { $0.isASCII && $0.isNumber }
+            guard !digits.isEmpty, [".partial", ".partial-journal", ".partial-wal", ".partial-shm"].contains(String(after.dropFirst(digits.count))) else { continue }
+            guard kill(pid, 0) != 0, errno == ESRCH else { continue }   // alive, or not ours to ask: kept
+            let p = dir.appendingPathComponent(name).path
+            var st = stat()
+            if lstat(p, &st) == 0, st.st_mode & S_IFMT == S_IFREG || st.st_mode & S_IFMT == S_IFLNK { unlink(p) }
+        }
     }
 
     /// A copy of the catalogue that can be relied on: a plain file (not a link), an SQLite database

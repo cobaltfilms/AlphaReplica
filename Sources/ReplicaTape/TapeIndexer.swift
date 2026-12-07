@@ -45,11 +45,16 @@ public final class TapeIndexer {
     /// The tape's own index, the one file AlphaReplica keeps on it and never lists.
     public static func ownIndexPath(_ tape: String) -> String { "AlphaReplica/\(TapeName.safeFileName(tape)).jsonl" }
 
+    /// A file a write had not finished (`<name>.replica-partial`, renamed to `<name>` once whole): never listed.
+    public static func isPartial(_ path: String) -> Bool { path.hasSuffix(".replica-partial") }
+
     public func cancel() { lock.lock(); stopped = true; lock.unlock() }
     var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
 
     /// The tape's files as catalogue rows, sorted by path: every file, hidden ones and those under
-    /// `AlphaReplica/` included, except the tape's own index (`ownIndexPath`). Links are neither
+    /// `AlphaReplica/` included, except the tape's own index (`ownIndexPath`) and the
+    /// `.replica-partial` a stopped write left (`isPartial`: not a file of the tape; the next write
+    /// of its item replaces it, and a catalogue listing it would name a file that is gone). Links are neither
     /// followed nor listed. Hashes come from the tape's own index when it lists the file with the
     /// same size. Throws when any folder or file cannot be read, or the mount goes away: a list is
     /// whole or it is not given.
@@ -80,7 +85,7 @@ public final class TapeIndexer {
             let rel = String(path.dropFirst(base.count + 1))
             let v: URLResourceValues
             do { v = try u.resourceValues(forKeys: Set(keys)) } catch { throw TapeError("\(tape): \(rel): \(error.localizedDescription)") }
-            guard v.isRegularFile == true, v.isSymbolicLink != true, rel != skip else { continue }
+            guard v.isRegularFile == true, v.isSymbolicLink != true, rel != skip, !Self.isPartial(rel) else { continue }
             let size = UInt64(max(0, v.fileSize ?? 0))
             let k = known[TapeCatalog.key(rel)].flatMap { $0.size == size ? $0 : nil }
             rows.append(TapeCatalog.FileRow(tape: tape, path: rel, size: size, modified: v.contentModificationDate.map(Self.toSecond),

@@ -761,7 +761,7 @@ func main() -> Int32 {
             var lastLine = Date()
             let session = TapeSession(driver: driver, catalog: catalog)
             session.holdFullSpeed = !a.flags.contains("--no-full-speed")
-            // Ctrl-C or a TERM (a logout, launchd, kill) stops the session as Stop does in the app:
+            // Ctrl-C, a TERM (a logout, launchd, kill) or a HUP (the SSH session dropped) stops the session as Stop does in the app:
             // nothing more is written, and the tape is unmounted cleanly, LTFS writing its last index.
             // A second one quits at once: the tape then stays mounted (the next look at the drive
             // unmounts it).
@@ -907,16 +907,22 @@ func main() -> Int32 {
     }
 }
 
-/// SIGINT and SIGTERM, caught while a tape session runs: the first calls `stop` (on a background
-/// queue), the next quits at once (status 130, or 143 for a TERM).
+/// SIGINT, SIGTERM and SIGHUP (the SSH session or terminal that started it went away), caught while
+/// a tape session runs: the first calls `stop` (on a background queue), the next quits at once
+/// (status 130, or 143 for a TERM). A HUP never quits at once: a dropped session often sends two
+/// (the terminal's, then the shell's to its jobs), and a later one is ignored. SIGPIPE is ignored
+/// meanwhile: a line printed to a terminal or pipe that is gone fails instead of killing the session
+/// in the middle of a write.
 final class SignalStops {
     private let sources: [DispatchSourceSignal]
     private let lock = NSLock()
     private var count = 0
+    private let pipe: sig_t?
     init(stop: @escaping (String) -> Void) {
         var list: [DispatchSourceSignal] = []
         let box = Box()
-        for (sig, name) in [(SIGINT, "Interrupted"), (SIGTERM, "Terminated")] {
+        pipe = signal(SIGPIPE, SIG_IGN)
+        for (sig, name) in [(SIGINT, "Interrupted"), (SIGTERM, "Terminated"), (SIGHUP, "Hung up")] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
             src.setEventHandler { box.owner?.received(sig, name, stop) }
@@ -928,14 +934,16 @@ final class SignalStops {
     }
     private final class Box { weak var owner: SignalStops? }
     private func received(_ sig: Int32, _ name: String, _ stop: (String) -> Void) {
-        lock.lock(); count += 1; let n = count; lock.unlock()
+        lock.lock()
+        if sig == SIGHUP && count > 0 { lock.unlock(); return }
+        count += 1; let n = count; lock.unlock()
         if n == 1 { stop(name); return }
         stderr("\nQuitting now; the tape stays mounted.")
         exit(128 + sig)
     }
     func cancel() {
         for s in sources { s.cancel() }
-        signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL)
+        signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGHUP, SIG_DFL); signal(SIGPIPE, pipe)
     }
 }
 
@@ -946,7 +954,10 @@ func openCatalog(_ a: Args) throws -> TapeCatalog {
     let c = try TapeCatalog(url: catalogURL(a))
     if (try? c.hasPathsToMerge()) == true {
         do {
-            let m = try c.mergeDecomposedPaths()
+            let m = try c.mergeDecomposedPaths { n in
+                // A large old catalogue takes a while, and an older AlphaReplica writing meanwhile may be refused.
+                if n >= 10_000 { stderr("replica: merging \(n) catalogue paths an earlier version stored decomposed into Unicode NFC, after a copy of the file; this takes a while (a minute or more for a million rows), and AlphaReplica 0.2.8 writing to the catalogue meanwhile may be refused.") }
+            }
             if m.rows > 0 {
                 stderr("replica: \(m.rows) catalogue paths were stored decomposed and are now in Unicode NFC (one row per file); the file as it was is kept at \(t(m.copy?.path ?? "")). Write the export again (replica catalog export) so readers see the same paths.")
             }
