@@ -38,7 +38,9 @@ Four rules shape it:
 ```
 
 - `path` is relative to the tape root, `/`-separated, in Unicode's composed form (NFC, as LTFS
-  stores names; from 0.3).
+  stores names; from 0.3). A catalogue written before 0.3 (Canister imports and LTFS listings give
+  names decomposed) is brought to NFC once when 0.3 opens it, the two rows of one file merged; the
+  export is then written again, so a reader may see a tape's paths change form once.
 - `origin` is `replica` (written by AlphaReplica) or `canister` (imported).
 - `xxh64` is always present for tapes AlphaReplica writes (what Canister-era tools and
   Cockpit's importer read); `xxh128` too. Canister imports carry `xxh64` only.
@@ -67,7 +69,10 @@ What a reader can rely on (precisions of 2026-12-07, after the review of Cockpit
   again later.
 - **A `.jsonl` that `tapes.json` does not name is stale** (a tape erased or removed from the
   catalogue): ignore it. From 0.3 the export deletes them — except when the catalogue lists no tape
-  at all (a new or wrong catalogue must not empty an export folder).
+  at all (a new or wrong catalogue must not empty an export folder): it then deletes nothing and
+  leaves an existing `tapes.json` and `erased.json` as they are.
+- A simulated library (Settings › Tape, `replica --simulated`) has its own catalogue and export,
+  inside the library: simulated tapes never appear here.
 - **`erased.json`** (from 0.3, review of 2026-12-07): the tapes AlphaReplica erased and formatted
   under another name, which no longer exist: `name`, `erased` (ISO 8601 UTC, to the second) and
   `renamed` (the name the cartridge bears now). A reader drops its own catalogue of such a tape
@@ -247,7 +252,7 @@ queued ───────────────▶ held ──────�
 ### Operator confirmation
 
 - **A restore starts on its own** once its tape is in an available drive. It reads the tape
-  through a read-only mount, writes only under the folders this Mac allows (§ 6), never replaces
+  through a read-only mount (§ 10: LTFS may still complete its index), writes only under the folders this Mac allows (§ 6), never replaces
   a file, and the person who asked is the one inserting the tape; nobody may be sitting at the
   archive Mac.
 - **A write waits for a click in AlphaReplica** (phase `waiting_for_operator`): the operator sees
@@ -258,7 +263,8 @@ queued ───────────────▶ held ──────�
   a non-empty *Archive only from* list (§ 11). The check that the loaded tape is the one named
   stays in every case.
 - **An eject starts on its own** (§ 7), and so does **an index** (§ 7b): it only reads the tape,
-  through a read-only mount, and writes nothing but AlphaReplica's catalogue and its export.
+  through a read-only mount, and writes nothing but AlphaReplica's catalogue and its export (LTFS
+  itself may complete its own index on the tape at mount or unmount: § 10, "read-only").
 - The operator can always stop a job in AlphaReplica, decline a write (result `refused`, code
   `declined_by_operator`), and switch *Accept jobs from Cockpit* off (AlphaReplica then reports
   `"accepting": false` and claims nothing).
@@ -436,10 +442,18 @@ Tapes:
   read from its LTFS index first, so the export (§ 1) goes on describing the whole tape. When that
   list cannot be read whole, nothing is written (`failed`).
 - **The tape is checked while it is written**: before each item, before each item is sealed and
-  about every second while writing, the tape must still be mounted, for writing, and be the volume
-  named. When it is not (unmounted, ejected, another tape), the session stops: nothing more is
-  written, every item not sealed by then fails with the reason, and the tape's own index is not
-  written.
+  about every second while writing (and at the first chunk of each item), the tape must still be
+  mounted, for writing, and be the volume named. The check before an item or a seal is the full
+  one (statfs and the volume name: on LTFS a statfs is a command to the drive); the one every
+  second asks the drive nothing (the mount root is still the device mounted there, and the
+  volume name, which LTFS answers from memory). A check that fails is tried twice more, half a
+  second apart; when it still fails (unmounted, ejected, another tape), the session stops at once
+  with that reason, even if a later check would pass: nothing more is written, every item not
+  sealed by then fails with the reason, and the tape's own index is not written. What a write put
+  in the mount point after the tape went away (on the archive Mac's own disk) is named in the
+  result and never deleted; AlphaReplica mounts no tape over it until somebody moves it away.
+- A tape LTFS mounts read-only though it was asked for writing is refused with LTFS's own
+  reason: write-protected cartridge, tape full, or a generation the drive only reads.
 - Formatting a blank tape reads the drive again right before `mkltfs`, under the drive's lock:
   a tape that is no longer blank is not formatted.
 - `spread`: each tape's batch starts as soon as its tape is in a free drive, and they need not
@@ -560,7 +574,8 @@ The planner then reads the new catalogue from the export (§ 1) as usual.
    destination. A request that cannot succeed is answered `refused` at once; nobody fetches a
    tape for nothing.
 2. **The tape**: found in an idle drive or asked for (§ 10), identified by name, mounted
-   **read-only**.
+   **read-only** (no file written; LTFS may still complete its own index, § 10 — only the
+   write-protect tab guarantees nothing is written).
 3. **Files already there**: a file that exists at its destination with the expected size and the
    expected hash is `skipped_identical`, and is not read from the tape. Any other file in the way
    is **left untouched** and the file fails (`exists_different`). Nothing is ever replaced or
@@ -641,7 +656,8 @@ whose catalogue was lost, one that comes back from elsewhere — without writing
 
 What AlphaReplica does:
 
-1. `mounting`: the tape is mounted **read-only** and its name read.
+1. `mounting`: the tape is mounted **read-only** and its name read (§ 10 on what LTFS may still
+   write; a write-protected tape is indexed the same way).
 2. `indexing`: every file of the volume is listed from the mount — path, size, modification
    date — which reads only the LTFS index, no file (a few minutes for a full tape). Hidden files
    are listed (a session archives them); only the tape's own index, `AlphaReplica/<TAPE>.jsonl`, is
@@ -743,8 +759,22 @@ For each tape a job needs, in this order:
 - **Before any use the tape is identified again**: what a drive was last seen holding is never
   trusted to write or restore.
 - A drive another program holds is never opened, not even to read a name: an `ltfs` mount, and
-  from 0.3 an `mkltfs` or `ltfsck` at work, seen in the process list. Who holds each drive is asked
-  again at every look, without opening any. AlphaReplica unmounts only a tape it mounted itself.
+  from 0.3 an `mkltfs` or `ltfsck` at work, seen in the process list (`mkltfs` names its drive with
+  `-d`/`--device`; `ltfsck` has no such option and takes the drive as its first operand,
+  `ltfsck 1`). Who holds each drive is asked again at every look, without opening any.
+  AlphaReplica unmounts only a tape it mounted itself, or a mount an AlphaReplica left behind when
+  it quit or crashed (its `ltfs` then belongs to launchd); never an `ltfs` another living process
+  started.
+
+**What "read-only" means here.** Restores (§ 6), indexes (§ 7b), ejects (§ 7) and the look that
+reads a tape's name mount it with LTFS's `-o ro`: AlphaReplica writes no file on it. LTFS itself
+may still write an index on the tape: at mount, when it finds the last index only in the data
+partition (a session that ended without unmounting: it copies it to the index partition,
+"Recovery", message 11022I) or repairs an inconsistent volume, and at unmount, when the current
+index is not in the index partition (LTFS 2.4, `libltfs/ltfs.c`). That is LTFS completing what an
+earlier session wrote, not new content, but it is a write. **Only the cartridge's write-protect
+tab guarantees that nothing is written**: a tape from elsewhere, or one whose state is in doubt,
+should be write-protected before it goes in; LTFS then mounts it read-only and still reads it.
 
 ## 11. Security
 
@@ -753,7 +783,8 @@ For each tape a job needs, in this order:
   - read, onto tapes somebody inserted, folders inside *Archive only from*, after the operator's
     click unless he allowed otherwise;
   - write restored files under *Restore only into*, without replacing any file;
-  - read a tape somebody inserted into its own catalogue (an index, read-only);
+  - read a tape somebody inserted into its own catalogue (an index, read-only mount — see § 10 on
+    what LTFS may still write);
   - eject an idle tape named exactly.
 
   It cannot erase or reformat a tape that holds a volume, write on a tape other than the one
@@ -863,7 +894,8 @@ planner and AlphaReplica need not be updated the same day.
   The precisions marked "from 0.3" (`formatted`, `origin`, `updated` at a session's end, stale
   `.jsonl` deleted, a tape described whole before an append) are implemented on `main` since
   2026-12-07 (`SPEC.md` § 3.8, step 1) and ship with 0.3; `erased.json`, NFC paths and the
-  whole-or-nothing listing since the review of the same day.
+  whole-or-nothing listing since the review of the same day; the one-time NFC migration of an
+  earlier catalogue, and an empty catalogue leaving `tapes.json` alone, since the second review.
 - Version 1 (§ 12): implemented on both sides (`ReplicaTape/CockpitBridge.swift`; Cockpit's two
   routes), in use since 2026-12-04.
 - Version 2 (§ 2 to § 11): **designed, to do** on both sides (the `index` kind, § 7b, added

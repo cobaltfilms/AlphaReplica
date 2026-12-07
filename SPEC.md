@@ -427,6 +427,11 @@ progress: § 3.8, and the contract in `docs/bridge.md` (version 2).
   tape nothing has mounted. A restore asks for the tape to be ejected once it is over (`eject: true`);
   a write never does (Paul, 2026-12-07). A tape is always identified again before it is used; AlphaReplica never
   writes a tape that is not the one named and never erases one for a job; a restore mounts read-only.
+  **Read-only is LTFS's `-o ro`, not a guarantee**: AlphaReplica writes no file, but LTFS may still
+  write an index on the tape at mount (it copies an index left only in the data partition to the
+  index partition, "Recovery", or repairs an inconsistent volume) and at unmount (when the current
+  index is not in the index partition). Only the cartridge's write-protect tab guarantees nothing is
+  written (`docs/bridge.md` § 10). This holds for restores, indexes, ejects and every look at a tape.
 - **Index a tape** (Paul, 2026-12-07): a job `index` (`docs/bridge.md` § 7b) takes an available
   drive, mounts the tape read-only, lists every file (path, size, date) from the LTFS index and,
   with `hash: true`, reads every file for xxh64 and xxh128 (some 11 hours for a full LTO-8). The
@@ -569,7 +574,7 @@ production tape without Paul.
      `TapeDriver.verifyMount` (LTFS: statfs says an `ltfs` mount at the mount point, writable when
      asked, volume name the tape's; this driver holds the drive): a session checks it before each
      item, before each seal and about every second while writing (`MountWatch` in the engine's
-     `beforeChunk`), and stops with `Result.stopped` — nothing more written, no tape index into a
+     `beforeChunk`; since the second review a cheaper check, below), and stops with `Result.stopped` — nothing more written, no tape index into a
      bare mount point. `--simulated` uses `LIBRARY/.catalogue/tapes.sqlite`, and the simulated
      format never removes a folder other than the erased tape's. `TapeIndexer` lists every file
      (hidden ones too) except `AlphaReplica/<TAPE>.jsonl`, throws on any unreadable folder or file
@@ -585,7 +590,8 @@ production tape without Paul.
      the drive unknown unless told what it holds. A claim waits 0.25 s for a lock someone only
      looks at (`holder`'s shared lock), a released lock file is emptied, and a remount keeps the
      claims as they are (`unmountClaimed`). `busyDrives` also sees `mkltfs` and `ltfsck`; the app
-     no longer runs `ltfs -o device_list` while a drive is held.
+     no longer runs `ltfs -o device_list` while a drive is held. (Corrected by the second review:
+     `ltfsck` has no `-d`; it takes the drive as its first operand, `ltfsck 1`.)
    - Catalogue. Rows kept for later are batches with tape, time and mode (index rows replayed
      `keepKnown`); a format or removal drops the tape's earlier batches; a format the catalogue
      cannot record after three tries waits as a batch, and if that fails too the error says the old
@@ -597,6 +603,44 @@ production tape without Paul.
      and adds kept rows in the background. One unreadable file no longer stops an index's hashing
      (`Result.unreadable`), and the start blocks are read once.
    - Tests: `TapeSafetyTests` (30, the reviewer's probes among them).
+   **Second review of steps 1–3** (2026-12-07; fixed the same day, simulated — the LTFS parts are
+   unchecked on real drives):
+   - A failed check stops the session (N1). `MountWatch` keeps its failure, and the session now stops
+     on it (`checkBeforeNext`) instead of asking the driver again, which could answer fine: no more
+     items written with folders and empty `.replica-partial`, no item reported as a failed read of
+     the source, no tape index. Every check is tried `mountTries` (3) times, `mountRetryPause`
+     (0.5 s) apart, before it counts (a statfs on LTFS is a drive operation). The watch is rearmed at
+     each item, so the item's first chunk is checked.
+   - Watch cost. The per-second check is `TapeDriver.verifyMountQuickly`: on LTFS a `stat` of the
+     mount root and of its parent (the root must be the device mounted there — recorded at mount —
+     not its parent's) and the `ltfs.volumeName` attribute, which LTFS answers from memory; no
+     statfs, which LTFS answers with TEST UNIT READY and a capacity query. `verifyMount` (statfs,
+     read-only flag, name) stays before each item and each seal.
+   - Bytes on the Mac's disk. Before every mount (`mountClaimed`) and after a stop, the bare mount
+     point is looked at (`clearBareMountPoint`): empty folders, empty `.replica-partial` and
+     `.DS_Store` are removed; anything else is described (paths, size), never deleted, and the
+     mount is refused until somebody moves it away. Not done: making the bare folder mode 0555 —
+     whether macFUSE still mounts on it was not checked (no FUSE mount on the development Mac).
+   - Catalogue (N2). Schema 2 (`PRAGMA user_version`): opening an earlier catalogue turns every
+     decomposed path into NFC once, in the opening's transaction, merging the rows of one file
+     (more hashes, then the later date; the other fills the gaps, hashes only for an equal size);
+     before, once, `VACUUM INTO tapes.sqlite.before-nfc` when any row changes. The app re-exports;
+     the CLI says so. An up-to-date catalogue is still only read.
+   - Drives. The app keeps the last full list of drives and marks the held ones (N3). A drive whose
+     look failed no longer hides an `insert` into an empty drive (N4). `tapeInfo` reads and unmounts
+     a mount left by an AlphaReplica that is gone (its `ltfs`, started with `-f`, stays a child of
+     the process that started it and is adopted by launchd, parent 1, when that process dies; one
+     started by this process but held by no driver counts too) and refuses one another living
+     process started. `busyDrives` parses `mkltfs` and `ltfsck` as their getopt_long does.
+   - Rows kept for later (N5). `addFiles` records a format of the same tape waiting beside the
+     catalogue first; if it still cannot, the rows wait behind it, dated after it, so `addPending`
+     applies the format first. `recordIndex` does the same; a waiting format older than the format
+     the catalogue knows is dropped.
+   - Smaller: a writable mount LTFS made read-only says why (its messages: 14019I write-protected,
+     14071I/14073I/14074I/12064E full, 14078I older generation); final unmount failures of sessions
+     and restores are reported; an empty catalogue leaves `tapes.json` and `erased.json` alone; the
+     app's simulated library uses `LIBRARY/.catalogue/tapes.sqlite` and `LIBRARY/.catalogue/export`.
+   - Tests: `TapeReview2Tests` (15; the reviewer's scenarios for N1 and N5 among them).
 4. **One session per drive in the app.** `TapeModel.swift` (sessions, progress and log per
    drive; `refreshDrive` leaves a drive in use alone; `settings.drive` becomes the drive proposed
    first), `FullSpeedHold.swift` (one hold shared by the sessions), `TapeWorkspace.swift` and
