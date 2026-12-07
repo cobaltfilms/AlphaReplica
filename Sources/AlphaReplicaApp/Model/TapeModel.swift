@@ -446,6 +446,7 @@ final class TapeModel: ObservableObject {
                         self.say("Restore from \(tape) is NOT verified", .error)
                         for m in res.catalogMismatches.prefix(10) { self.say("✗ \(m) differs from what was archived", .error) }
                     }
+                    for w in res.warnings { self.say(w, .warning) }
                 case .failure(let e): self.say("Restore failed: \(e)", .error)
                 }
             }

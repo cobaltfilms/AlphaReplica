@@ -49,6 +49,10 @@ public final class TapeSession {
     private var cancelled = false
     /// Keep the Mac out of its idle power state while writing (see `FullSpeedHold`).
     public var holdFullSpeed = true
+    /// A mount check that fails is tried this many times, this far apart, before the session stops:
+    /// on LTFS a check asks the drive, which may fail once without the tape going anywhere.
+    public var mountTries = 3
+    public var mountRetryPause: TimeInterval = 0.5
 
     public init(driver: TapeDriver, catalog: TapeCatalog, journal: Journal? = nil) {
         self.driver = driver; self.catalog = catalog; self.journal = journal
@@ -109,15 +113,28 @@ public final class TapeSession {
 
         onEvent(.status("Mounting \(tape)"))
         let root = try driver.mount(drive: drive)
-        defer { try? driver.unmount(drive: drive) }
+        // Unmounted at the end, where a failure is reported; on an early throw, here.
+        var unmounted = false
+        defer { if !unmounted { try? driver.unmount(drive: drive) } }
+        let tries = max(1, mountTries), pause = mountRetryPause
+        /// A check that fails is tried again (`mountTries`) before it counts.
+        func retried(_ check: () throws -> Void) throws {
+            for attempt in 1... {
+                do { return try check() } catch {
+                    if attempt >= tries { throw error }
+                    Thread.sleep(forTimeInterval: pause)
+                }
+            }
+        }
         // Before each item and each seal: still this tape, still mounted for writing (else a write
         // would land in the empty mount point, on the Mac's own disk).
-        let stillMounted = { try self.driver.verifyMount(drive: drive, root: root, tape: tape, writable: true) }
+        let stillMounted = { try retried { try self.driver.verifyMount(drive: drive, root: root, tape: tape, writable: true) } }
         try stillMounted()
-        // And while an item is written, about every second: a write stops within a buffer of the
-        // tape going away, instead of filling the Mac's disk until the next item.
+        // And while an item is written, about every second, and at the first chunk of each item: a
+        // write stops within a buffer of the tape going away, instead of filling the Mac's disk until
+        // the next item. This check is the cheap one (no statfs: no command to the drive).
         var hooks = baseHooks ?? CopyTestHooks()
-        let watch = MountWatch(check: stillMounted)
+        let watch = MountWatch { try retried { try self.driver.verifyMountQuickly(drive: drive, root: root, tape: tape) } }
         let previous = hooks.beforeChunk
         hooks.beforeChunk = { path, offset in try previous?(path, offset); try watch.check() }
 
@@ -173,10 +190,18 @@ public final class TapeSession {
         if hold?.start() == true { onEvent(.status("Keeping the Mac at full speed while writing")) }
         /// The tape went away: every item not sealed fails with the reason, and nothing more is written.
         func stop(_ error: Error) { if result.stopped == nil { result.stopped = "\(error)"; onEvent(.status("Stopped: \(error)")) } }
+        /// Before an item or a seal: a check the watch saw fail stops the session (it is never asked
+        /// again: a drive that answers once more is not a tape that came back); else the full check.
+        func checkBeforeNext() {
+            guard result.stopped == nil else { return }
+            if let f = watch.failure { stop(f); return }
+            do { try stillMounted() } catch { stop(error) }
+        }
         for u in units {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
-            if result.stopped == nil { do { try stillMounted() } catch { stop(error) } }
+            checkBeforeNext()
             if let why = result.stopped { result.failedUnits.append((u.name, why)); continue }
+            watch.rearm()   // the item's first chunk is checked
             let dest: URL
             do { dest = try TapePath.destination(for: u.pathOnTape, root: root) }
             catch { result.failedUnits.append((u.name, "\(error)")); continue }
@@ -190,10 +215,14 @@ public final class TapeSession {
                 if let why = r.destinations.first?.failures.first, r.destinations.first?.state != .copied {
                     onEvent(.status("\(u.name): written with errors (\(why.description)); read-back decides"))
                 }
+                if let f = watch.failure { stop(f); result.failedUnits.append((u.name, result.stopped!)); continue }
                 spec.options = opts
                 written.append((u, spec, dest))
             } catch {
-                result.failedUnits.append((u.name, "\(error)"))
+                // The engine reports a failed check as a failed read of the source: the check's own
+                // reason is the item's, and the session stops.
+                if let f = watch.failure { stop(f); result.failedUnits.append((u.name, result.stopped!)) }
+                else { result.failedUnits.append((u.name, "\(error)")) }
             }
         }
 
@@ -210,8 +239,9 @@ public final class TapeSession {
 
         for (u, spec, dest) in written {
             if cancelled { result.failedUnits.append((u.name, "stopped")); continue }
-            if result.stopped == nil { do { try stillMounted() } catch { stop(error) } }
+            checkBeforeNext()
             if let why = result.stopped { result.failedUnits.append((u.name, why)); continue }
+            watch.rearm()
             onEvent(.status("Reading back \(u.name) from \(tape)"))
             let engine = CopyEngine(journal: jobs)
             engine.hooks = hooks
@@ -226,7 +256,7 @@ public final class TapeSession {
                                         xxh64: h[.xxh64], xxh128: h[.xxh128])
                 }
                 // What was read back came from this tape only if it is still mounted.
-                if r.isSealed, result.stopped == nil { do { try stillMounted() } catch { stop(error) } }
+                if r.isSealed { checkBeforeNext() }
                 if let why = result.stopped {
                     result.failedUnits.append((u.name, why))
                 } else if r.isSealed {
@@ -246,18 +276,27 @@ public final class TapeSession {
                     result.failedUnits.append((u.name, r.destinations.first?.failures.first?.description ?? "not sealed"))
                 }
             } catch {
-                result.failedUnits.append((u.name, "\(error)"))
+                if let f = watch.failure { stop(f); result.failedUnits.append((u.name, result.stopped!)) }
+                else { result.failedUnits.append((u.name, "\(error)")) }
             }
         }
         self.engine = nil
         try? catalog.touch(tape)
 
         // The tape's own index of everything AlphaReplica knows is on it.
-        if result.stopped == nil, (try? stillMounted()) != nil {
+        checkBeforeNext()
+        if result.stopped == nil {
             onEvent(.status("Writing the tape index"))
             try? CatalogExport.writeJSONL(tape: tape, catalog: catalog,
                                           to: root.appendingPathComponent("AlphaReplica", isDirectory: true).appendingPathComponent("\(TapeName.safeFileName(tape)).jsonl"))
         }
+
+        // Unmounting writes LTFS's last index: a failure is the operator's to know.
+        unmounted = true
+        do { try driver.unmount(drive: drive) }
+        catch { result.warnings.append("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out, or LTFS's last index is not on it.") }
+        // A stop may have left bytes in the bare mount point, on the Mac's own disk: said, never deleted.
+        if result.stopped != nil, let problem = driver.bareMountPointProblem(drive: drive) { result.warnings.append(problem) }
         return result
     }
 
@@ -268,19 +307,24 @@ public final class TapeSession {
     }
 }
 
-/// Checks the mount at most once a second (each check is a statfs and an attribute read).
+/// Checks the mount at most once a second (the driver's quick check: on LTFS two `stat`s and an
+/// attribute LTFS answers from memory), and at the first call after `rearm`. A check that fails
+/// stays failed: every later call throws it, and the session stops on it (`failure`).
 final class MountWatch: @unchecked Sendable {
     private let lock = NSLock()
     private var last = Date.distantPast
-    private var failure: Error?
+    private var failed: Error?
     private let checkNow: () throws -> Void
     init(check: @escaping () throws -> Void) { checkNow = check }
+    var failure: Error? { lock.lock(); defer { lock.unlock() }; return failed }
+    /// The next call checks, however recent the last check.
+    func rearm() { lock.lock(); last = .distantPast; lock.unlock() }
     func check() throws {
         lock.lock(); defer { lock.unlock() }
-        if let failure { throw failure }
+        if let failed { throw failed }
         guard Date().timeIntervalSince(last) >= 1 else { return }
         last = Date()
-        do { try checkNow() } catch { failure = error; throw error }
+        do { try checkNow() } catch { failed = error; throw error }
     }
 }
 
@@ -290,6 +334,8 @@ public enum TapeRestore {
         public var copy: CopyResult
         /// Restored files whose hash differs from the catalogue's.
         public var catalogMismatches: [String]
+        /// Restored, but something to know (the tape could not be unmounted…).
+        public var warnings: [String] = []
         public var isVerified: Bool { copy.isSealed && catalogMismatches.isEmpty }
     }
 
@@ -302,7 +348,16 @@ public enum TapeRestore {
         guard loaded == tape else { throw TapeError("Insert \(tape) (the drive holds \(loaded ?? "a blank tape")).") }
         // Read-only: a restore never writes to the tape.
         let root = try driver.mount(drive: drive, readOnly: true)
-        defer { try? driver.unmount(drive: drive) }
+        var result: Result
+        do { result = try restoreMounted(root: root, paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog, destination: destination, onEvent: onEvent) }
+        catch { try? driver.unmount(drive: drive); throw error }
+        do { try driver.unmount(drive: drive) }
+        catch { result.warnings.append("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out.") }
+        return result
+    }
+
+    private static func restoreMounted(root: URL, paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
+                                       destination: URL, onEvent: @escaping (CopyEvent) -> Void) throws -> Result {
         try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false)
         let expected = try catalog.files(onTape: tape)
         let byPath = Dictionary(expected.map { (TapeCatalog.key($0.path), $0) }, uniquingKeysWith: { a, _ in a })

@@ -331,7 +331,7 @@ final class TapeSafetyTests: XCTestCase {
     func testBusyDrivesSeeFormatsAndChecksOfOtherPrograms() {
         let ps = """
           101 /usr/local/canister/bin/mkltfs --device=1 --volume-name=ARCLTO8_120 --tape-serial=261207
-          102 /opt/vendor/bin/ltfsck -d 2
+          102 /opt/vendor/bin/ltfsck 2
           103 /Applications/AlphaReplica.app/Contents/Helpers/LTFS/bin/mkltfs --config=/x/ltfs.conf --device=3 --volume-name=ARCLTO8_121
           104 /usr/bin/grep mkltfs
         """
@@ -581,4 +581,5 @@ final class Locked<T>: @unchecked Sendable {
     private let lock = NSLock(); private var v: T
     init(_ v: T) { self.v = v }
     var value: T { get { lock.lock(); defer { lock.unlock() }; return v } set { lock.lock(); v = newValue; lock.unlock() } }
+    func mutate(_ f: (inout T) -> Void) { lock.lock(); defer { lock.unlock() }; f(&v) }
 }
