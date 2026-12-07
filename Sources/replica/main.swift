@@ -87,6 +87,12 @@ USAGE
       state while writing (to compare: an Apple-silicon Mac feeds a Thunderbolt SAS adapter faster
       while its GPU works, so a tiny GPU task runs during the write).
 
+  replica tape format --name NAME [--drive N] [--serial XXXXXX] [--no-compression] [--no-discovery] [--erase CURRENT]
+      Format the tape in drive N (default 0) as AlphaReplica's TAPE pane does: LTFS, Discovery layout
+      (metadata.xml in the index partition) unless --no-discovery, compression on unless
+      --no-compression, serial = today (yyMMdd) unless given. A tape that already holds an LTFS volume
+      is destroyed only with --erase and that volume's exact name. Never opens a drive another program holds.
+
   replica drive [--json]
       Tape drives (model, firmware, adapter — read from macOS's inventory, the drive is not opened),
       firmware status against AlphaReplica's catalogue, macFUSE / LTFS / ITDT versions and the latest releases.
@@ -112,7 +118,7 @@ struct Args {
     var flags: Set<String> = []
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
                                       "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
-                                      "--tape", "--drive"]
+                                      "--tape", "--drive", "--name", "--serial", "--erase"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -606,8 +612,35 @@ func main() -> Int32 {
             }
             return checks.contains { $0.state == .failed } ? 1 : 0
 
+        case "tape" where a.positional.first == "format":
+            guard let name = a.value("--name") else { throw UsageError("tape format needs --name NAME") }
+            let drive = a.value("--drive") ?? "0"
+            if let b = LTFSDriver.busy(drive: drive) {
+                print("✗ drive \(t(drive)) is in use by \(t(b.owner)) (\(t(b.mountPoint))); nothing was done")
+                return 1
+            }
+            let d = LTFSDriver()
+            var format = TapeFormat(name: name, serial: a.value("--serial") ?? TapeFormat.defaultSerial(),
+                                    discovery: !a.flags.contains("--no-discovery"), netflix: a.flags.contains("--no-compression"))
+            if let why = format.problems.first { throw UsageError(why) }
+            print("Checking the tape in drive \(t(drive))")
+            if let current = try d.loadedTape(in: drive) {
+                guard a.value("--erase") == current else {
+                    print("✗ drive \(t(drive)) holds the LTFS volume \(t(current)): to destroy it, add --erase \(t(current)); nothing was done")
+                    return 1
+                }
+                format.erase = true
+            }
+            print("Formatting drive \(t(drive)) as \(t(name)) (serial \(format.serial)\(format.erase ? ", erasing the volume on it" : ""))")
+            let start = Date()
+            try d.format(drive: drive, format)
+            let now = try d.loadedTape(in: drive)
+            guard now == name else { print("✗ after formatting, drive \(t(drive)) reads \(t(now ?? "a blank tape"))"); return 1 }
+            print("✓ \(t(name)) formatted in \(Int(Date().timeIntervalSince(start))) s and mounted back")
+            return 0
+
         case "tape":
-            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write") }
+            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write or format") }
             let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
             guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
             let drive = a.value("--drive") ?? "0"
