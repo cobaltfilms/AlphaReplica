@@ -130,6 +130,31 @@ final class DriveLocks {
         return (counts[drive] ?? 0) > 0
     }
 
+    /// Opens the exclusive window over the one claim this driver holds on the drive (a mount's own
+    /// claim: no session, look or job nested in it), checked and taken in one step: while it is
+    /// open no other thread of this process claims the drive, and the drive's lock file stays
+    /// taken. `HeldHere` when the drive holds no claim, or more than one, or a window is open.
+    func claimExclusivelyOverOnlyClaim(_ drive: String) throws -> ExclusiveClaim {
+        lock.lock(); defer { lock.unlock() }
+        guard counts[drive] == 1, exclusive[drive] == nil, fds[drive] != nil else { throw HeldHere(drive: drive) }
+        counts[drive] = 2
+        let c = ExclusiveClaim(drive: drive)
+        exclusive[drive] = (c.token, pthread_self())
+        return c
+    }
+
+    /// A drive whose lock somebody holds — this driver (a session, a look, a probe, a firmware
+    /// update) or another AlphaReplica process — from the lock files in the folder, by drive.
+    func anyHeld() -> (drive: String, holder: DriveHolder)? {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+        for n in names where n.hasPrefix(".drive-") && n.hasSuffix(".lock") {
+            let drive = String(n.dropFirst(7).dropLast(5))
+            if isClaimed(drive) { return (drive, DriveHolder(owner: "this AlphaReplica", pid: getpid(), isAlphaReplica: true)) }
+            if let h = holder(drive) { return (drive, h) }
+        }
+        return nil
+    }
+
     /// Another process (or driver) holding the drive; nil when it is free or this driver has it.
     func holder(_ drive: String) -> DriveHolder? {
         if isClaimed(drive) { return nil }

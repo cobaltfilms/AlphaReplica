@@ -147,14 +147,16 @@ final class ProbeAnswerTests: ReviewCase {
         XCTAssertEqual(LTFSDriver.tapeTools(processList: "  8 itdt scan\n").map(\.owner), ["ITDT"])
     }
 
-    /// Step 0's raw probe: only to a drive AlphaReplica itself has mounted, never to another
-    /// program's, never while a tape tool runs.
+    /// Step 0's raw probe: only to a drive AlphaReplica itself has mounted (read-only since the
+    /// second review: `ProbeReview2Tests`), never to another program's, never while a tape tool runs.
     func testTheRawProbeOnlyGoesToOurOwnMount() throws {
         let fake = try FakeLTFS(root.appendingPathComponent("ltfs"), volume: "ARCLTO8_202")
         let sent = ReviewBox(0)
         var r = replica_probe_result(); r.ioReturn = Int32(bitPattern: 0xE00002C5)
         fake.drv.presenceProbe = { d in sent.mutate { $0 += 1 }; return TapeProbeAnswer(drive: d, rc: Int32(REPLICA_PROBE_NO_INTERFACE), result: r, milliseconds: 1) }
         guard case .notSent? = fake.drv.probeOwnMount(drive: "1")?.outcome else { return XCTFail("not mounted") }
+        let flag = fake.flag.path
+        fake.drv.mountStateOverride = { _ in FileManager.default.fileExists(atPath: flag) ? true : nil }   // read-only (the second review)
         _ = try fake.drv.mount(drive: "1", readOnly: true)
         XCTAssertEqual(fake.drv.probeOwnMount(drive: "1")?.outcome, .cannotOpen)
         XCTAssertEqual(sent.value, 1)

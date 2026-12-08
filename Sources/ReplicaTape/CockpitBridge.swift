@@ -169,8 +169,12 @@ public struct CockpitBridge: Sendable {
         public var message: String
         public init(code: Int, message: String) { self.code = code; self.message = message }
         public var description: String { "Cockpit answered \(code): \(message)" }
-        /// A refusal sending again will not change: a 4xx other than 408 (timeout) and 429 (too many requests).
-        public var isPermanent: Bool { (400..<500).contains(code) && code != 408 && code != 429 }
+        /// A refusal sending again will not change: the report itself is refused (400 malformed, 404
+        /// no such composition, 409 closed, 410 gone, 422 not accepted).
+        public var isPermanent: Bool { [400, 404, 409, 410, 422].contains(code) }
+        /// Not authorised (401, 403): the planner token (Settings › Tape › Cockpit bridge) is wrong or
+        /// expired. Not for good: sent again once the settings change, or at the next launch.
+        public var isUnauthorised: Bool { code == 401 || code == 403 }
     }
 
     static func check(_ resp: URLResponse, _ data: Data) throws {

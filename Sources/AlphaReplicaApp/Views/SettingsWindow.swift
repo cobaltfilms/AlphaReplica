@@ -272,10 +272,13 @@ struct TapeSettingsView: View {
             Text("Next new tape: \(tape.nextNewTapeName(0)). Usable capacity \(ByteCount.format(LTOGeneration.usable(app.settings.tape.generation))) (5 % kept for the LTFS index).")
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
             SectionLabel(title: "Cockpit bridge", note: "optional")
-            row("URL") { TextField("https://cockpit.local", text: $app.settings.tape.cockpitURL).textFieldStyle(.roundedBorder) }
+            row("URL") {
+                TextField("https://cockpit.local", text: $app.settings.tape.cockpitURL).textFieldStyle(.roundedBorder)
+                    .onChange(of: app.settings.tape.cockpitURL) { _, _ in tape.cockpitSettingsChanged() }
+            }
             row("Token") {
                 SecureField("kept in the keychain", text: $cockpitToken).textFieldStyle(.roundedBorder)
-                    .onChange(of: cockpitToken) { _, v in Keychain.set(v, account: "cockpit-token") }
+                    .onChange(of: cockpitToken) { _, v in Keychain.set(v, account: "cockpit-token"); tape.cockpitSettingsChanged() }
             }
             if let p = tape.cockpitProblem {
                 Text(p).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)

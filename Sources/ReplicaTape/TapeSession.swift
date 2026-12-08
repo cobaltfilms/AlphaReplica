@@ -82,6 +82,10 @@ public final class TapeSession {
     var cancelled = false
     /// Keep the Mac out of its idle power state while writing (see `FullSpeedHold`).
     public var holdFullSpeed = true
+    /// The drives the caller took over from a browse mount (`TapeDriver.takeOverBrowseMount`) and
+    /// holds for this session: only there does this driver's own claim let what AlphaReplica
+    /// remembers decide (`TapeLook.prepareForJob(tookOver:)`). Set by that caller only.
+    public var tookOver: Set<String> = []
     /// A mount check that fails is tried this many times, this far apart, before the session stops:
     /// on LTFS a check asks the drive, which may fail once without the tape going anywhere.
     public var mountTries = 3
@@ -127,7 +131,7 @@ public final class TapeSession {
             return Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
         }
         // A cartridge ejected into the drive's mouth is loaded again only if it is this very tape.
-        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: formatIfBlank ? nil : tape)
+        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: formatIfBlank ? nil : tape, tookOver: tookOver.contains(drive))
         // The drive is this session's from the first look to the last write: no other AlphaReplica
         // process (the CLI beside the app) can take it in between.
         try driver.claim(drive: drive)
@@ -438,11 +442,12 @@ public enum TapeRestore {
     /// tape's name from the drive seconds ago, so it is not read again before the restore's mount
     /// (that mount checks it: a different volume is not read). A cartridge ejected into the drive's
     /// mouth is loaded again only if it is the tape AlphaReplica ejected under this name
-    /// (`TapeLook.prepareForJob`).
+    /// (`TapeLook.prepareForJob`). `tookOver`: the caller took the drive over from its browse mount
+    /// and holds it (only it passes true).
     public static func restore(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
-                               destination: URL, eject: Bool = false, identified: Bool = false,
+                               destination: URL, eject: Bool = false, identified: Bool = false, tookOver: Bool = false,
                                onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
-        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: tape)
+        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: tape, tookOver: tookOver)
         var result = try restoreClaimed(paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog,
                                         destination: destination, identified: identified, onEvent: onEvent)
         // The eject comes once the restore's claim is given back (an eject claims the drive exclusively).

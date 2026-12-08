@@ -300,21 +300,28 @@ public enum TapeLook {
 ///   (the app and `replica`) never lose each other's entries.
 /// - A file that cannot be read is set aside (`.ejected.json.unreadable-<time>`, `problem` says
 ///   so), never read as empty and written over.
-/// - Entries are keyed by drive number and carry the drive's serial (when macOS's registry gives
-///   one): an entry whose serial is not the drive's now is ignored (the drives were renumbered: it
-///   belongs to another drive), and the entry of a drive found under another number is still its.
+/// - Entries are keyed by the drive's serial (`serial:<SN>`, from macOS's registry) when it is
+///   known, by its number only when it is not: a renumbering never makes one drive's entry erase or
+///   take another's. Each entry also carries the number and the serial it was ejected under; an
+///   entry under a number whose serial is another drive's is ignored, and, with no serial known now,
+///   the entry ejected under that number answers.
 public final class EjectedTapes {
     public struct Entry: Codable, Equatable, Sendable {
         public var tape: String
         public var at: Date
         /// The drive's serial number when it was ejected (nil: not known).
         public var serial: String?
-        public init(tape: String, at: Date, serial: String? = nil) { self.tape = tape; self.at = at; self.serial = serial }
+        /// The drive's number when it was ejected (nil: an entry written before 2026-12-08, keyed by it).
+        public var drive: String?
+        public init(tape: String, at: Date, serial: String? = nil, drive: String? = nil) {
+            self.tape = tape; self.at = at; self.serial = serial; self.drive = drive
+        }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             tape = try c.decode(String.self, forKey: .tape)
             at = try c.decodeIfPresent(Date.self, forKey: .at) ?? Date(timeIntervalSince1970: 0)
             serial = try c.decodeIfPresent(String.self, forKey: .serial)
+            drive = try c.decodeIfPresent(String.self, forKey: .drive)
         }
     }
     let url: URL
@@ -364,13 +371,20 @@ public final class EjectedTapes {
         return out
     }
 
-    /// The entry of `drive`: the one recorded for its serial (under whatever number), else the one
-    /// recorded under its number unless that entry names another drive's serial.
+    static func key(serial: String) -> String { "serial:" + serial }
+
+    /// The entry of `drive`, and its key. Serial known: the entry recorded for that serial (under
+    /// whatever key), else one under the drive's number that names no other serial. Serial not
+    /// known: the one under the drive's number, else the latest ejected under that number.
     private static func find(_ all: [String: Entry], drive: String, serial: String?) -> (key: String, entry: Entry)? {
-        if let serial, let hit = all.sorted(by: { $0.key < $1.key }).first(where: { $0.value.serial == serial }) { return (hit.key, hit.value) }
-        guard let e = all[drive] else { return nil }
-        if let serial, let mine = e.serial, mine != serial { return nil }
-        return (drive, e)
+        if let serial {
+            if let e = all[key(serial: serial)] { return (key(serial: serial), e) }
+            if let hit = all.sorted(by: { $0.key < $1.key }).first(where: { $0.value.serial == serial }) { return (hit.key, hit.value) }
+            guard let e = all[drive], e.serial == nil || e.serial == serial else { return nil }
+            return (drive, e)
+        }
+        if let e = all[drive] { return (drive, e) }
+        return all.filter { $0.value.drive == drive }.max { $0.value.at < $1.value.at }.map { ($0.key, $0.value) }
     }
 
     public func entry(_ drive: String) -> Entry? {
@@ -380,8 +394,13 @@ public final class EjectedTapes {
     public func remember(_ drive: String, tape: String?, at date: Date = Date()) {
         let serial = serialOf?(drive)
         locked { all in
-            if let serial { for (k, e) in all where e.serial == serial { all[k] = nil } }
-            all[drive] = tape.map { Entry(tape: $0, at: date, serial: serial) }
+            // What this very drive had recorded goes (under its serial, or under its number when
+            // that entry names no other drive's serial); with no serial known, only the entry under
+            // its number: an entry keyed by a serial may be another drive's now.
+            if serial != nil { while let hit = Self.find(all, drive: drive, serial: serial) { all[hit.key] = nil } }
+            else { all[drive] = nil }
+            guard let tape else { return }
+            all[serial.map(Self.key(serial:)) ?? drive] = Entry(tape: tape, at: date, serial: serial, drive: drive)
         }
     }
     public func forget(_ drive: String) {
@@ -401,13 +420,15 @@ public extension TapeLook {
     ///   refused); any other job, or a new tape, is refused without loading it;
     /// - not ready (the drive could not be opened, did not answer, a tool may be opening it…): the
     ///   job is refused for now (`TapeError.isNotReady`: tried again later), nothing loaded;
-    /// - this driver's own claim holds the drive (a job that took over a browse mount): what
-    ///   AlphaReplica remembers decides, as for a driver without a probe.
+    /// - `tookOver`, passed only by a job that took over a browse mount (`takeOverBrowseMount`, whose
+    ///   claim it holds, so the probe is not sent): what AlphaReplica remembers decides, as for a
+    ///   driver without a probe. Any other claim of this driver on the drive (a look, a session, a
+    ///   probe of this process) is « not ready », as from another process: refused for now.
     /// Returns true when the job will load the ejected cartridge back. Nothing is forgotten here:
     /// the remembered name goes once a mount has loaded the cartridge (the drivers do it), so a job
     /// that fails before its mount leaves the drive « ejected » as it was.
     @discardableResult
-    static func prepareForJob(driver: TapeDriver, drive: String, tape: String?) throws -> Bool {
+    static func prepareForJob(driver: TapeDriver, drive: String, tape: String?, tookOver: Bool = false) throws -> Bool {
         let answer = driver.probe(drive: drive)
         let remembered = driver.ejectedTape(in: drive)?.tape
         let inMouth: Bool
@@ -416,7 +437,7 @@ public extension TapeLook {
         case .inMouth?: inMouth = true
         case .empty?, .loaded?: return false
         case .notReady(let why)?:
-            guard answer?.heldHere == true else { throw TapeError.notReady(drive, why) }
+            guard tookOver, answer?.heldHere == true else { throw TapeError.notReady(drive, why) }
             inMouth = remembered != nil
         }
         guard inMouth else { return false }

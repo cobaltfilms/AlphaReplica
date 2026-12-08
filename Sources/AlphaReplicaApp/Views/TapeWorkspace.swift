@@ -65,6 +65,23 @@ struct ArchivePane: View {
                         Button("Refresh") { tape.fetchCompositions() }.buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 10).padding(.bottom, 4)
                     }
                 }
+                let held = tape.reportsHeldBack
+                if !held.isEmpty {
+                    SectionLabel(title: "Reports not taken by Cockpit", note: "\(held.count)")
+                    ForEach(held, id: \.id) { p in
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Composition \(p.id)").font(Theme.ui(11.5, .semibold))
+                                Text(p.refused.map { "Refused: \($0)" } ?? "Not authorised (\(p.unauthorised ?? "")): check the planner token in Settings › Tape")
+                                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Button("Send again") { tape.sendReportAgain(p.id) }.buttonStyle(ConsoleButtonStyle(small: true))
+                                .disabled(tape.cockpit == nil)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 3)
+                    }
+                }
                 SectionLabel(title: "Films", note: "never split across tapes")
                 ForEach(tape.units) { FilmCard(u: $0) }
                 Text("Drop folders to archive (films, shoot days)")
@@ -714,6 +731,10 @@ struct DrivesPane: View {
                         Text(tape.isSimulated ? "The simulated library has no drive." : "No drive listed yet. Check the drives: LTFS lists them (never while another program holds one).")
                             .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
                     }
+                    if let why = tape.checkBlocked ?? tape.drivesNotListed {
+                        Text(why).font(Theme.ui(10.5)).foregroundStyle(Theme.warn)
+                            .padding(.horizontal, 14).padding(.vertical, 4).fixedSize(horizontal: false, vertical: true)
+                    }
                     NextTapes()
                     let problems = tape.preflight.filter { $0.state != .ok }
                     if !problems.isEmpty {
@@ -735,7 +756,8 @@ struct DrivesPane: View {
             HStack(spacing: 6) {
                 Button(tape.driveStates.count == 2 ? "Check both drives" : "Check the drives") { tape.checkAllDrives() }
                     .frame(maxWidth: .infinity)
-                    .disabled(tape.driveStates.values.contains { $0.activity == .checking })
+                    .disabled(tape.driveStates.values.contains { $0.activity == .checking } || tape.checkBlocked != nil)
+                    .help(tape.checkBlocked ?? "List the drives, and look at what each idle drive holds (never loads a cartridge)")
                 let blank = tape.orderedDrives.first { $0.isIdle && $0.mount == nil && $0.holds == .blank }
                 Button("Format a tape…") { formatting = blank?.id }
                     .frame(maxWidth: .infinity)

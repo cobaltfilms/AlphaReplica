@@ -90,8 +90,12 @@ USAGE
       state it maps to (empty, in the drive's mouth, loaded, not ready) and how long it took. Never
       mounts, never loads, never sends anything to a drive an ltfs (anybody's) holds or is starting on,
       that a session of AlphaReplica holds, or while a tape tool such as ITDT runs: it says so instead.
-      Exit 1 when a drive did not answer. --raw (to check the probe itself): sends it to a drive
-      AlphaReplica itself has mounted, and only then — expected « cannot open », nothing reaching the drive.
+      Exit 1 when a drive did not answer. --raw (step 0, to check the probe itself): sends it to a
+      drive AlphaReplica itself has mounted read-only, under an exclusive claim — expected « cannot
+      open », nothing reaching the drive. The drive must be idle (no session, no look, not mounted by
+      the app): with nothing mounted, a loaded cartridge (asked first, never one in the drive's mouth)
+      is mounted read-only for it, then unmounted. Never a mount open for writing, never another
+      program's, never while a tape tool runs.
 
   replica tape write <folder> [--as NAME]... --tape NAME [--drive N] [--merge] [--hash LIST] [--catalog PATH] [--no-full-speed]
       Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
@@ -117,6 +121,8 @@ USAGE
       tape cannot be ejected. The drive is asked afterwards, without loading anything (TEST UNIT READY):
       "ejected" when it is empty or the cartridge sits in its mouth (exit 0); a tape still loaded exits 1.
       A cartridge already in the mouth is not taken for --tape NAME unless AlphaReplica ejected NAME there.
+      A drive that does not answer the probe is refused (exit 1: "Drive N does not answer: Mount it, then
+      Eject"): the ejecting mount could load a cartridge left in its mouth.
       The name of the tape ejected is remembered for that drive until the cartridge is taken out.
 
   replica tape load [--drive N] [--tape NAME] [--force]
@@ -776,7 +782,7 @@ func main() -> Int32 {
             } else { ids = [a.value("--drive") ?? "0"] }
             var failed = false
             for id in ids {
-                let raw = a.flags.contains("--raw") ? (d as? LTFSDriver)?.probeOwnMount(drive: id) : nil
+                let raw = a.flags.contains("--raw") ? (d as? LTFSDriver)?.probeOwnMount(drive: id, mountFirst: true) : nil
                 guard let answer = raw ?? d.probe(drive: id) else { print("✗ drive \(t(id)): this driver has no probe"); failed = true; continue }
                 let remembered = d.ejectedTape(in: id)?.tape
                 var line = answer.line

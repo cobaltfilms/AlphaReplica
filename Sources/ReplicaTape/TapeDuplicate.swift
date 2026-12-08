@@ -76,7 +76,7 @@ extension TapeSession {
         if units.isEmpty { return DuplicateResult(results: results, drives: targets.map(\.drive)) }
 
         // A cartridge ejected into a drive's mouth is loaded again only if it is that target's tape.
-        for t in targets { try TapeLook.prepareForJob(driver: driver, drive: t.drive, tape: t.formatIfBlank ? nil : t.tape) }
+        for t in targets { try TapeLook.prepareForJob(driver: driver, drive: t.drive, tape: t.formatIfBlank ? nil : t.tape, tookOver: tookOver.contains(t.drive)) }
         // Both drives are this session's from the first look to the last write.
         try driver.claim(drive: targets[0].drive)
         defer { driver.release(drive: targets[0].drive) }

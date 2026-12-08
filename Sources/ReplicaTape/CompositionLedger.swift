@@ -10,8 +10,11 @@ import Foundation
 /// takes one report per composition (`POST …/archived` closes it). A report goes to `pending`
 /// first and leaves it only once the planner answered 2xx; until then it is sent again, also after
 /// a restart (`due`, with a growing pause between tries) — unless the planner refused it for good
-/// (a 4xx other than 408 or 429): it is then kept, marked `refused` with the planner's message,
-/// and not sent again. A composition reported (accepted or not) is never reported a second time.
+/// (400, 404, 409, 410, 422): it is then kept, marked `refused` with the planner's message, and
+/// not sent again on its own; the operator may send it again (`sendAgain`). Not authorised (401,
+/// 403: the planner token) is not for good: it waits (`unauthorised`) until the settings change
+/// (`settingsChanged`) or the next launch, then is sent again. Any other answer is tried again
+/// later. A composition reported (accepted or not) is never reported a second time.
 ///
 /// The file decodes with defaults for keys it lacks (a record written by another version); a
 /// record that cannot be read is left out and the file copied aside first; a file that cannot be
@@ -52,10 +55,16 @@ public final class CompositionLedger {
         public var attempts = 0
         public var lastError: String?
         public var nextTry: Date
-        /// The planner refused it for good (its message): kept, shown, not sent again.
+        /// The planner refused it for good (its message): kept, shown, not sent again unless the
+        /// operator asks (`sendAgain`).
         public var refused: String?
-        public init(id: String, report: CockpitBridge.Archived, attempts: Int = 0, lastError: String? = nil, nextTry: Date, refused: String? = nil) {
-            self.id = id; self.report = report; self.attempts = attempts; self.lastError = lastError; self.nextTry = nextTry; self.refused = refused
+        /// The planner answered « not authorised » (its message): waits for the settings to change
+        /// (`settingsChanged`) or the next launch.
+        public var unauthorised: String?
+        public init(id: String, report: CockpitBridge.Archived, attempts: Int = 0, lastError: String? = nil, nextTry: Date,
+                    refused: String? = nil, unauthorised: String? = nil) {
+            self.id = id; self.report = report; self.attempts = attempts; self.lastError = lastError; self.nextTry = nextTry
+            self.refused = refused; self.unauthorised = unauthorised
         }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -65,6 +74,7 @@ public final class CompositionLedger {
             lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
             nextTry = try c.decodeIfPresent(Date.self, forKey: .nextTry) ?? Date(timeIntervalSince1970: 0)
             refused = try c.decodeIfPresent(String.self, forKey: .refused)
+            unauthorised = try c.decodeIfPresent(String.self, forKey: .unauthorised)
         }
     }
 
@@ -120,6 +130,8 @@ public final class CompositionLedger {
             try? FileManager.default.moveItem(at: url, to: aside)
             problem = "The record of Cockpit compositions could not be read (\(error)); it was set aside as \(aside.lastPathComponent) and a new one started."
         }
+        // A launch: reports held back as not authorised are sent again (the token may have changed).
+        if state.pending.contains(where: { $0.unauthorised != nil }) { settingsChanged(); }
     }
 
     static let encoder: JSONEncoder = {
@@ -178,12 +190,41 @@ public final class CompositionLedger {
     }
 
     public var pending: [Pending] { state.pending }
-    /// The reports refused for good by the planner (kept to be seen, not sent again).
+    /// The reports refused for good by the planner (kept to be seen, not sent again on their own).
     public var refused: [Pending] { state.pending.filter { $0.refused != nil } }
-    /// The reports still to be sent (now or later).
+    /// The reports held back as not authorised, until the settings change or the next launch.
+    public var unauthorised: [Pending] { state.pending.filter { $0.refused == nil && $0.unauthorised != nil } }
+    /// The reports still to be sent (now or later, once the token is fixed included).
     public var toSend: [Pending] { state.pending.filter { $0.refused == nil } }
     /// The reports to send now.
-    public func due(now: Date = Date()) -> [Pending] { state.pending.filter { $0.refused == nil && $0.nextTry <= now } }
+    public func due(now: Date = Date()) -> [Pending] {
+        state.pending.filter { $0.refused == nil && $0.unauthorised == nil && $0.nextTry <= now }
+    }
+
+    /// The operator asks for a report the planner refused (or did not authorise) to be sent again:
+    /// due now, its tries counted afresh. Returns false when there is no such report.
+    @discardableResult
+    public func sendAgain(_ id: String, now: Date = Date()) -> Bool {
+        guard let i = state.pending.firstIndex(where: { $0.id == id }) else { return false }
+        state.pending[i].refused = nil
+        state.pending[i].unauthorised = nil
+        state.pending[i].attempts = 0
+        state.pending[i].nextTry = now
+        save()
+        return true
+    }
+
+    /// The planner's address or token changed (or AlphaReplica started): reports held back as not
+    /// authorised are due now.
+    public func settingsChanged(now: Date = Date()) {
+        var changed = false
+        for i in state.pending.indices where state.pending[i].unauthorised != nil {
+            state.pending[i].unauthorised = nil
+            state.pending[i].nextTry = now
+            changed = true
+        }
+        if changed { save() }
+    }
 
     /// The planner accepted the report (2xx).
     public func sent(_ id: String) {
@@ -191,21 +232,45 @@ public final class CompositionLedger {
         save()
     }
 
+    /// How a send failed.
+    public enum Failure: Equatable, Sendable {
+        /// Tried again after a pause.
+        case transient
+        /// Not authorised (401, 403): waits for the settings to change, or the next launch.
+        case unauthorised
+        /// Refused for good (400, 404, 409, 410, 422): kept, not sent again unless asked.
+        case permanent
+
+        public init(_ error: Error) {
+            guard let r = error as? CockpitBridge.Refusal else { self = .transient; return }
+            self = r.isUnauthorised ? .unauthorised : r.isPermanent ? .permanent : .transient
+        }
+    }
+
     /// Sending failed: tried again after a pause that doubles, from a minute up to `maxPause`.
-    /// `permanent` (the planner refused it: a 4xx other than 408 or 429): not sent again, kept as
-    /// refused with `why`, and said (`onProblem`).
+    /// `.permanent` (the planner refused it): not sent again on its own, kept as refused with `why`,
+    /// and said (`onProblem`). `.unauthorised`: held until the settings change or the next launch,
+    /// and said once.
     public static let maxPause: TimeInterval = 1800
-    public func failed(_ id: String, _ why: String, permanent: Bool = false, now: Date = Date()) {
+    public func failed(_ id: String, _ why: String, as kind: Failure, now: Date = Date()) {
         guard let i = state.pending.firstIndex(where: { $0.id == id }) else { return }
         state.pending[i].attempts += 1
         state.pending[i].lastError = why
-        if permanent {
+        switch kind {
+        case .permanent:
             state.pending[i].refused = why
             state.pending[i].nextTry = .distantFuture
-            onProblem?("Composition \(id): the report was refused by the planner: \(why). It is not sent again; it stays in \(url?.lastPathComponent ?? "the record").")
-        } else {
+            onProblem?("Composition \(id): the report was refused by the planner: \(why). It is not sent again on its own (Send again in TAPE › From Cockpit); it stays in \(url?.lastPathComponent ?? "the record").")
+        case .unauthorised:
+            let first = state.pending[i].unauthorised == nil
+            state.pending[i].unauthorised = why
+            if first { onProblem?("Composition \(id): Cockpit did not authorise the report (\(why)): check the planner token in Settings › Tape › Cockpit bridge. It is sent again once the settings change, or at the next launch.") }
+        case .transient:
             state.pending[i].nextTry = now.addingTimeInterval(min(Self.maxPause, 60 * pow(2, Double(state.pending[i].attempts - 1))))
         }
         save()
+    }
+    public func failed(_ id: String, _ why: String, permanent: Bool = false, now: Date = Date()) {
+        failed(id, why, as: permanent ? .permanent : .transient, now: now)
     }
 }

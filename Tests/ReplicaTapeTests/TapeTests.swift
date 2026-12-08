@@ -323,6 +323,7 @@ final class LegacyAndCanisterTests: XCTestCase {
             .write(to: tool, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
         let drv = LTFSDriver(ltfs: tool, mkltfs: nil, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        drv.processList = { "" }   // listing waits while any LTFS or tape tool runs: not this Mac's own processes here
         XCTAssertEqual(try drv.drives().map(\.serial), ["10WT000001"])
     }
 
@@ -396,6 +397,7 @@ final class LegacyAndCanisterTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
         let conf = d.appendingPathComponent("Application Support/ltfs.conf")
         let drv = LTFSDriver(ltfs: tool, mkltfs: tool, config: conf, mounts: d.appendingPathComponent("Mounts"), logs: d.appendingPathComponent("Logs"))
+        drv.processList = { "" }
         _ = try drv.drives()
         XCTAssertEqual(try String(contentsOf: record, encoding: .utf8).split(separator: "\n").dropFirst(),
                        ["-o", "device_list", "-o", "config_file=\(conf.path)"])

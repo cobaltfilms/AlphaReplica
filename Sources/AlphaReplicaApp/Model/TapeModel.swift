@@ -72,6 +72,14 @@ final class TapeModel: ObservableObject {
     /// The drives LTFS listed the last time it could (it lists none while a drive is held: the list is
     /// kept, and a held drive another program uses is added from the process list).
     @Published var drives: [TapeDrive] = []
+    /// Why the drives were not listed at the last check that asked for the list (a tape tool runs,
+    /// a drive is in use, a firmware update runs: LTFS opens every drive to list them). Shown under
+    /// the cards; nil once they are listed.
+    @Published var drivesNotListed: String?
+    /// A tape tool that may open any drive (ITDT…: `LTFSDriver.tapeTools`), seen at the last check;
+    /// watched from the process list (nothing opened) until it is gone.
+    @Published var tapeToolRunning: String?
+    private var tapeToolWatch: Timer?
     /// What each drive holds and what this AlphaReplica does with it (the DRIVES cards).
     @Published var driveStates: [String: DriveInfo] = [:]
     /// Which drive takes which tape, who uses each one, when to look again (docs/bridge.md § 10).
@@ -113,7 +121,7 @@ final class TapeModel: ObservableObject {
         }
         if let p = ledger.problem { say(p, .warning) }
         ledger.onProblem = { [weak self] why in DispatchQueue.main.async { self?.say(why, .error) } }
-        for p in ledger.refused { say("Composition \(p.id): refused by the planner: \(p.refused ?? ""). Not sent again.", .error) }
+        for p in ledger.refused { say("Composition \(p.id): refused by the planner: \(p.refused ?? ""). Not sent again on its own: Send again in TAPE › From Cockpit.", .error) }
         if !ledger.toSend.isEmpty { sendPendingReports() }
     }
 
@@ -376,7 +384,7 @@ final class TapeModel: ObservableObject {
     /// every one) holds — reading a tape's name is a read-only mount. A drive this AlphaReplica uses
     /// (a session, a mount, a look) is left alone.
     func checkDrives(_ ids: [String]?, list: Bool = false) {
-        let d = driver, sim = isSimulated
+        let d = driver, sim = isSimulated, firmware = firmwareRunning
         // In use by this AlphaReplica (an activity, a mount). A drive another program held at the last
         // look is not: who holds it is asked again (without opening it), and it is read once let go.
         let inUse = Set(driveStates.values.filter { $0.activity != nil || $0.mount != nil }.map(\.id))
@@ -388,8 +396,17 @@ final class TapeModel: ObservableObject {
             let checks = d.preflight()
             // LTFS lists drives by opening each one: never while any ltfs (Canister's, another
             // AlphaReplica's, this one's) holds one. The held drives are named from the process list.
+            // Nor while a tape tool may open any drive, a drive's lock is held, or a firmware update
+            // runs (`LTFSDriver.listingHeldBack`): said under the cards.
             let busy = sim ? [:] : LTFSDriver.busyDrives()
-            let listed: [TapeDrive]? = (list || sim) && busy.isEmpty ? (try? d.drives()) : nil
+            let tool = sim ? nil : LTFSDriver.tapeTools().first.map { "\($0.owner) (pid \($0.pid))" }
+            var listed: [TapeDrive]?
+            var notListed: String?
+            if list || sim {
+                if firmware { notListed = "A firmware update runs: the drives are listed once it is over." }
+                else { do { listed = try d.drives() } catch { notListed = "\(error)" } }
+            }
+            let asked = list || sim
             let all = known.union(listed?.map(\.id) ?? []).union(busy.keys)
             var holders: [String: DriveHolder] = [:]
             for id in all where !inUse.contains(id) {
@@ -402,10 +419,13 @@ final class TapeModel: ObservableObject {
                 looked[id] = Result { try TapeLook.info(driver: d, drive: id, mayLoad: false, knownEjected: ejectedBefore.contains(id)) }
             }
             let heldNow = holders, lookedNow = looked, recordProblem = d.ejectedRecordProblem
+            let listedNow = listed, notListedNow = notListed
             await MainActor.run {
                 self.preflight = checks
+                if asked { self.drivesNotListed = notListedNow }
+                self.sawTapeTool(tool)
                 if let p = recordProblem, p != self.ejectedRecordSaid { self.ejectedRecordSaid = p; self.say(p, .warning) }
-                var list = listed ?? self.drives
+                var list = listedNow ?? self.drives
                 for id in all.sorted() where !list.contains(where: { $0.id == id }) { list.append(TapeDrive(id: id, model: "", serial: "")) }
                 self.setDriveList(list)
                 for id in all where !inUse.contains(id) {
@@ -446,6 +466,34 @@ final class TapeModel: ObservableObject {
                 }
                 self.tryStartWaiting()
             }
+        }
+    }
+
+    /// A firmware update holds every drive (`beginFirmwareUpdate`).
+    var firmwareRunning: Bool { driveStates.values.contains { $0.activity == .firmware } }
+
+    /// Why « Check the drives » cannot be pressed now (nil: it can).
+    var checkBlocked: String? {
+        if firmwareRunning { return "A firmware update runs: the drives are left alone until it is over" }
+        if let t = tapeToolRunning { return "\(t) runs and may open any drive: the drives are left alone until it quits" }
+        return nil
+    }
+
+    /// The tape tool seen now (nil: none). While one runs, the process list is read again every
+    /// 5 s (nothing opened), so Check comes back once it quits.
+    private func sawTapeTool(_ tool: String?) {
+        tapeToolRunning = tool
+        if tool == nil { tapeToolWatch?.invalidate(); tapeToolWatch = nil; return }
+        guard tapeToolWatch == nil, !isSimulated else { return }
+        tapeToolWatch = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.lookForTapeTools() }
+        }
+    }
+
+    private func lookForTapeTools() {
+        Task.detached(priority: .utility) {
+            let now = LTFSDriver.tapeTools().first.map { "\($0.owner) (pid \($0.pid))" }
+            await MainActor.run { self.sawTapeTool(now) }
         }
     }
 
@@ -563,7 +611,7 @@ final class TapeModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             // The drive is looked at right after: « ejected » only when it answers empty.
             let r = Result { try TapeEject.ejectAndLook(driver: drv, drive: id, tape: d.tape, identified: identified) }
-            await MainActor.run { self.ejected(id, what: what, r) }
+            await MainActor.run { self.ejected(id, what: what, r, holdsBefore: d.holds) }
         }
     }
 
@@ -615,9 +663,14 @@ final class TapeModel: ObservableObject {
         d.tape != nil && d.mount == nil && (d.seen.map { now.timeIntervalSince($0) < 120 } ?? false)
     }
 
-    private func ejected(_ id: String, what: String, _ r: Result<TapeEject.Outcome, Error>) {
+    private func ejected(_ id: String, what: String, _ r: Result<TapeEject.Outcome, Error>, holdsBefore: TapeDriveScheduler.Holds) {
         driveStates[id]?.activity = nil
         switch r {
+        case .failure(let e as TapeError) where e.isDoesNotAnswer:
+            // Refused before anything was done: the card keeps what it showed, so Mount stays offered
+            // (mounting loads the cartridge on purpose; then Eject goes through).
+            scheduler.giveBack(id, holds: holdsBefore)
+            say("Drive \(id): \(what) was not ejected: \(e)", .error)
         case .success(let outcome):
             sawAfterEject(id, outcome)
             say("Drive \(id) · " + outcome.words(drive: id, tape: what).dropFirst("drive \(id): ".count), outcome.isEjected ? .info : .error)
@@ -1163,6 +1216,7 @@ final class TapeModel: ObservableObject {
                 return
             }
             if !browse.isEmpty { await MainActor.run { for b in browse { self.driveStates[b]?.mount = nil } } }
+            s.tookOver = Set(handed)
             let handler: (TapeSession.Event) -> Void = { e in DispatchQueue.main.async { self.handle(e, job) } }
             let r: Result<[TapeSession.Result], Error>
             if duplicate {
@@ -1457,7 +1511,7 @@ final class TapeModel: ObservableObject {
                 // loading anything) whether it came out. A failed restore leaves the tape in the drive.
                 r = Result {
                     try TapeRestore.restore(paths: paths, tape: tape, drive: d, driver: drv, catalog: catalog, destination: destination,
-                                            identified: identified) { e in
+                                            identified: identified, tookOver: handed) { e in
                         if case .progress(let p) = e { DispatchQueue.main.async { job.progress[0].update(item: "restore", p); job.currentFile = p.currentFile } }
                     }
                 }
@@ -1588,15 +1642,37 @@ final class TapeModel: ObservableObject {
                     ledger.sent(p.id)
                     say("Cockpit told: composition \(p.id) archived (\(p.report.tapes.map(\.tape).joined(separator: ", "))\(p.report.failed.isEmpty ? "" : "; \(p.report.failed.count) not archived"))\(p.attempts > 0 ? " after \(p.attempts + 1) tries" : "")")
                 } catch {
-                    // A refusal for good (a 4xx other than 408/429) is kept and shown, not sent again.
-                    let permanent = (error as? CockpitBridge.Refusal)?.isPermanent == true
-                    ledger.failed(p.id, permanent ? (error as! CockpitBridge.Refusal).message : "\(error)", permanent: permanent)
-                    if !permanent && p.attempts == 0 { say("Could not report composition \(p.id) to Cockpit (\(error)): it is sent again until Cockpit takes it.", .warning) }
+                    // A refusal for good (400, 404, 409, 410, 422) is kept and shown, sent again only
+                    // when asked; not authorised (401, 403) waits for the settings (or a launch).
+                    let kind = CompositionLedger.Failure(error)
+                    ledger.failed(p.id, kind == .permanent ? ((error as? CockpitBridge.Refusal)?.message ?? "\(error)") : "\(error)", as: kind)
+                    if kind == .transient && p.attempts == 0 { say("Could not report composition \(p.id) to Cockpit (\(error)): it is sent again until Cockpit takes it.", .warning) }
                 }
                 sending.remove(p.id)
+                objectWillChange.send()
                 ensureReportTimer()
             }
         }
+        ensureReportTimer()
+    }
+
+    /// Reports Cockpit refused (for good, or as not authorised): shown with « Send again ».
+    var reportsHeldBack: [CompositionLedger.Pending] { ledger.refused + ledger.unauthorised }
+
+    /// The operator sends a refused report again (TAPE › From Cockpit).
+    func sendReportAgain(_ id: String) {
+        guard ledger.sendAgain(id) else { return }
+        objectWillChange.send()
+        say("Composition \(id): sending the report to Cockpit again")
+        sendPendingReports()
+    }
+
+    /// The Cockpit address or token changed (Settings): reports held back as not authorised go
+    /// again at the next round (within 30 s, so a token being typed is not tried at each key).
+    func cockpitSettingsChanged() {
+        guard !ledger.unauthorised.isEmpty else { return }
+        ledger.settingsChanged()
+        objectWillChange.send()
         ensureReportTimer()
     }
 
