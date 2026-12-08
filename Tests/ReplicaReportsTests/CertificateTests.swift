@@ -52,6 +52,21 @@ final class CertificateTests: XCTestCase {
         XCTAssertEqual(cert.files.first?.size, 1001)
     }
 
+    /// « Source » names the one folder of a plain job, every folder of a merged tape item (`CopyResult.sources`).
+    func testAMergedResultNamesEveryFolder() throws {
+        let (r, o) = try runJob()
+        XCTAssertEqual(Certificate(result: r, options: o, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "1").source,
+                       root.appendingPathComponent("A012_SXS").path)
+        let more = root.appendingPathComponent("B012_SXS")
+        try FileManager.default.createDirectory(at: more, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 500).write(to: more.appendingPathComponent("extra.mov"))
+        let m = try CopyEngine(journal: nil).run(CopyJobSpec(source: root.appendingPathComponent("A012_SXS"), destinations: [root.appendingPathComponent("TAPE/A012_SXS")],
+                                                             options: o, mergedSources: [more]))
+        XCTAssertTrue(m.isSealed)
+        XCTAssertEqual(Certificate(result: m, options: o, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "2").source,
+                       "\(root.appendingPathComponent("A012_SXS").path) + \(more.path)")
+    }
+
     func testUnsealedCertificateSaysSo() throws {
         let (r0, o) = try runJob()
         var r = r0

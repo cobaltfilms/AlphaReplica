@@ -20,6 +20,10 @@ public final class CopyEngine {
     public var hooks = CopyTestHooks()
     private let cancelled = Locked(false)
 
+    /// A merged job's other copies already found the same (`MergedCopies`), shared by the runs of
+    /// one item (a tape session's write and read-back): a copy unchanged since is not read again.
+    public var mergeChecks: MergeChecks?
+
     public init(journal: Journal?) { self.journal = journal }
 
     public func cancel() { cancelled.with { $0 = true } }
@@ -34,6 +38,9 @@ public final class CopyEngine {
         let created: Date?
         /// The folder it is read from when it is not the job's `source` (a merged job).
         var root: URL? = nil
+        /// A merged job: the other folders holding a file at this path, of this size. Each is hashed
+        /// while the file is copied from `root`, and must give the same hash (`MergedCopies`).
+        var others: [URL] = []
     }
 
     struct Scan {
@@ -91,13 +98,35 @@ public final class CopyEngine {
 
         onEvent(.phase(.scanning))
         var scan = try scan(spec.source, options: opt, warn: warn)
-        // A merged job: the other folders' files laid over the first's, a path already there kept
-        // from the folder before (the caller checked both hold the same file there).
-        for more in spec.mergedSources {
-            let other = try self.scan(more, options: opt, warn: warn)
-            let have = Set(scan.files.map(\.path))
-            for var f in other.files where !have.contains(f.path) { f.root = more; scan.files.append(f) }
-            for (dir, date) in other.directories where scan.directories[dir] == nil { scan.directories[dir] = date }
+        // A merged job: the other folders' files laid over the first's. A path already there is read
+        // from the folder before, and the same path in each later folder is hashed while it is copied
+        // (`others`): what the folders hold now decides, not what a comparison saw earlier. Two sizes
+        // at one path, or a file where another folder has a folder, are not archived at all.
+        var mergeProblems: [(path: String, detail: String)] = []
+        if !spec.mergedSources.isEmpty {
+            var index = Dictionary(scan.files.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { a, _ in a })
+            var dirRoot = Dictionary(scan.directories.keys.map { ($0, spec.source) }, uniquingKeysWith: { a, _ in a })
+            for more in spec.mergedSources {
+                let other = try self.scan(more, options: opt, warn: warn)
+                for var f in other.files {
+                    if let i = index[f.path] {
+                        let first = scan.files[i]
+                        if first.size != f.size {
+                            mergeProblems.append((f.path, "differs between \(root(first).path) (\(first.size) bytes) and \(more.path) (\(f.size) bytes): not archived"))
+                        } else { scan.files[i].others.append(more) }
+                    } else {
+                        f.root = more
+                        index[f.path] = scan.files.count
+                        scan.files.append(f)
+                    }
+                }
+                for (dir, date) in other.directories where scan.directories[dir] == nil { scan.directories[dir] = date; dirRoot[dir] = more }
+            }
+            for f in scan.files {
+                if let d = dirRoot[f.path] { mergeProblems.append((f.path, "a file in \(root(f).path), a folder in \(d.path): not archived")) }
+            }
+            let refused = Set(mergeProblems.map(\.path))
+            scan.files.removeAll { refused.contains($0.path) }
         }
         if let include = spec.include {
             let wanted = include.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
@@ -114,12 +143,14 @@ public final class CopyEngine {
         // The card's own ascmhl/ history is outside input: if it cannot be read safely, the copy goes on
         // without it (read-back still verifies every file) and the operator is told why.
         var sourceHistory: MHLHistory?
+        /// The folder whose history that is (a merged job's message names it).
+        var historyRoot = spec.source
         // A merged item carries the history of the first of its folders that has one (`TapeMerge`
         // refuses two folders that both have one).
         do {
             for src in spec.allSources {
                 let h = try MHLHistory.load(root: src)
-                if !h.isEmpty || src == spec.allSources.last { sourceHistory = h; break }
+                if !h.isEmpty || src == spec.allSources.last { sourceHistory = h; historyRoot = src; break }
             }
         }
         catch { warn("The source's ascmhl/ history was not used (\(error)). The copy is verified by read-back as usual and starts a new history.") }
@@ -138,6 +169,8 @@ public final class CopyEngine {
                 if let why = gate(d) { deadDest[d] = true; fail(d, FileFailure(path: "", kind: .io, detail: why)) }
             }
         }
+        // A merged job's paths that cannot be one file (see the scan): failed on every destination.
+        for p in mergeProblems { for d in 0..<nDest { fail(d, FileFailure(path: p.path, kind: .conflict, detail: p.detail)) } }
 
         // Space check, before writing anything.
         for (d, dest) in spec.destinations.enumerated() {
@@ -236,6 +269,48 @@ public final class CopyEngine {
                              maxFile: opt.prefetchMaxFile, chunk: opt.bufferSize)
             : nil
         defer { prefetch?.stop() }
+        // A merged job: files whose copy in another folder is not the same file (see `checkOthers`).
+        var mergeDiffers = Set<String>()
+        /// The verdict on a merged file's other copies, hashed (`got`, by index in `file.others`)
+        /// against the hashes of the copy written: a copy that differs, or cannot be read, fails the file.
+        func judgeOthers(_ file: SourceFile, _ known: [HashAlgorithm: String], _ got: [Int: Result<String?, Error>]) throws {
+            let a = opt.primaryAlgorithm
+            for (i, other) in file.others.enumerated() {
+                let why: String
+                switch got[i] {
+                case .success(let h)? where h != nil && h == known[a]:
+                    let url = other.appendingPathComponent(file.path)
+                    mergeChecks?.note(job: spec.id, path: file.path, root: other, size: FileIO.fileSize(url), modified: modDate(url), hash: h!)
+                    continue
+                case .success?:
+                    why = "differs between \(root(file).path) and \(other.path): not archived"
+                case .failure(let e)?:
+                    if isCancelled { throw CopyError.cancelled }
+                    if e is CancellationError { throw CopyError.cancelled }
+                    why = "could not be read in \(other.path) to compare it with \(root(file).path) (\(e)): not archived"
+                case nil:
+                    if isCancelled { throw CopyError.cancelled }
+                    why = "was not compared with \(other.path): not archived"
+                }
+                mergeDiffers.insert(file.path)
+                for d in 0..<nDest where !deadDest[d] { fail(d, FileFailure(path: file.path, kind: .sourceChanged, detail: why)) }
+                return
+            }
+        }
+        /// A merged file not read from its own folder now (resumed, or sealed earlier): its other
+        /// copies hashed here, unless this job already found them the same, unchanged since.
+        func checkOthers(_ file: SourceFile, _ known: [HashAlgorithm: String]) throws {
+            var got: [Int: Result<String?, Error>] = [:]
+            let a = opt.primaryAlgorithm
+            for (i, other) in file.others.enumerated() {
+                let url = other.appendingPathComponent(file.path)
+                if let h = mergeChecks?.hash(job: spec.id, path: file.path, root: other, size: FileIO.fileSize(url), modified: modDate(url)) {
+                    got[i] = .success(h); continue
+                }
+                got[i] = Result { try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize, shouldContinue: { !self.isCancelled })[a] }
+            }
+            try judgeOthers(file, known, got)
+        }
 
         do {
             for file in scan.files {
@@ -250,6 +325,7 @@ public final class CopyEngine {
                 }
 
                 if opt.incremental, let known = alreadySealed(file, spec: spec, records: destRecords, dead: deadDest, algorithms: opt.algorithms) {
+                    if !file.others.isEmpty { try checkOthers(file, known) }
                     sourceHashes[file.path] = known
                     carried.insert(file.path)
                     progress.filesDone += 1
@@ -293,11 +369,16 @@ public final class CopyEngine {
 
                 if write.isEmpty, let known = already[file.path], known.size == file.size,
                    Set(opt.algorithms).isSubset(of: Set(known.hashes.keys)) {
+                    if !file.others.isEmpty { try checkOthers(file, known.hashes) }
                     sourceHashes[file.path] = known.hashes                             // resumed: nothing to read
                 } else {
                     var refused = Set<Int>()
                     let plan = opt.spotCheckSource ? Self.spotPlan(size: file.size, window: window, seed: "\(spec.id)/\(file.path)") : []
                     var firstReads: [UInt64: String] = [:]
+                    // A merged file: its copies in the other folders hashed while this one is copied.
+                    let others = file.others.isEmpty ? nil
+                        : MergedCopies(file.path, in: file.others, algorithm: opt.primaryAlgorithm, bufferSize: opt.bufferSize, cancelled: { self.isCancelled })
+                    defer { others?.stop() }
                     let hashes = try copyFile(file, from: root(file), to: spec.destinations, writeTo: write,
                                               options: opt, buffers: ring, flush: opt.flushEachFile, reads: reads,
                                               preloaded: prefetch?.take(file.path),
@@ -322,6 +403,7 @@ public final class CopyEngine {
                     sourceHashes[file.path] = hashes
                     try journal?.recordCopied(job: spec.id, .init(path: file.path, size: file.size,
                                                                   mtime: file.modified?.timeIntervalSince1970 ?? 0, hashes: hashes))
+                    if let others { try judgeOthers(file, hashes, others.wait()) }
                 }
 
                 // A card that carries its own MHL must still match it.
@@ -329,7 +411,8 @@ public final class CopyEngine {
                     for (a, v) in mine { if let r = rec.hash(a), r.lowercased() != v.lowercased() {
                         for d in 0..<nDest where !deadDest[d] {
                             fail(d, FileFailure(path: file.path, kind: .sourceChanged,
-                                                detail: "\(a.name) \(v) differs from the card's own MHL (\(r))"))
+                                                detail: spec.mergedSources.isEmpty ? "\(a.name) \(v) differs from the card's own MHL (\(r))"
+                                                    : "\(a.name) \(v) of the file read from \(root(file).path) differs from the ascmhl history of \(historyRoot.path) (\(r))"))
                         }
                     } }
                 }
@@ -373,6 +456,8 @@ public final class CopyEngine {
         // retries or was very slow) every file is read again in full.
         // Files whose two reads differ: no copy of them can be trusted (see "set aside").
         var rereadDiffers = Set<String>()
+        // A merged file whose copies differ: set aside as one read differently (none can be trusted).
+        rereadDiffers.formUnion(mergeDiffers)
         // A file that changed on the source since it was scanned (a folder still being written) is not
         // the card's fault: it fails, is set aside and the next Start copies it again.
         func changedSinceScan(_ file: SourceFile) -> Bool {
@@ -661,6 +746,7 @@ public final class CopyEngine {
         var result = CopyResult(jobID: spec.id, source: spec.source, fileCount: scan.files.count, byteCount: scan.bytes,
                                 destinations: results, sourceHashes: sourceHashes, warnings: warnings, started: started, finished: Date())
         result.sourceHealth = reads.health.get
+        result.sources = spec.allSources
         return result
     }
 
@@ -928,6 +1014,52 @@ public final class CopyEngine {
             hashes = h
         }
         return hashes
+    }
+}
+
+// MARK: - Merged jobs
+
+/// A merged job's file at one path in several folders: the copies in the other folders, hashed on
+/// threads of their own while the file is copied from its folder, the same algorithm as the copy's.
+final class MergedCopies: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private let stopped = Locked(false)
+    private let results = Locked([Int: Result<String?, Error>]())
+
+    init(_ path: String, in roots: [URL], algorithm: HashAlgorithm, bufferSize: Int, cancelled: @escaping () -> Bool) {
+        for (i, r) in roots.enumerated() {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                defer { group.leave() }
+                let res = Result { () throws -> String? in
+                    try FileHasher.hash(url: r.appendingPathComponent(path), algorithms: [algorithm], bufferSize: bufferSize,
+                                        shouldContinue: { !self.stopped.get && !cancelled() })[algorithm]
+                }
+                results.with { $0[i] = res }
+            }
+        }
+    }
+
+    /// Every copy hashed (or failed): by index in `roots`.
+    func wait() -> [Int: Result<String?, Error>] { group.wait(); return results.get }
+    /// Stops what is still hashed and waits for the threads.
+    func stop() { stopped.with { $0 = true }; group.wait() }
+}
+
+/// The other copies of a merged job's files found the same, with their size and date then: a later
+/// run of the job (a tape session's read-back) does not read a copy unchanged since.
+public final class MergeChecks: @unchecked Sendable {
+    private struct Seen { var size: UInt64?; var modified: Date?; var hash: String }
+    private let seen = Locked([String: Seen]())
+    public init() {}
+    private func key(_ job: UUID, _ path: String, _ root: URL) -> String { "\(job.uuidString)\u{0}\(root.path)\u{0}\(path)" }
+    func note(job: UUID, path: String, root: URL, size: UInt64?, modified: Date?, hash: String) {
+        seen.with { $0[key(job, path, root)] = Seen(size: size, modified: modified, hash: hash) }
+    }
+    /// The hash found, when the copy still has the size and date it had then.
+    func hash(job: UUID, path: String, root: URL, size: UInt64?, modified: Date?) -> String? {
+        guard let s = seen.get[key(job, path, root)], size != nil, s.size == size, s.modified == modified else { return nil }
+        return s.hash
     }
 }
 

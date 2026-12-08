@@ -849,18 +849,17 @@ final class TapeModel: ObservableObject {
 
     /// The question the same-name sheet asks (nil: no sheet).
     @Published private(set) var sameName: TapeSameName.Clash?
-    /// The sheet's Merge: comparing the folders, or why they cannot be merged (the sheet stays open).
+    /// The sheet's Merge: comparing the folders (how far), or why they cannot be merged (the sheet stays open).
     @Published var mergeState: MergeState?
-    enum MergeState: Equatable { case comparing(hashed: UInt64), refused(String) }
+    enum MergeState: Equatable { case comparing(TapeMerge.Progress), refused(String) }
     private var dropQueue = TapeSameName.Queue()
     /// Folders dropped with the one asked about, added after it.
     var foldersWaiting: Int { dropQueue.waiting.count }
     private var mergeStop: MergeStop?
     final class MergeStop: @unchecked Sendable {
-        private let lock = NSLock(); private var stopped = false; private var bytes: UInt64 = 0
+        private let lock = NSLock(); private var stopped = false
         var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
         func stop() { lock.lock(); stopped = true; lock.unlock() }
-        func add(_ n: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; bytes += n; return bytes }
     }
 
     var sameNameContext: TapeSameName.Context {
@@ -874,38 +873,59 @@ final class TapeModel: ObservableObject {
         return t.ids.contains(Self.unitKey(u))
     }
 
-    /// The sheet's answer. Throws, the sheet staying open, when a new name is not free or valid.
+    /// The sheet's answer. Throws, the sheet staying open, when a new name is not free or valid, or
+    /// a merge no longer holds (the question then shows what is left: an item gone into a job offers
+    /// Cancel and Rename only).
     func answerSameName(_ a: TapeSameName.Answer) throws {
         var items = units
-        let steps = try dropQueue.answer(a, items: &items, sameNameContext)
+        let steps: [TapeSameName.Step]
+        do { steps = try dropQueue.answer(a, items: &items, sameNameContext) }
+        catch { sameName = dropQueue.asking; throw error }
         mergeStop?.stop(); mergeStop = nil
         mergeState = nil
         if items != units { units = items }
         applied(steps)
     }
 
-    /// The sheet's Merge: the folders compared file by file away from the main thread (same-size
-    /// files at one path hashed, xxh128); merged when nothing differs, else the sheet shows the list.
+    /// The sheet's Merge: the folders compared file by file in the background (same-size files at
+    /// one path hashed, xxh128; a file the history records taken from the other folder, too), the
+    /// sheet showing how far; merged when nothing differs, else the sheet shows the list. The rest
+    /// of the window (OFFLOAD, COPY) stays usable meanwhile; Stop, or the question answered or
+    /// dropped, ends the comparison.
     func startMerge() {
-        guard let c = sameName, c.canMerge, mergeStop == nil else { return }
+        guard let c = dropQueue.refresh(items: units, sameNameContext) ?? sameName else { return }
+        sameName = c
+        guard c.canMerge, mergeStop == nil else { return }
         let sources = c.existing.sources + [c.folder]
         let ignore = app.settings.copyPreset.copyOptions(authors: []).extraIgnorePatterns
         let stop = MergeStop()
         mergeStop = stop
-        mergeState = .comparing(hashed: 0)
+        mergeState = .comparing(TapeMerge.Progress())
         let tick = Throttled()
-        Task.detached(priority: .userInitiated) {
-            let r = TapeMerge.compare(sources, extraIgnorePatterns: ignore, progress: { n in
-                let total = stop.add(n)
-                if tick.ready() { DispatchQueue.main.async { if self.mergeStop === stop { self.mergeState = .comparing(hashed: total) } } }
+        Task.detached(priority: .utility) {
+            let r = TapeMerge.compare(sources, extraIgnorePatterns: ignore, progress: { p in
+                if tick.ready() { DispatchQueue.main.async { if self.mergeStop === stop { self.mergeState = .comparing(p) } } }
             }, shouldContinue: { !stop.isStopped })
             await MainActor.run {
                 guard self.mergeStop === stop, self.sameName?.id == c.id else { return }
                 self.mergeStop = nil
+                if r.stopped { self.mergeState = nil; return }
                 guard r.canMerge else { self.mergeState = .refused(r.refusal(name: c.existing.name) ?? "Cannot be merged."); return }
                 do { try self.answerSameName(.merge(r)) } catch { self.mergeState = .refused("\(error)") }
             }
         }
+    }
+
+    /// The sheet's Stop: the comparison ends, the question stays (Cancel, Rename, or Merge again).
+    func stopMerge() {
+        mergeStop?.stop(); mergeStop = nil
+        if case .comparing = mergeState { mergeState = nil }
+    }
+
+    /// The open question asked again (a job took the listed item since: no Merge any more).
+    func refreshSameName() {
+        guard sameName != nil else { return }
+        if let c = dropQueue.refresh(items: units, sameNameContext) { sameName = c }
     }
     final class Throttled: @unchecked Sendable {
         private let lock = NSLock(); private var last = Date.distantPast
@@ -1162,6 +1182,7 @@ final class TapeModel: ObservableObject {
             job.composition = c
         }
         jobs.insert(job, at: 0)
+        refreshSameName()
         if s.isReady { run(job) }
         else {
             say("\(job.title): waiting — \(s.missing.joined(separator: "; "))", .warning)

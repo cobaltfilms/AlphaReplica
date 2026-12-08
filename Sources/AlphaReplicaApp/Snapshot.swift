@@ -182,10 +182,12 @@ enum Snapshot {
         try? FileManager.default.removeItem(at: tmp)
     }
 
-    /// `--snapshot-tape-same-name out.png [--refused]`: the TAPE list (a merged item, a renamed one)
-    /// and the sheet a folder of the same name as a listed one opens; `--refused`: the merge refused,
-    /// with the list of the paths that differ.
-    static func renderTapeSameName(to url: URL, refused: Bool) {
+    /// `--snapshot-tape-same-name out.png [--refused | --comparing] [--next out2.png]`: the TAPE list (a
+    /// merged item, a renamed one) and the question a folder of the same name as a listed one opens,
+    /// over the TAPE workspace. `--refused`: the merge refused, with the list of the paths that differ;
+    /// `--comparing`: the comparison going on (progress, Stop). `--next`: the same view, kept, after
+    /// Cancel: the next folder's question — its own suggested name, nothing kept from the first.
+    static func renderTapeSameName(to url: URL, refused: Bool, comparing: Bool = false, next: URL? = nil) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         Notifier.offline = true
@@ -205,7 +207,8 @@ enum Snapshot {
         t.units = [u("RUSHES", "/Volumes/RAID_A/FILM_A/RUSHES", 1_840 * GB, []),
                    u("SOUND", "/Volumes/RAID_A/FILM_A/SOUND", 96 * GB, ["/Volumes/RAID_B/FILM_B/SOUND"]),
                    u("FILM_B_GRADE", "/Volumes/RAID_B/FILM_B/GRADE", 410 * GB, [])]
-        t.addUnits([URL(fileURLWithPath: "/Volumes/RAID_B/FILM_B/RUSHES"), URL(fileURLWithPath: "/Volumes/RAID_B/FILM_B/VFX")])
+        t.addUnits([URL(fileURLWithPath: "/Volumes/RAID_B/FILM_B/RUSHES"), URL(fileURLWithPath: "/Volumes/RAID_C/FILM_C/SOUND"),
+                    URL(fileURLWithPath: "/Volumes/RAID_B/FILM_B/VFX")])
         guard let clash = t.sameName else { FileHandle.standardError.write(Data("no question was asked\n".utf8)); return }
         if refused {
             var r = TapeMerge.Report(sources: clash.existing.sources + [clash.folder])
@@ -217,6 +220,8 @@ enum Snapshot {
                 r.conflicts.append(TapeMerge.Conflict(path: path, why: why))
             }
             t.mergeState = .refused(r.refusal(name: clash.existing.name) ?? "")
+        } else if comparing {
+            t.mergeState = .comparing(TapeMerge.Progress(entries: 18_204, read: 412 * GB, toRead: 1_150 * GB))
         }
         let view = HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
@@ -224,11 +229,30 @@ enum Snapshot {
                 ForEach(t.units) { FilmCard(u: $0) }
                 Spacer(minLength: 0)
             }
-            .frame(width: 340, height: 640).background(Theme.b2)
-            SameNameSheet(clash: clash).frame(maxHeight: .infinity, alignment: .top).background(Theme.b1)
+            .frame(width: 340, height: 700).background(Theme.b2)
+            Theme.b1.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .overlay { SameNameOverlay() }
         .environmentObject(m).environmentObject(t)
-        render(view, size: CGSize(width: 880, height: 640), to: url)
+        // One view, kept: with `--next` the second question is drawn by the same view after Cancel.
+        let host = NSHostingView(rootView: view.preferredColorScheme(.dark).foregroundStyle(Theme.t1))
+        host.frame = CGRect(origin: .zero, size: CGSize(width: 980, height: 700))
+        let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
+        func capture(_ to: URL) {
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+            host.layoutSubtreeIfNeeded()
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: to)
+            print(to.path)
+        }
+        capture(url)
+        if let next {
+            try? t.answerSameName(.cancel)
+            print("next question: \(t.sameName?.folder.path ?? "none"), suggested \(t.sameName?.suggestion ?? "-")")
+            capture(next)
+        }
         try? FileManager.default.removeItem(at: tmp)
     }
 

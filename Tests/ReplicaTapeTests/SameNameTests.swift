@@ -183,24 +183,35 @@ final class SameNameTests: ReviewCase {
             _ = try CopyEngine(journal: nil).run(CopyJobSpec(source: try folder("cards/\(f.deletingLastPathComponent().lastPathComponent)", ["x.mov": data(7)]),
                                                              destinations: [f], options: options))
         }
-        XCTAssertTrue(TapeMerge.compare([c, d]).problem?.contains("ascmhl history") == true)
+        let two = try XCTUnwrap(TapeMerge.compare([c, d]).refusal(name: "RUSHES"))
+        XCTAssertTrue(two.contains("\(c.path) and \(d.path) both carry their own ASC MHL history; one item can only continue one history — Rename instead"), two)
     }
 
-    /// The folders changed after the merge was accepted: compared again before the drive is
-    /// touched, the item is refused and nothing of it is written.
+    /// The folders changed after the merge was accepted. A one.mov of another size appears: the
+    /// session's look before the drive (names and sizes) refuses the item, nothing of it written.
+    /// One of the same size: only its bytes tell, read by the engine as the item is written — the
+    /// item is written but not sealed, nothing of it catalogued (MergeReviewTests B).
     func testAMergeThatNoLongerHoldsIsRefusedBeforeWriting() throws {
         let a = try folder("FILM_A/RUSHES", ["one.mov": data(1)])
         let b = try folder("FILM_B/RUSHES", ["two.mov": data(2)])
         let u = try merged(a, b)
-        try data(5).write(to: b.appendingPathComponent("one.mov"))   // a different one.mov appears
+        try data(5, 40_000).write(to: b.appendingPathComponent("one.mov"))   // a one.mov of another size appears
         let lib = try twoTapes(), cat = try catalogue()
         let r = try session(lib, cat).write(units: [u], to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options)
         XCTAssertEqual(r.sealedUnits, [])
         XCTAssertEqual(r.failedUnits.first?.unit, "RUSHES")
         XCTAssertTrue(r.failedUnits.first?.why.contains("one.mov") == true, "\(r.failedUnits)")
         XCTAssertFalse(exists("ARCLTO8_201/RUSHES"))
+        XCTAssertTrue(lib.mountLog.isEmpty, "refused before the drive was touched")
         let d = try session(lib, cat).writeDuplicate(units: [u], targets: targets, generation: 8, options: options)
         XCTAssertTrue(d.results.allSatisfy { $0.sealedUnits.isEmpty })
+        XCTAssertTrue(lib.mountLog.isEmpty)
+
+        try data(5).write(to: b.appendingPathComponent("one.mov"))   // the same size, other bytes
+        let r2 = try session(lib, cat).write(units: [u], to: "ARCLTO8_201", drive: "0", generation: 8, formatIfBlank: false, options: options)
+        XCTAssertEqual(r2.sealedUnits, [])
+        XCTAssertTrue(r2.failedUnits.first?.why.contains("one.mov: sourceChanged — differs between \(a.path) and \(b.path): not archived") == true, "\(r2.failedUnits)")
+        XCTAssertEqual(try cat.files(onTape: "ARCLTO8_201", under: "RUSHES/").count, 0)
     }
 
     // MARK: Several folders, compositions, jobs

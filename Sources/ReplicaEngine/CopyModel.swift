@@ -94,8 +94,9 @@ public struct CopyJobSpec: Codable, Sendable, Equatable {
     public var include: [String]?
     /// More folders laid over `source` into one tree (a merged tape item): a file found under the
     /// same relative path in several is read from the first that has it. The caller has checked they
-    /// hold the same file there (`TapeMerge`); the engine takes the first and never reads the others'.
-    /// Each file is read and hashed from its own folder. Empty for every other job.
+    /// hold the same file there (`TapeMerge`); the engine copies the first and hashes the same path in
+    /// each other folder while it copies it: a copy that differs fails that file (not sealed). Each
+    /// file is read and hashed from its own folder. Empty for every other job.
     public var mergedSources: [URL] = []
 
     /// Every folder read, `source` first.
@@ -200,6 +201,10 @@ public struct CopyResult: Sendable {
     public var finished: Date
     /// How the source behaved while it was read.
     public var sourceHealth = SourceHealth()
+    /// Every folder read, `source` first: more than one for a merged tape item (`CopyJobSpec.mergedSources`).
+    public var sources: [URL] = []
+    /// The folders read, for a report: `source`'s path for every job but a merged one.
+    public var sourceDescription: String { sources.count > 1 ? sources.map(\.path).joined(separator: " + ") : source.path }
 
     public var isSealed: Bool { !destinations.isEmpty && destinations.allSatisfy { $0.state == .sealed } }
 }

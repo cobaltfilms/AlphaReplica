@@ -72,7 +72,7 @@ scripts/announce-discord.sh 0.2.0 [--dry-run]   # post build/discord-0.2.0.md (r
                                                   # TAPE: two drives at work; --pane 1 CATALOGUE, --left 1 FIND & RESTORE
 .build/debug/AlphaReplica --snapshot-tape-states out.png   # one drive card per state (free, mounted, writing, asked, held…)
 .build/debug/AlphaReplica --snapshot-tape-drive out.png [--erase]   # DRIVES and the Format / Erase sheet
-.build/debug/AlphaReplica --snapshot-tape-same-name out.png [--refused]   # a folder of the same name as a listed one: Cancel / Rename / Merge
+.build/debug/AlphaReplica --snapshot-tape-same-name out.png [--refused|--comparing] [--next out2.png]   # a folder of the same name as a listed one: Cancel / Rename / Merge
 .build/debug/AlphaReplica --snapshot-update out.png [--beta] [--offline]          # the update window, three versions skipped
 .build/debug/AlphaReplica --snapshot-release-notes out.png [--beta] [--offline]   # Help › Release Notes…
 ```

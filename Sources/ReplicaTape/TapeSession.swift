@@ -116,8 +116,6 @@ public final class TapeSession {
                 for src in u.sources where !TapePath.isAllowed(source: src, roots: allowedSourceRoots) {
                     throw TapePath.Refusal("\(src.path) is outside the folders this Mac archives from (Settings › Archive only from)")
                 }
-                // A merged item's folders are compared again, file by file, before the drive is touched.
-                try TapeMerge.checkBeforeWriting(u, options: options)
                 return false
             } catch {
                 refused.append((u.name, "\(error)"))
@@ -127,6 +125,10 @@ public final class TapeSession {
         }
         // Names are items' identities, tape paths their places: two alike are refused, before the drive.
         if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written.") }
+        // A merged item's folders, looked at again before the drive is touched (names and sizes).
+        guard recheckMerged(&units, refused: &refused, options: options, onEvent: onEvent) else {
+            return Result(tape: tape, sealedUnits: [], failedUnits: refused + units.map { ($0.name, Self.stoppedWhy) }, copyResults: [])
+        }
         if units.isEmpty && !refused.isEmpty {
             return Result(tape: tape, sealedUnits: [], failedUnits: refused, copyResults: [])
         }
@@ -238,6 +240,8 @@ public final class TapeSession {
         defer { if let d = scratch { try? FileManager.default.removeItem(at: d) } }
 
         var written: [(unit: Unit, spec: CopyJobSpec, dest: URL)] = []
+        // A merged item's other copies found the same while written are not read again at its read-back.
+        let mergeChecks = MergeChecks()
         var writeOnly = opts
         writeOnly.verification = .sizeOnly
         let hold = holdFullSpeed ? FullSpeedHold() : nil
@@ -263,6 +267,7 @@ public final class TapeSession {
             onEvent(.status("Writing \(u.name) to \(tape)/\(u.pathOnTape)"))
             let engine = CopyEngine(journal: jobs)
             engine.hooks = hooks
+            engine.mergeChecks = mergeChecks
             self.engine = engine
             var spec = CopyJobSpec(source: u.source, destinations: [dest], options: TapeMerge.options(writeOnly, for: u), mergedSources: u.merged)
             do {
@@ -309,6 +314,7 @@ public final class TapeSession {
             onEvent(.status("Reading back \(u.name) from \(tape)"))
             let engine = CopyEngine(journal: jobs)
             engine.hooks = hooks
+            engine.mergeChecks = mergeChecks
             self.engine = engine
             do {
                 let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }

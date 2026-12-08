@@ -97,14 +97,30 @@ public enum TapeSameName {
                 items.append(u)
                 steps.append(.renamed(u, from: c.name))
             case .merge(let report):
-                guard c.canMerge else { throw TapePath.Refusal("“\(TapePath.printable(c.existing.name))” cannot take another folder: \(c.existingIsFromComposition ? "its name comes from Cockpit" : c.existingIsInJob ? "it is in a job already" : "it is not a folder of this list"). Cancel, or rename the new folder.") }
-                guard let i = items.firstIndex(where: { ctx.same($0, c.existing) }) else { throw TapePath.Refusal("“\(TapePath.printable(c.existing.name))” is no longer in the list.") }
+                // Asked again now: the list or the jobs may have changed since the question was put
+                // (the listed item went into a job, was removed…). A question that no longer allows a
+                // merge is updated, Cancel and Rename left.
+                let now = refresh(items: items, ctx) ?? c
+                guard now.canMerge else { throw TapePath.Refusal("“\(TapePath.printable(now.existing.name))” cannot take another folder: \(now.existingIsFromComposition ? "its name comes from Cockpit" : now.existingIsInJob ? "it is in a job already" : "it is not a folder of this list"). Cancel, or rename the new folder.") }
+                guard ctx.same(now.existing, c.existing), let i = items.firstIndex(where: { ctx.same($0, now.existing) }) else {
+                    throw TapePath.Refusal("“\(TapePath.printable(c.existing.name))” is no longer in the list as it was; compare again, or Cancel or Rename.")
+                }
                 let u = try TapeMerge.merged(items[i], adding: c.folder, report: report)
                 items[i] = u
                 steps.append(.merged(u, folder: c.folder))
             }
             asking = nil
             return steps + run(&items, ctx)
+        }
+
+        /// The question asked again against the list and the jobs as they are now (an item went into
+        /// a job since: Merge is no longer offered). Returns it; nil when no question is open, or the
+        /// folder no longer clashes the same way (the question then stays as it was).
+        @discardableResult
+        public mutating func refresh(items: [Unit], _ ctx: Context) -> Clash? {
+            guard let c = asking, case .ask(let now) = TapeSameName.look(at: c.folder, items: items, ctx) else { return nil }
+            asking = now
+            return now
         }
 
         /// Leaves the question and every folder still waiting (the list was replaced, the app closed the sheet).

@@ -61,8 +61,6 @@ extension TapeSession {
                 for src in u.sources where !TapePath.isAllowed(source: src, roots: allowedSourceRoots) {
                     throw TapePath.Refusal("\(src.path) is outside the folders this Mac archives from (Settings › Archive only from)")
                 }
-                // A merged item's folders are compared again, file by file, before a drive is touched.
-                try TapeMerge.checkBeforeWriting(u, options: options)
                 return false
             } catch {
                 refused.append((u.name, "\(error)"))
@@ -71,6 +69,11 @@ extension TapeSession {
             }
         }
         if let why = TapeItems.conflicts(in: units).first { throw TapeError("\(why) Nothing was written on either tape.") }
+        // A merged item's folders, looked at again before a drive is touched (names and sizes).
+        guard recheckMerged(&units, refused: &refused, options: options, onEvent: onEvent) else {
+            let stopped = refused + units.map { ($0.name, Self.stoppedWhy) }
+            return DuplicateResult(results: targets.map { Result(tape: $0.tape, sealedUnits: [], failedUnits: stopped, copyResults: []) }, drives: targets.map(\.drive))
+        }
         var results = targets.map { Result(tape: $0.tape, sealedUnits: [], failedUnits: refused, copyResults: []) }
         let n = targets.count
         if units.isEmpty { return DuplicateResult(results: results, drives: targets.map(\.drive)) }
@@ -256,6 +259,8 @@ extension TapeSession {
         let hold = holdFullSpeed ? FullSpeedHold() : nil
         defer { hold?.stop() }
         if hold?.start() == true { onEvent(.status("Keeping the Mac at full speed while writing")) }
+        // A merged item's other copies found the same while written are not read again at its read-back.
+        let mergeChecks = MergeChecks()
 
         for u in units {
             if cancelled { failedEverywhere(u, Self.stoppedWhy); continue }
@@ -273,6 +278,7 @@ extension TapeSession {
             for w in watches { w.rearm() }
             onEvent(.status("Writing \(u.name) to \(on.sorted().map { targets[$0].tape }.joined(separator: " and "))"))
             let engine = CopyEngine(journal: jobs)
+            engine.mergeChecks = mergeChecks
             var itemHooks = hooks
             itemHooks.destinationGate = { i in closed.contains(i) ? "not written on this tape" : hooks.destinationGate?(i) }
             engine.hooks = itemHooks
@@ -319,6 +325,7 @@ extension TapeSession {
             onEvent(.status("Reading back \(w.unit.name) from \(on.sorted().map { targets[$0].tape }.joined(separator: " and "))"))
             let closed = Set(0..<n).subtracting(on)
             let engine = CopyEngine(journal: jobs)
+            engine.mergeChecks = mergeChecks
             var itemHooks = hooks
             itemHooks.destinationGate = { i in closed.contains(i) ? "not on this tape" : hooks.destinationGate?(i) }
             engine.hooks = itemHooks

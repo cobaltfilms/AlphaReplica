@@ -101,10 +101,13 @@ USAGE
       Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
       in one go, read back from the tape in one pass, sealed. Prints the speed of both passes.
       Each folder lands on the tape under its own name; two folders of one name (case ignored) are
-      refused, nothing done. --as NAME right after a folder: its name on the tape (the folder itself
-      is not renamed). --merge: folders of one name are written as one item, one folder on the tape —
-      a file at the same place in both is kept once if it is the same file (size and xxh128, compared
-      first, and again before the write); any other is refused, with the list of paths.
+      refused, nothing done. --as NAME immediately after a folder: its name on the tape (the folder
+      itself is not renamed); anywhere else it is a usage error. --merge: folders of one name are
+      written as one item, one folder on the tape — a file at the same place in both is kept once if
+      it is the same file (size and xxh128, read in full first; names and sizes looked at again before
+      the drive; each copy hashed again while it is written: one that differs is not archived and the
+      item is not sealed); any other is refused, with the list of paths. Only tape write takes --as
+      and --merge.
       Never opens a drive another program holds. --no-full-speed leaves the Mac in its idle power
       state while writing (to compare: an Apple-silicon Mac feeds a Thunderbolt SAS adapter faster
       while its GPU works, so a tiny GPU task runs during the write).
@@ -177,17 +180,26 @@ struct Args {
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
+        /// The argument just before is a positional one (a folder): only there may `--as` follow.
+        var afterPositional = false
         while let a = it.next() {
             if Self.valued.contains(a) {
                 guard let v = it.next() else { throw UsageError("\(a) needs a value") }
                 options[a, default: []].append(v)
                 if a == "--as" {
-                    guard !positional.isEmpty else { throw UsageError("--as NAME goes right after the folder it renames") }
-                    guard renamed[positional.count - 1] == nil else { throw UsageError("--as given twice for \(positional[positional.count - 1])") }
+                    guard afterPositional, !positional.isEmpty else { throw UsageError("--as NAME goes right after the folder it renames") }
                     renamed[positional.count - 1] = v
                 }
-            } else if a.hasPrefix("--") { flags.insert(a) }
-            else { positional.append(a) }
+                afterPositional = false
+            } else if a.hasPrefix("--") { flags.insert(a); afterPositional = false }
+            else { positional.append(a); afterPositional = true }
+        }
+    }
+    /// Options only some commands take: elsewhere they are refused, not ignored.
+    func refuse(_ only: [String: String], unless allowed: Bool) throws {
+        guard !allowed else { return }
+        for (o, home) in only.sorted(by: { $0.key < $1.key }) where options[o] != nil || flags.contains(o) {
+            throw UsageError("unknown option \(o) (only \(home) takes it)")
         }
     }
     func value(_ k: String) -> String? { options[k]?.last }
@@ -582,6 +594,8 @@ func main() -> Int32 {
     guard argv.count >= 2 else { print(usage); return 2 }
     do {
         let a = try Args(argv.dropFirst(2))
+        // `--as` and `--merge` name and merge the folders of `tape write`: nowhere else.
+        try a.refuse(["--as": "tape write", "--merge": "tape write"], unless: argv[1] == "tape" && a.positional.first == "write")
         switch argv[1] {
         case "copy":
             guard a.positional.count >= 1 else { throw UsageError("copy needs a source and at least one destination") }

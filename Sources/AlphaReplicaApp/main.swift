@@ -36,9 +36,11 @@ if let i = args.firstIndex(of: "--snapshot-tape-drive"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderTapeDrive(to: URL(fileURLWithPath: args[i + 1]), erase: args.contains("--erase")) }
     exit(0)
 }
-// `--snapshot-tape-same-name out.png [--refused]`: a folder of the same name as a listed one: the sheet.
+// `--snapshot-tape-same-name out.png [--refused | --comparing] [--next out2.png]`: a folder of the same name as a listed one: the question.
 if let i = args.firstIndex(of: "--snapshot-tape-same-name"), i + 1 < args.count {
-    MainActor.assumeIsolated { Snapshot.renderTapeSameName(to: URL(fileURLWithPath: args[i + 1]), refused: args.contains("--refused")) }
+    let next = args.firstIndex(of: "--next").flatMap { $0 + 1 < args.count ? URL(fileURLWithPath: args[$0 + 1]) : nil }
+    MainActor.assumeIsolated { Snapshot.renderTapeSameName(to: URL(fileURLWithPath: args[i + 1]), refused: args.contains("--refused"),
+                                                           comparing: args.contains("--comparing"), next: next) }
     exit(0)
 }
 // `--snapshot-release-notes out.png` / `--snapshot-update out.png [--beta] [--offline]`: Help › Release Notes…

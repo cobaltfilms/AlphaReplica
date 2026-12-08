@@ -1025,18 +1025,41 @@ production tape without Paul.
        `FILM_B_RUSHES`), then `_2`, `_3`… until free and valid. Checked as typed: one folder name
        (TapePath's rules, no « / », not starting with « . »), free in the list and in active jobs, by
        name and by place. The card shows RENAMED.
-     - **Merge** (same name only, both dropped by hand, the listed one not in a job): the folders
+     - **Merge** (same name only, both dropped by hand, the listed one not in a job — asked again when
+       Merge is answered: an item gone into a job since leaves Cancel and Rename only): the folders
        become one item, one folder on the tape (`Unit.merged`, the engine's `CopyJobSpec.mergedSources`:
        the trees laid one over the other, each file read and hashed from its own folder). A file at
        the same relative path in both is written once if it is the same file — same size and the
-       same xxh128, both read in full when Merge is pressed (`TapeMerge.compare`, away from the main
-       thread, the sheet showing what it read) — and the merge is refused otherwise: different
-       contents or size, a file where the other has a folder, two names one only by case or Unicode
-       form, one folder inside the other, both with their own `ascmhl/` history at the top. The
-       refusal lists the first 20 paths and how many more; the sheet stays open for Cancel or Rename.
-       The comparison runs again right before the item is written (`TapeMerge.checkBeforeWriting`,
-       in `write` and `writeDuplicate`, before any drive is touched): folders changed since fail
-       the item with the same list, nothing of it written. The card shows MERGED and each folder.
+       same xxh128, both read in full when Merge is pressed (`TapeMerge.compare`, in the background:
+       the question shows a progress line — files looked at, then bytes read of those to read — and
+       Stop; it sits over TAPE only, so OFFLOAD and COPY stay usable; answering or dropping the
+       question ends the comparison) — and the merge is refused otherwise: different contents or
+       size, a file where the other has a folder, two names that are one on the tape (letter case or
+       Unicode form: compared scalar by scalar, then `PathCollisions.blocked` on the merged tree),
+       one folder inside the other (folders by their on-disk path: a link or another letter case of
+       the path is the same folder), both with their own `ascmhl/` history at the top (« both carry
+       their own ASC MHL history; one item can only continue one history — Rename instead »). With
+       exactly one history, every file it records must be in the merged tree, and the merged tree's
+       file must be the one recorded when it comes from the other folder (size, then the history's
+       hash): refused otherwise, naming the folder and the path. The refusal lists the first 20 paths
+       and how many more; the question stays open for Cancel or Rename.
+       At the session's start (`TapeSession.recheckMerged`, in `write` and `writeDuplicate`, after
+       the cheap checks, before any drive is touched, stoppable): names, kinds, sizes and the
+       history's records looked at again, no file read; an item that no longer merges is refused
+       with the list. The bytes are checked by the engine as the item is written: a file at one path
+       in several folders is copied from the first and hashed in each other folder at the same time
+       (`MergedCopies`, the copy's own algorithm); a copy that differs or cannot be read fails that
+       file (« differs between FOLDER_A and FOLDER_B: not archived »), the copy is set aside and the
+       item is neither sealed nor catalogued. The engine's own scan decides which paths are shared: a
+       file that appeared in another folder after any earlier comparison is caught; two sizes at one
+       path, or a file where another folder has a folder, are not written at all. Each shared file is
+       read once per folder: the read-back pass does not read again a copy found the same while
+       written and unchanged since (size and date, `MergeChecks`); a copy carried from an earlier
+       seal is hashed. A file that differs from the one history names the folder it was read from and
+       the history's. `CopyResult.sources` names every folder (a certificate's « Source » too). Only
+       merged items take this path: a job without `mergedSources` runs as before (the review's
+       differential probe of OFFLOAD/COPY scenarios and cross-version resumes against the engine
+       before the merge: 0 differences). The card shows MERGED and each folder.
        The catalogue has a row per file of the merged tree with the hashes read from its real source
        file; the MHL generation lists every file and names the folders in its comment (« Merged from
        2 folders: A ; B »); a restore gives back the merged tree. A merged item is one item: the
@@ -1048,14 +1071,22 @@ production tape without Paul.
        offered Cancel or Rename only. Two items of one composition with one name stay refused —
        « the planner must give them different names » —, nothing planned.
      - CLI `replica tape write`: a clash is still refused before any drive is touched, the message
-       naming `--as NAME` (right after a folder: its name on the tape) and `--merge` (folders of one
-       name written as one item, the same conflict rule, compared before the write).
+       naming `--as NAME` (immediately after a folder: its name on the tape; anywhere else — after
+       another option, before any folder, twice — a usage error) and `--merge` (folders of one name
+       written as one item, the same conflict rule, compared before the write). Only `tape write`
+       takes them: any other command refuses them as unknown options.
      - Tests: `SameNameTests` (rename, suggestion and validation, merge kept once / refused with the
        list / two histories / changed before writing, catalogue rows, MHL comment and restore on the
        simulated library, several folders in order, composition and job clashes, the planner and a
-       duplicate write of a merged item, old items and jobs decoding, the CLI's `--as` and `--merge`).
+       duplicate write of a merged item, old items and jobs decoding, the CLI's `--as` and `--merge`);
+       `MergeReviewTests` (the independent review's probes A–H: one history against the merged tree,
+       folders changed after the session's look and caught by the engine, Stop before and during,
+       Merge answered after a job took the item, three folders each file from its own, the overlays
+       refused, saved jobs and `CopyResult.sources`, NFC/NFD names; the look reading no file; progress
+       and stop; the read-back not reading a copy found the same; the CLI's `--as` placement).
        Self-test: three folders « Same » dropped at once — merged, then a differing one refused and
-       renamed. Snapshot: `--snapshot-tape-same-name out.png [--refused]`.
+       renamed. Snapshot: `--snapshot-tape-same-name out.png [--refused | --comparing] [--next out2.png]`
+       (`--next`: the next question drawn by the same view after Cancel — its own suggested name).
    **Second review of the drive probe** (2026-12-08, same day; fixed, simulated, with a fake `ltfs`
    and fake probe answers — nothing of it tried on a real drive). The reviewer's probes B, C, E, F,
    I, J, K, L and O became tests (`ProbeReview2Tests`).

@@ -78,7 +78,7 @@ public struct Certificate: Codable, Sendable {
         self.card = card
         media = info?.media.rawValue ?? "DATA"
         format = info?.formatDescription ?? ""
-        source = result.source.path
+        source = result.sourceDescription
         operatorName = project.operatorName
         self.host = host
         tool = "AlphaReplica \(ReplicaVersion.string)"

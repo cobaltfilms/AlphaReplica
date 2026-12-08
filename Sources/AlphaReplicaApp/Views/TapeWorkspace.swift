@@ -20,6 +20,8 @@ struct TapeWorkspace: View {
             DrivesPane(tab: rightTab).frame(width: 350)
         }
         .background(Theme.line)
+        // Over TAPE only, not the window: OFFLOAD and COPY stay usable while it asks (or compares).
+        .overlay { SameNameOverlay() }
         .onAppear { if tape.driveStates.values.allSatisfy({ $0.holds == .unknown && $0.activity == nil }) { tape.checkAllDrives() } }
     }
 }
@@ -51,8 +53,6 @@ struct ArchivePane: View {
             if tab == 0 { toArchive } else { FindAndRestore() }
         }
         .background(Theme.b2)
-        // Closed only by an answer (the model then asks the next clash, if any): never by a binding set to nil.
-        .sheet(item: Binding(get: { tape.sameName }, set: { _ in })) { c in SameNameSheet(clash: c).environmentObject(tape) }
     }
 
     var toArchive: some View {
@@ -1321,6 +1321,26 @@ struct TapeStatusBar: View {
 
 // MARK: - Same name
 
+/// The same-name question over the TAPE workspace (not a window sheet: the top bar, OFFLOAD and
+/// COPY stay usable, a comparison going on in the background). Closed only by an answer; the model
+/// then asks the next clash, if any. Each question gets a view of its own (`.id`): a name typed
+/// for one is never offered for the next.
+struct SameNameOverlay: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        if let c = tape.sameName {
+            ZStack {
+                Color.black.opacity(0.55).contentShape(Rectangle()).onTapGesture {}
+                SameNameSheet(clash: c).id(c.id)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Theme.b2))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.rgb(0x2E2E2E)))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .shadow(color: .black.opacity(0.5), radius: 18, y: 6)
+            }
+        }
+    }
+}
+
 /// A folder dropped with the name (or the tape place) of an item already listed: Cancel, Rename (the
 /// new folder gets another name on the tape; the folder itself is never renamed), or Merge (both
 /// folders one item, one folder on the tape — offered for two folders dropped by hand only).
@@ -1373,13 +1393,24 @@ struct SameNameSheet: View {
             if clash.canMerge {
                 VStack(alignment: .leading, spacing: 6) {
                     Caps("Or merge both into one item", size: 9.5, color: Theme.t2)
-                    Text("Both folders are written as tape:/\(clash.existing.pathOnTape), never split across tapes. A file at the same place in both is kept once if it is the same file (size and xxh128, compared now); any other is refused.")
+                    Text("Both folders are written as tape:/\(clash.existing.pathOnTape), never split across tapes. A file at the same place in both is kept once if it is the same file (size and xxh128, compared now, and each copy hashed again as it is written); any other is refused.")
                         .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
                     switch tape.mergeState {
-                    case .comparing(let hashed):
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text(hashed > 0 ? "Comparing the folders… \(ByteCount.format(hashed)) read" : "Comparing the folders…").font(Theme.ui(11)).foregroundStyle(Theme.t2)
+                    case .comparing(let p):
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 8) {
+                                if p.toRead > 0 {
+                                    ProgressView(value: Double(min(p.read, p.toRead)), total: Double(p.toRead)).progressViewStyle(.linear).frame(maxWidth: .infinity)
+                                } else {
+                                    ProgressView().controlSize(.small)
+                                    Spacer(minLength: 0)
+                                }
+                                Button("Stop") { tape.stopMerge() }.buttonStyle(ConsoleButtonStyle(small: true))
+                                    .help("Stop comparing; the question stays: Cancel, Rename, or Merge again")
+                            }
+                            Text(Self.progressLine(p)).font(Theme.ui(11)).foregroundStyle(Theme.t2).monospacedDigit()
+                            Text("Runs in the background: OFFLOAD and COPY stay usable. Answering this question ends it.")
+                                .font(Theme.ui(10)).foregroundStyle(Theme.t3)
                         }
                     case .refused(let why):
                         ScrollView {
@@ -1413,6 +1444,12 @@ struct SameNameSheet: View {
         .padding(20).frame(width: 540)
         .background(Theme.b2)
         .onAppear { if name.isEmpty { name = clash.suggestion } }
+    }
+
+    static func progressLine(_ p: TapeMerge.Progress) -> String {
+        guard p.toRead > 0 else { return "Looking at the folders… \(p.entries) files and folders" }
+        let pct = Int((Double(min(p.read, p.toRead)) / Double(p.toRead) * 100).rounded(.down))
+        return "Comparing the files found in both… \(ByteCount.format(p.read)) of \(ByteCount.format(p.toRead)) read (\(pct) %)"
     }
 
     func rename() {
