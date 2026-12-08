@@ -1012,8 +1012,9 @@ production tape without Paul.
      format, `tapes --loaded`, eject of another name, a restore's failed unmount),
      `CompositionLedgerReviewTests` (F, refusals, defaults, a failed save). The reviewer's probes
      reproduced B, C, D, E, F and H on 2e65103.
-   - Left as it is, for Paul: two different folders with the same last name in one session are
-     refused (item uniqueness by name).
+   - Settled (Paul, 2026-12-08): two folders with the same last name in one session stay refused.
+     Items are film folders (FILM_A, FILM_B, each holding its RUSHES), so this never happens in
+     normal use; the refusal is only a safety net.
 
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),
