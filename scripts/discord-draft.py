@@ -28,6 +28,14 @@ def plain(s):
 def shorten(s, n):
     if len(s) <= n:
         return s
+    # Whole sentences first: a line that ends where a sentence does reads better than one cut mid-way.
+    kept = ""
+    for sentence in re.split(r"(?<=[.!?])\s+(?=[A-Z`*(])", s):
+        if len(kept) + len(sentence) + 1 > n:
+            break
+        kept = (kept + " " + sentence).strip()
+    if kept and kept.count("**") % 2 == 0 and kept.count("`") % 2 == 0:
+        return kept
     cut = s[: n - 1].rsplit(" ", 1)[0].rstrip(" ,;:.")
     # An emphasis or code span cut in half would show its markers: drop them.
     return re.sub(r"[*_`]+", "", cut) + "…"
