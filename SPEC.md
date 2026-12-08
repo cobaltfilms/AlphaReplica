@@ -906,15 +906,19 @@ production tape without Paul.
      LTFS loads such a cartridge back at every mount (`tape_load_tape`: TEST UNIT READY's
      « initializing command required », then LOAD) — so a look that mounts pulled back in a tape just
      ejected. `CTapeProbe` + `TapePresence.probeIOKit`: TEST UNIT READY through IOKit (the drives
-     LTFS's IOKit backend lists, in its order: `SCSITaskUserClientDevice`, sequential access),
-     exclusive access only for the command (refused → « not ready », nothing more), retried on a unit
-     attention; answers `empty` (2/3A/xx), `inMouth` (2/04/02), `loaded` (good), `notReady`. It is
-     never asked while a session of ours holds the drive or another program has it mounted
-     (`LTFSDriver.presence`). Every automatic look — the scheduler, `checkDrives`, a waiting job's
-     poll — asks first and mounts only a loaded cartridge (`TapeLook.info(mayLoad: false)`); an
-     eject is confirmed by the probe, never by a mount. Without a probe (it could not be built or
-     finds no such drive) a drive AlphaReplica ejected is not looked at by a mount until the
-     operator acts on it.
+     LTFS's IOKit backend lists, in its order: `SCSITaskUserClientDevice`, sequential access). The
+     drive is opened for the command only, and that open is exclusive: SCSITaskLib opens the
+     drive's user client (`IOServiceOpen`) in `IOCreatePlugInInterfaceForService`, so a drive
+     another process holds cannot be opened (`REPLICA_PROBE_NO_INTERFACE`, « not ready », nothing
+     sent) and, while the probe has it open, another program's open fails (`ObtainExclusiveAccess`
+     is a no-op for this interface: not called). Answers (see the review below for the mapping):
+     `empty`, `inMouth`, `loaded`, `notReady` — every outcome but a completed command is
+     `notReady`. It is never sent while a session of ours holds the drive, another program has it
+     mounted or is starting on it, or a tape tool runs (`LTFSDriver.presence`). Every automatic
+     look — the scheduler, `checkDrives`, a waiting job's poll — asks first and mounts only a
+     loaded cartridge (`TapeLook.info(mayLoad: false)`); an eject is confirmed by the probe, never
+     by a mount. Only a driver with no probe at all (`presenceProbe` nil: tests) looks by a mount,
+     and even then never at a drive AlphaReplica ejected until the operator acts on it.
    - **Ejected, and Reload** (Paul, 2026-12-08). The name of a tape AlphaReplica ejected is
      remembered per drive, with the time, while the probe says « in the mouth » (`EjectedTapes`,
      `.ejected.json` beside the drive locks, shared by the app and `replica`), and forgotten once it
@@ -935,11 +939,79 @@ production tape without Paul.
      Self-test: an eject leaves the cartridge in the mouth with Reload offered; a waiting restore
      never loads it; Reload; a restore asking for the ejected tape loads it, restores, ejects.
    - **Unverified, to check on the archive Mac (step 0):** the IOKit probe as a whole (it was only
-     run on this Mac, which has no tape drive: it finds none and answers nil); which sense a real
-     LTO-8 drive gives for a cartridge in its mouth (assumed 2/04/02, as LTFS's own code reads it);
-     whether drive N of the probe is LTFS's `devname=N` (same IOKit matching and order); whether
-     taking exclusive access for one command ever disturbs Canister's ltfs on the other drive or on
-     that one before it is mounted; how long the probe takes.
+     run on this Mac, which has no tape drive: it finds none and answers « not ready »); which sense
+     a real LTO-8 drive gives for a cartridge in its mouth (assumed 2/04/02, as LTFS's own code reads
+     it, or 3A/04); whether drive N of the probe is LTFS's `devname=N` (same IOKit matching and
+     order); whether opening a drive for one command ever disturbs Canister's ltfs on the other
+     drive or on that one before it is mounted; how long the probe takes.
+   **Review of the drive probe and of ejected cartridges** (2026-12-08, same day; fixed, simulated,
+   with a fake `ltfs` and fake probe answers — nothing of it tried on a real drive):
+   - A probe that cannot open the drive used to count as « no probe », and the look then mounted
+     (loading a cartridge someone ejected by the drive's button): on a real Mac a drive another
+     program holds answers exactly that (NO_INTERFACE). Now every outcome but a completed TEST UNIT
+     READY is `notReady(reason)`: no device, cannot open (with the IOReturn), failed; nil only when
+     no probe is configured. `TapeLook.info` throws `notReady` without a mount (Reload included).
+     The dead `REPLICA_PROBE_BUSY` path is gone.
+   - The probe: 2 s per try (TEST UNIT READY answers in milliseconds; another program cannot open
+     the drive meanwhile), a second try only after a unit attention. Sense read by its format
+     (fixed 0x70/0x71: bytes 2, 12, 13; descriptor 0x72/0x73: bytes 1–3; `replica_parse_sense`).
+     Mapping (SPC-4/SSC-4): GOOD → loaded; 2/3A/00–02 → empty (the remembered name forgotten);
+     2/3A/03 « not present – loadable » and 2/3A/04 « not present – medium auxiliary memory
+     accessible » → in the mouth (the cartridge memory is readable without loading it, which some
+     drives answer for a cartridge in their mouth; the remembered name is kept); 2/04/02 → in the
+     mouth; 2/04/01, other 3A/04 qualifiers, 6/xx left after the retry, other keys → not ready, the
+     sense named; CHECK CONDITION without sense data (on macOS also a protocol timeout) and any
+     other status (BUSY, RESERVATION CONFLICT, a timeout…) → not ready, the status named.
+   - Seen: one line per probe sent in the drive's probe log (`probe-drive<n>.log` beside the ltfs
+     logs, which every mount starts afresh: drive, rc, SCSI status, sense key/ASC/ASCQ and format,
+     tries, the state, ms; a probe held back is written once per reason; kept under 1 MB).
+     `replica tape probe --drive N | --all` (all: the drives IOKit lists, none opened to count
+     them) prints the same, never mounts or loads, never sends to a drive somebody uses (it says
+     why). `replica tape load` tells « in the drive's mouth » from « no probe ».
+   - `replica tapes --loaded` goes through `TapeLook` (`TapeLook.seen`): asked first, never loads;
+     « ejected (in the drive's mouth): NAME ».
+   - `prepareForJob`: not ready refuses the job for now (`TapeError.isNotReady`, nothing loaded);
+     the app puts the job back to waiting (`TapeModel.waitAgain`, tried again after 15 s at the
+     earliest, the drive looked at soon). Our own claim on the drive (a job that took over a browse
+     mount) falls back on what is remembered. Nothing is forgotten here any more: the drivers
+     forget the ejected name when a mount has loaded the cartridge (`LTFSDriver` on a successful
+     mount, the simulated drive on its load), so a job that fails before its mount leaves the drive
+     « ejected », and one that loads another volume leaves the record matching the drive.
+   - Tape tools: `LTFSDriver.tapeTools` (ITDT, tapeutil, Quantum xTalk, HPE L&TT, an LTFS tool with
+     no drive on its command line such as `ltfs -o device_list`) hold every drive while they run:
+     no probe, look, mount or eject (`refuseIfBusy`), the cards show the drives held. The firmware
+     sheet's List drives and Update take every drive first (`TapeModel.beginFirmwareUpdate`: the
+     scheduler and the drive locks; the card says « Firmware update running »), and
+     `replica drive scan|update-firmware` takes every drive's lock.
+   - The probe's claim is `claimExclusively` (checked and taken in one step): a claim of ours held
+     before means nothing is sent (`heldHere`); a session asking during the probe is refused, not
+     nested.
+   - `.ejected.json`: read and changed under `flock` on `.ejected.lock` (two processes no longer
+     lose each other's entries: lost in 300 of 300 rounds before); a file that cannot be read is
+     set aside (`.ejected.json.unreadable-<time>`, said once in the app's log), never read as empty
+     and written over; entries carry the drive's serial from macOS's registry (INQUIRY unit serial
+     number, `replica_tape_serial`, the drive not opened): an entry whose serial is another drive's
+     is ignored, and a renumbered drive keeps its own.
+   - Format asks first (`TapeFormatting.format(askFirst:)`, the CLI and the app): a cartridge in
+     the mouth is refused « … ejected in the drive's mouth: Reload it first », never loaded; a
+     session that already asked passes `askFirst: false`.
+   - `tape eject --tape WRONG` on a cartridge already in the mouth: refused when the remembered
+     name differs, « its name is unknown » when none is remembered (`TapeEject.alreadyInMouth`;
+     LTFS and simulated). A restore's failed unmount is said (`TapeRestore.StillMounted`, or
+     `Result.stillMounted` with a warning), the tape is not ejected, and the app keeps the mount
+     (Unmount on the card).
+   - Composition ledger (bridge v1): `begin` no longer resets `reported` (no second report after
+     the planner accepted one); a 4xx other than 408/429 (`CockpitBridge.Refusal.isPermanent`) is
+     kept as refused, said at once and at each launch, not retried; Track, Pending, JobOutcome and
+     Archived decode with defaults for missing keys, a record that cannot be read is left out
+     (the file copied aside first), only an unparsable file is set aside; a failed save is said at
+     once (`onProblem`).
+   - Tests: `ProbeReviewTests` (B, C, D, E, H, sense formats, statuses, the probe log, tape tools,
+     format, `tapes --loaded`, eject of another name, a restore's failed unmount),
+     `CompositionLedgerReviewTests` (F, refusals, defaults, a failed save). The reviewer's probes
+     reproduced B, C, D, E, F and H on 2e65103.
+   - Left as it is, for Paul: two different folders with the same last name in one session are
+     refused (item uniqueness by name).
 
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),

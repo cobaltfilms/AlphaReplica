@@ -93,12 +93,14 @@ replica verify /Volumes/RAID/PEX/DAY04/A012_SXS
 replica hash clip.mov --hash xxh64,xxh128
 replica copy … --certificate ~/Reports --project "Projet Exemple" --author "A. Dupont" --pictures
 replica copy /Volumes/NAVETTE_03 /Volumes/RAID --incremental   # shuttle: only what is not sealed yet
-replica tapes [--loaded]                                        # LTFS drives, who holds each, preflight; --loaded names each tape (read-only mount)
+replica tapes [--loaded]                                        # LTFS drives, who holds each, preflight; --loaded names each loaded tape (read-only mount), never loads one
+replica tape probe --drive 1 | --all                            # TEST UNIT READY only: rc, SCSI status, sense, state, ms (never mounts or loads)
 replica tape format --name ARCLTO8_118 --drive 1                # LTFS format, recorded in the catalogue with its date
 replica tapes --simulated ~/SimLibrary --drives 2 --loaded      # the tape commands on a simulated library (no drive; its own catalogue)
 replica tape write /Volumes/RAID/PEX --tape TAPE_001 --drive 0   # archive to the loaded tape: write, read back, seal; prints both speeds
 replica tape write /Volumes/RAID/PEX --tape TAPE_002 --drive 0 --tape TAPE_003 --drive 1 --duplicate   # the same folders on two tapes at once
 replica tape eject --drive 1 [--tape TAPE_003]                  # only an unmounted tape in an idle drive (LTFS: its eject option)
+replica tape load --drive 1 [--tape TAPE_003]                   # load again a cartridge ejected into the drive's mouth
 replica catalog import-canister "<Canister data folder>" --pad 3
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export
