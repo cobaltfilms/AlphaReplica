@@ -967,7 +967,9 @@ production tape without Paul.
      tries, the state, ms; a probe held back is written once per reason; kept under 1 MB).
      `replica tape probe --drive N | --all` (all: the drives IOKit lists, none opened to count
      them) prints the same, never mounts or loads, never sends to a drive somebody uses (it says
-     why). `replica tape load` tells « in the drive's mouth » from « no probe ».
+     why); `--raw` (step 0 only) sends it to a drive AlphaReplica itself has mounted, to see « cannot
+     open » (`LTFSDriver.probeOwnMount`), and to no other. `replica tape load` tells « in the
+     drive's mouth » from « no probe ».
    - `replica tapes --loaded` goes through `TapeLook` (`TapeLook.seen`): asked first, never loads;
      « ejected (in the drive's mouth): NAME ».
    - `prepareForJob`: not ready refuses the job for now (`TapeError.isNotReady`, nothing loaded);

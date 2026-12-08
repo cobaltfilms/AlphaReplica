@@ -84,13 +84,14 @@ USAGE
       cartridge ejected into the drive's mouth is shown as such (with the name AlphaReplica remembers)
       and never loaded. A held drive is never opened.
 
-  replica tape probe [--drive N | --all]
+  replica tape probe [--drive N | --all] [--raw]
       Ask drive N (default 0), or every tape drive macOS lists, what it holds with one TEST UNIT READY,
       and print what came back: the probe's return code, the SCSI status, the sense key/ASC/ASCQ, the
       state it maps to (empty, in the drive's mouth, loaded, not ready) and how long it took. Never
       mounts, never loads, never sends anything to a drive an ltfs (anybody's) holds or is starting on,
       that a session of AlphaReplica holds, or while a tape tool such as ITDT runs: it says so instead.
-      Exit 1 when a drive did not answer.
+      Exit 1 when a drive did not answer. --raw (to check the probe itself): sends it to a drive
+      AlphaReplica itself has mounted, and only then — expected « cannot open », nothing reaching the drive.
 
   replica tape write <folder>... --tape NAME [--drive N] [--hash LIST] [--catalog PATH] [--no-full-speed]
       Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
@@ -725,7 +726,8 @@ func main() -> Int32 {
             } else { ids = [a.value("--drive") ?? "0"] }
             var failed = false
             for id in ids {
-                guard let answer = d.probe(drive: id) else { print("✗ drive \(t(id)): this driver has no probe"); failed = true; continue }
+                let raw = a.flags.contains("--raw") ? (d as? LTFSDriver)?.probeOwnMount(drive: id) : nil
+                guard let answer = raw ?? d.probe(drive: id) else { print("✗ drive \(t(id)): this driver has no probe"); failed = true; continue }
                 let remembered = d.ejectedTape(in: id)?.tape
                 var line = answer.line
                 if answer.presence == .inMouth, let remembered { line += " — AlphaReplica ejected \(remembered) there" }

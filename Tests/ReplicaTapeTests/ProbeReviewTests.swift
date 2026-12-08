@@ -147,6 +147,28 @@ final class ProbeAnswerTests: ReviewCase {
         XCTAssertEqual(LTFSDriver.tapeTools(processList: "  8 itdt scan\n").map(\.owner), ["ITDT"])
     }
 
+    /// Step 0's raw probe: only to a drive AlphaReplica itself has mounted, never to another
+    /// program's, never while a tape tool runs.
+    func testTheRawProbeOnlyGoesToOurOwnMount() throws {
+        let fake = try FakeLTFS(root.appendingPathComponent("ltfs"), volume: "ARCLTO8_202")
+        let sent = ReviewBox(0)
+        var r = replica_probe_result(); r.ioReturn = Int32(bitPattern: 0xE00002C5)
+        fake.drv.presenceProbe = { d in sent.mutate { $0 += 1 }; return TapeProbeAnswer(drive: d, rc: Int32(REPLICA_PROBE_NO_INTERFACE), result: r, milliseconds: 1) }
+        guard case .notSent? = fake.drv.probeOwnMount(drive: "1")?.outcome else { return XCTFail("not mounted") }
+        _ = try fake.drv.mount(drive: "1", readOnly: true)
+        XCTAssertEqual(fake.drv.probeOwnMount(drive: "1")?.outcome, .cannotOpen)
+        XCTAssertEqual(sent.value, 1)
+        guard case .notSent? = fake.drv.probe(drive: "1")?.outcome else { return XCTFail("the ordinary probe never goes to a mounted drive") }
+        try fake.drv.unmount(drive: "1")
+        // Canister's ltfs on the drive (its own mount point): never.
+        fake.drv.processList = { "  901 /usr/local/canister/bin/ltfs /Volumes/LTO -o devname=1 -f\n" }
+        fake.drv.mountStateOverride = { _ in true }
+        guard case .notSent? = fake.drv.probeOwnMount(drive: "1")?.outcome else { return XCTFail("never another program's mount") }
+        fake.drv.processList = { "  77 /Applications/ITDT/itdt scan\n" }
+        guard case .notSent? = fake.drv.probeOwnMount(drive: "1")?.outcome else { return XCTFail("never while a tape tool runs") }
+        XCTAssertEqual(sent.value, 1)
+    }
+
     /// Hardening (H). The probe's claim is checked and taken in one step: a claim of this driver
     /// held before means nothing is sent; one asked while the probe runs is refused, not nested.
     func testH_TheProbeClaimIsAtomic() throws {

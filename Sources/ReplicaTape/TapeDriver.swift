@@ -1071,6 +1071,21 @@ public final class LTFSDriver: TapeDriver {
         return logged(a)
     }
 
+    /// Step 0's check that the probe cannot open a drive an ltfs holds (SPEC § 3.8): the probe sent
+    /// to a drive **AlphaReplica itself** has mounted (its own mount point, its own ltfs) — never one
+    /// another program holds, never while a tape tool runs. Expected « cannot open », nothing sent to
+    /// the drive. Not used by the app; `replica tape probe --raw`.
+    public func probeOwnMount(drive: String) -> TapeProbeAnswer? {
+        guard let probe = presenceProbe else { return nil }
+        let ps = processList?() ?? Self.processListNow()
+        if let tool = Self.tapeTools(processList: ps).first { return logged(.notSent(drive, "\(tool.owner) (pid \(tool.pid)) runs")) }
+        guard let b = Self.busyDrives(processList: ps)[drive], b.mountPoint == mountPoint(drive).path, b.owner == "AlphaReplica",
+              state(mountPoint(drive)) != nil else {
+            return .notSent(drive, "--raw is only for a drive AlphaReplica itself has mounted (mount it read-only from the app first)")
+        }
+        return logged(probe(drive))
+    }
+
     /// The drive's probe log: one line per probe sent (drive, rc, status, sense, state, ms), and a
     /// line when the probe is held back for a new reason. Beside the drive's ltfs log, which every
     /// mount starts afresh; kept under a megabyte (the older half dropped).
