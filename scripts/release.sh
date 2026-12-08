@@ -92,7 +92,12 @@ PY
 scripts/fetch-rclone.sh
 swift build
 swift test 2>&1 | tail -3
-.build/debug/AlphaReplica --selftest | tail -1
+SELFTEST_LOG="build/selftest-$VERSION.log"
+if ! .build/debug/AlphaReplica --selftest > "$SELFTEST_LOG" 2>&1; then
+    grep -E '^✗|FAILED' "$SELFTEST_LOG" >&2 || tail -20 "$SELFTEST_LOG" >&2
+    echo "✗ selftest failed: the whole log is in $SELFTEST_LOG" >&2; exit 1
+fi
+tail -1 "$SELFTEST_LOG"
 
 # ---- 3. notarized app ------------------------------------------------------
 NOTARIZE=1 scripts/make-app.sh
