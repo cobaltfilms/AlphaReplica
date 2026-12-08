@@ -40,6 +40,10 @@ final class FilePrefetcher: @unchecked Sendable {
     private var held = 0            // bytes allocated for files read ahead
     private var slots: [Int: Slot] = [:]
     private var stopped = false
+    /// The copy reads a file itself (too big to read ahead): a single reader waits meanwhile, so a card
+    /// or a drive is never read in two places at once.
+    private var copyReads = false
+    private let yields: Bool
 
     /// `files`: in the order the copy visits them, only those it is expected to read.
     init(root: URL, rootOf: [String: URL] = [:], files: [(path: String, size: UInt64)], reads: SourceReads, workers: Int,
@@ -52,6 +56,7 @@ final class FilePrefetcher: @unchecked Sendable {
         self.index = ix
         self.reads = reads
         self.chunk = max(chunk, 1 << 20)
+        self.yields = workers <= 1
         self.budget = max(budget, maxFile)
         guard !self.files.isEmpty else { return }
         for w in 0..<max(workers, 1) {
@@ -91,6 +96,12 @@ final class FilePrefetcher: @unchecked Sendable {
         return result
     }
 
+    /// The copy starts (`true`) or ends reading a file itself: a single reader waits meanwhile.
+    func copyReading(_ on: Bool) {
+        guard yields else { return }
+        cond.lock(); copyReads = on; cond.broadcast(); cond.unlock()
+    }
+
     /// Ends the workers; files read ahead and not taken are dropped.
     func stop() {
         cond.lock()
@@ -107,6 +118,7 @@ final class FilePrefetcher: @unchecked Sendable {
             cond.lock()
             var pick: Int?
             while !stopped {
+                if copyReads { cond.wait(); continue }
                 if next < cursor { next = cursor }
                 guard next < files.count else { break }
                 let size = Int(files[next].size)

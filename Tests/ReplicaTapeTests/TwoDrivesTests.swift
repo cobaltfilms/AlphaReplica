@@ -393,6 +393,7 @@ final class DestinationGateTests: XCTestCase {
         for i in 0..<4 { try Data(repeating: UInt8(i), count: 70_000).write(to: src.appendingPathComponent("clip\(i).mov")) }
         let a = root.appendingPathComponent("A"), b = root.appendingPathComponent("B")
         var o = CopyOptions(); o.bufferSize = 1 << 15
+        o.flushEachFile = false                          // as tape writes: each file finished in turn, the gate met mid-copy
         final class Count: @unchecked Sendable { var files = 0; let lock = NSLock()
             func add() { lock.lock(); files += 1; lock.unlock() }
             var value: Int { lock.lock(); defer { lock.unlock() }; return files } }

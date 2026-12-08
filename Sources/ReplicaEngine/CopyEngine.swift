@@ -26,7 +26,12 @@ public final class CopyEngine {
 
     public init(journal: Journal?) { self.journal = journal }
 
-    public func cancel() { cancelled.with { $0 = true } }
+    public func cancel() {
+        cancelled.with { $0 = true }
+        readingAhead.get?.stop()                     // a file being read ahead is not waited for
+    }
+    /// The files read ahead for the run going on, stopped by `cancel`.
+    private let readingAhead = Locked<FilePrefetcher?>(nil)
     private var isCancelled: Bool { cancelled.get }
 
     // MARK: Scan
@@ -259,16 +264,34 @@ public final class CopyEngine {
         // Spot check: per file, the hashes of a few windows as first read (window offset → hash).
         let window = Self.spotWindow(bufferSize: opt.bufferSize)
         var spotFirst: [String: [UInt64: String]] = [:]
-        // Files read ahead, several at once, while the current one is written (tape from a share).
-        // Only those the copy is expected to read: not what an earlier run already copied.
+        // Files read ahead (several at once from a share) while the current one is written. Only those the
+        // copy is expected to read: not what an earlier run already copied, nor what an incremental job keeps
+        // as sealed, nor a name every destination refuses.
         let prefetch = opt.prefetchFiles > 0
             ? FilePrefetcher(root: spec.source,
                              rootOf: Dictionary(scan.files.compactMap { f in f.root.map { (f.path, $0) } }, uniquingKeysWith: { a, _ in a }),
-                             files: scan.files.filter { already[$0.path] == nil }.map { ($0.path, $0.size) },
+                             files: scan.files.filter { f in
+                                 already[f.path] == nil && !blockedEverywhere(f.path)
+                                     && !(opt.incremental && alreadySealed(f, spec: spec, records: destRecords, dead: deadDest, algorithms: opt.algorithms) != nil)
+                             }.map { ($0.path, $0.size) },
                              reads: reads, workers: opt.prefetchFiles, budget: opt.prefetchBytes,
                              maxFile: opt.prefetchMaxFile, chunk: opt.bufferSize)
             : nil
-        defer { prefetch?.stop() }
+        readingAhead.with { $0 = prefetch }
+        if isCancelled { prefetch?.stop() }
+        defer { prefetch?.stop(); readingAhead.with { $0 = nil } }
+        // Files flushed one by one are flushed behind, on their own thread per destination, while the next
+        // ones are written, those waiting together in one flush (`FileFinisher`); a file that could not be
+        // finished there fails here.
+        let finisher = opt.flushEachFile ? FileFinisher(destinations: nDest) : nil
+        defer { finisher?.wait() }
+        func applyFinished() {
+            for f in finisher?.takeFailures() ?? [] {
+                written[f.destination].remove(f.path)
+                fresh[f.destination].remove(f.path)
+                fail(f.destination, FileFailure(path: f.path, kind: .io, detail: f.detail))
+            }
+        }
         // A merged job: files whose copy in another folder is not the same file (see `checkOthers`).
         var mergeDiffers = Set<String>()
         /// The verdict on a merged file's other copies, hashed (`got`, by index in `file.others`)
@@ -316,6 +339,7 @@ public final class CopyEngine {
             for file in scan.files {
                 if isCancelled { throw CopyError.cancelled }
                 progress.currentFile = file.path
+                applyFinished()
                 applyGate()
 
                 if blockedEverywhere(file.path) {                                  // refused on every destination: not even read
@@ -379,9 +403,14 @@ public final class CopyEngine {
                     let others = file.others.isEmpty ? nil
                         : MergedCopies(file.path, in: file.others, algorithm: opt.primaryAlgorithm, bufferSize: opt.bufferSize, cancelled: { self.isCancelled })
                     defer { others?.stop() }
+                    let preloaded = prefetch?.take(file.path)
+                    if preloaded == nil { prefetch?.copyReading(true) }
+                    defer { prefetch?.copyReading(false) }
                     let hashes = try copyFile(file, from: root(file), to: spec.destinations, writeTo: write,
-                                              options: opt, buffers: ring, flush: opt.flushEachFile, reads: reads,
-                                              preloaded: prefetch?.take(file.path),
+                                              options: opt, buffers: ring, flush: opt.flushEachFile, finisher: finisher,
+                                              onFinished: { [journal, id = spec.id] d in try journal?.recordWritten(job: id, path: file.path, destinations: [d]) },
+                                              reads: reads,
+                                              preloaded: preloaded,
                                               spot: (plan, window, { firstReads[$0] = $1 }),
                                               onBytes: { read, wrote in
                                                   progress.sourceBytesRead += UInt64(read)
@@ -399,7 +428,8 @@ public final class CopyEngine {
                     let wrote = write.filter { !refused.contains($0) }
                     if !firstReads.isEmpty { spotFirst[file.path] = firstReads }
                     for d in wrote { written[d].insert(file.path); fresh[d].insert(file.path) }
-                    try journal?.recordWritten(job: spec.id, path: file.path, destinations: wrote)
+                    // Finished behind: recorded by the finisher once the file is under its name (`onFinished`).
+                    if finisher == nil { try journal?.recordWritten(job: spec.id, path: file.path, destinations: wrote) }
                     sourceHashes[file.path] = hashes
                     try journal?.recordCopied(job: spec.id, .init(path: file.path, size: file.size,
                                                                   mtime: file.modified?.timeIntervalSince1970 ?? 0, hashes: hashes))
@@ -420,9 +450,13 @@ public final class CopyEngine {
                 emit()
             }
         } catch let e as CopyError {
+            // What was written is finished first, as when each file was finished in turn.
+            finisher?.wait()
             try? journal?.setState(spec.id, .interrupted)
             throw e
         }
+        finisher?.wait()
+        applyFinished()
 
         applyGate()
         // Files not flushed one by one go to the medium now, all of them, before anything reads them back.
@@ -756,6 +790,7 @@ public final class CopyEngine {
     /// Resumes a `.replica-partial` left by an interrupted run when every target has one.
     private func copyFile(_ file: SourceFile, from source: URL, to destinations: [URL], writeTo: [Int],
                           options opt: CopyOptions, buffers bufs: [UnsafeMutableRawPointer], flush: Bool,
+                          finisher: FileFinisher? = nil, onFinished: @escaping (Int) throws -> Void = { _ in },
                           reads: SourceReads, preloaded: FilePrefetcher.Loaded? = nil,
                           spot: (plan: [UInt64], window: Int, record: (UInt64, String) -> Void),
                           onBytes: (Int, [Int]) -> Void,
@@ -783,7 +818,9 @@ public final class CopyEngine {
         })
         // Resume point: the shortest partial, on a chunk boundary, if every target has one.
         var resumeAt: UInt64 = 0
-        if !writeTo.isEmpty {
+        // Size only: nothing reads the copy back, so a partial's head (up to a batch of files finished
+        // behind can be left complete but not flushed by a power cut) is written again, never trusted.
+        if !writeTo.isEmpty && opt.verification != .sizeOnly {
             let sizes = writeTo.map { FileIO.fileSize(partial[$0]!) }
             if sizes.allSatisfy({ $0 != nil }) {
                 let m = sizes.compactMap { $0 }.min() ?? 0
@@ -887,12 +924,24 @@ public final class CopyEngine {
                 onDestFailure(d, .conflict, why)
                 continue
             }
-            do {
-                if flush { try FileIO.fullSync(fd) }
-                let final = destinations[d].appendingPathComponent(file.path)
-                if rename(partial[d]!.path, final.path) != 0 { throw IOError(FileIO.errnoString()) }
+            // Flushed to the medium first, then under its final name: a file there by its name is on the medium.
+            let from = partial[d]!, final = destinations[d].appendingPathComponent(file.path), hooks = hooks
+            let complete = {
+                // A destination dropped meanwhile (a tape that left its drive) is not touched any more.
+                if let why = hooks.destinationGate?(d) { throw IOError(why) }
+                if rename(from.path, final.path) != 0 { throw IOError(FileIO.errnoString()) }
                 FileIO.setTimes(final, modified: file.modified, created: file.created)
                 hooks.afterFileWritten?(file.path, d, final)
+            }
+            if let finisher {
+                // Finished behind, while the next file is written (flushed with the others waiting): the descriptor goes with it.
+                fds[d] = nil
+                finisher.submit(d, path: file.path, fd: fd) { try complete(); try onFinished(d) }
+                continue
+            }
+            do {
+                if flush { try FileIO.fullSync(fd) }
+                try complete()
             } catch {
                 onDestFailure(d, .io, "could not finish the file: \(error)")
             }

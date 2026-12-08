@@ -94,6 +94,23 @@ Sources/
   - ignore rules by extension or bundle size.
 - **Duplicate detection** on path + size + mtime, *or* by an existing source MHL hash.
   Existing ASC MHL hashes on a source are trusted when size and mtime match.
+- **Image sequences** (Paul, 2026-12-08): thousands of frames of 5–50 MB, each smaller than a buffer,
+  so nothing overlapped inside a frame. 600 frames of 12 MB (7 GB) to two destinations on one SSD
+  took 15–20 s to copy where one 7 GB file took 5–9 s. Two changes, both in OFFLOAD, COPY and `replica copy`:
+  - **the next files are read ahead** while one is written (`CopyOptions.readAhead(from:)`, the
+    `FilePrefetcher` of tape): from a share (smbfs, nfs, afpfs, webdav) four at once; from a card or a
+    drive one, only ahead of the copy and never while the copy streams a bigger file itself (256 MB,
+    files up to 64 MB); from a tape (FUSE) none. Nothing an incremental job keeps as sealed is read ahead;
+  - **files are finished behind, in groups** (`FileFinisher`, one thread per destination): up to 16,
+    or what has waited 0.5 s, are each handed to the drive (`fsync`), then one `F_FULLFSYNC` per device
+    covers them, then each is renamed from `.replica-partial` and dated, in order. A flush to the medium
+    empties the whole drive's cache and holds every write to it: one per frame, even behind, still cost
+    6–9 s of the 7 GB. A file under its final name is still on the medium; the journal records it as
+    written only then; `F_FULLFSYNC` falls back to `fsync` only where it is not supported (an EIO is a
+    failure). Size-only jobs never resume from a partial (nothing reads it back). Tape keeps its own
+    rule (flushed together before read-back).
+  The same copy: 8.7–13 s instead of 15–20 s (12–16.5 s instead of 18–23.6 s with read-back). Reviewed
+  independently (Fable, 2026-12-08: no deadlock, leak or data loss; its findings fixed before release).
 
 ### 3.2 Verification modes
 The source is always hashed while it is read for copying (one pass).
@@ -304,7 +321,7 @@ Source: ARRI's *ARRIRAW HDE Transcoder Quick Guide 1.6.4*.
   - the pieces of every file read again from the source once the write is done (the spot check)
     are read four files at once too: 25 s instead of 100 s for 5,926 files, about
     5 minutes saved for a film of 26,000 (the drive stands still meanwhile). From a card, one file
-    after the other as before.
+    after the other as before. Since 2026-12-08 OFFLOAD and COPY read ahead too (§ 3.1, image sequences).
   The same 95 GB folder, written, read back and sealed: written at 130 MB/s on average before
   (155–160 while the data flowed), 173 MB/s after (248 while it flowed); 22 min 30 s before, 18 min after.
   What remains is the drive's: it slows down for about a minute now and then (LTFS waits on it), and

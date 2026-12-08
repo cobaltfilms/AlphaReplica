@@ -45,9 +45,22 @@ enum FileIO {
     /// Flush to the medium, not just to the drive's cache.
     static func fullSync(_ fd: Int32) throws {
         if fcntl(fd, F_FULLFSYNC) != 0 {
-            // Some filesystems (SMB, exFAT on some drivers) refuse F_FULLFSYNC; fall back.
+            // Some filesystems (SMB, exFAT on some drivers) refuse F_FULLFSYNC; fall back. Any other error
+            // (EIO: the drive failed) is the answer: an fsync after it may find nothing left to write and
+            // succeed, which would call files on the medium that are not.
+            let e = errno
+            if ![ENOTSUP, EOPNOTSUPP, ENOTTY, EINVAL, ENOSYS].contains(e) { throw IOError(errnoString(e)) }
             if fsync(fd) != 0 { throw IOError(errnoString()) }
         }
+    }
+
+    /// Lets the process hold as many open files as the system allows, up to 4096 (macOS starts a
+    /// process at 256; files being finished hold their descriptors, `FileFinisher`).
+    static func raiseOpenFileLimit() {
+        var r = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &r) == 0 else { return }
+        let want = min(r.rlim_max, rlim_t(4096))
+        if r.rlim_cur < want { r.rlim_cur = want; _ = setrlimit(RLIMIT_NOFILE, &r) }
     }
 
     static func setTimes(_ url: URL, modified: Date?, created: Date?) {

@@ -609,6 +609,7 @@ func main() -> Int32 {
             if a.flags.contains("--size-only") { opt.verification = .sizeOnly }
             if a.flags.contains("--reread-source") { opt.rereadSource = true }
             if a.flags.contains("--incremental") { opt.incremental = true }
+            opt.readAhead(from: src)
             opt.mhlAuthors = a.options["--author"] ?? []
             let cert = a.value("--certificate").map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             let clouds = try cloudTargets(a.options["--cloud"] ?? [])

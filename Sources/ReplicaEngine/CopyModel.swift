@@ -29,13 +29,16 @@ public struct CopyOptions: Codable, Sendable, Equatable {
     /// buffering). A tape drive stops and backs up whenever its feed pauses; a deep read-ahead
     /// keeps it streaming through a slow moment of the source.
     public var readAheadBytes = 0
-    /// Flush each file to the medium as soon as it is written. Off for tape: there a flush drains the
-    /// drive while nothing is read, at every file; instead the files are flushed together once the
-    /// copy is done, before read-back (so read-back reads the medium, not a cache).
+    /// Flush each file to the medium as soon as it is written, before it takes its final name. The flush
+    /// runs behind, on its own thread per destination, while the next file is written (`FileFinisher`).
+    /// Off for tape: there a flush drains the drive while nothing is read, at every file; instead the
+    /// files are flushed together once the copy is done, before read-back (so read-back reads the
+    /// medium, not a cache).
     public var flushEachFile = true
     /// How many files are read at once ahead of the one being copied (0: none, one after the other).
     /// A network share answers each file after a round trip: a folder of mid-size files then comes
-    /// far slower than the share can give (see `FilePrefetcher`). On for tape.
+    /// far slower than the share can give (see `FilePrefetcher`). On for tape; for OFFLOAD and COPY,
+    /// see `readAhead(from:)`.
     public var prefetchFiles = 0
     /// Memory for the files read ahead, and the largest file read that way (bigger ones stream).
     public var prefetchBytes = 1 << 30
@@ -316,4 +319,47 @@ public struct CopyTestHooks {
     /// destination is still where it was written (a tape that left during the read-back's last second).
     public var beforeSeal: ((_ destination: Int) -> String?)?
     public init() {}
+}
+
+extension CopyOptions {
+    /// Where a copy reads from, as far as reading ahead is concerned.
+    public enum SourceKind: Equatable, Sendable {
+        /// SMB, NFS, AFP, WebDAV: a round trip per file.
+        case share
+        /// A tape (LTFS through FUSE): one reader, in the order the tape holds the files.
+        case tape
+        /// A card or a drive.
+        case local
+    }
+
+    /// The kind of volume `url` is on, by its file system's name (a FUSE volume such as a tape is not
+    /// "local" for macOS either, so `volumeIsLocal` alone would take a tape for a share).
+    public static func sourceKind(_ url: URL) -> SourceKind {
+        var st = statfs()
+        guard statfs(url.path, &st) == 0 else { return .local }
+        let name = withUnsafeBytes(of: st.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }.lowercased()
+        if ["smbfs", "nfs", "afpfs", "webdav", "cifs"].contains(name) { return .share }
+        if name.contains("fuse") || name.contains("ltfs") { return .tape }
+        return .local
+    }
+
+    /// Reads the next files ahead while one is written, as suits where `source` is (Paul, 2026-12-08:
+    /// image sequences). A frame smaller than a buffer is read whole before it is written: without
+    /// this, the source waits while each frame is written, and the drives wait while the next is read.
+    /// - a share: four files at once (a round trip per file; 277 MB/s one by one, 715 four at once);
+    /// - a card or a drive: one file after the other, only ahead of the copy, and never while the copy
+    ///   streams a bigger file itself; at most 256 MB of files up to 64 MB;
+    /// - a tape: nothing ahead (its files are read in order by one reader, as before).
+    public mutating func readAhead(from source: URL) {
+        switch Self.sourceKind(source) {
+        case .share:
+            prefetchFiles = max(prefetchFiles, 4)
+        case .local:
+            prefetchFiles = max(prefetchFiles, 1)
+            prefetchBytes = min(prefetchBytes, 256 << 20)
+            prefetchMaxFile = min(prefetchMaxFile, 64 << 20)
+        case .tape:
+            break
+        }
+    }
 }

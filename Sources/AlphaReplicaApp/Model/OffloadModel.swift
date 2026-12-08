@@ -738,6 +738,8 @@ final class OffloadModel: ObservableObject {
         // Cards: a read slower than 5 s per 16 MiB buffer counts against the card. Drives and shares
         // in COPY are slow for other reasons and are not judged.
         if s.mode == .offload && !s.isFolder { opts.slowReadSeconds = 5 }
+        // The next files read while one is written: an image sequence no longer waits at every frame.
+        opts.readAhead(from: s.url)
         let spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
         let job = TransferJob(sourceID: s.id, label: s.label, info: s.info, spec: spec, destinationIDs: dests.map(\.id), mode: s.mode, ruleID: s.ruleID)
         job.project = s.mode == .offload ? settings.project : nil
