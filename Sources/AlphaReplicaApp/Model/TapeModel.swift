@@ -59,6 +59,8 @@ final class TapeModel: ObservableObject {
     /// Cockpit accepted it (version 1, docs/bridge.md § 12). Kept beside the catalogue, so a restart
     /// neither forgets a report nor calls earlier-archived items failed.
     let ledger: CompositionLedger
+    /// The last problem with the record of ejected tapes said in the log (said once).
+    private var ejectedRecordSaid: String?
     /// Sends the reports Cockpit has not accepted yet, while there are any.
     private var reportTimer: Timer?
     private var sending: Set<String> = []
@@ -397,9 +399,10 @@ final class TapeModel: ObservableObject {
             for id in targets where holders[id] == nil {
                 looked[id] = Result { try TapeLook.info(driver: d, drive: id, mayLoad: false, knownEjected: ejectedBefore.contains(id)) }
             }
-            let heldNow = holders, lookedNow = looked
+            let heldNow = holders, lookedNow = looked, recordProblem = d.ejectedRecordProblem
             await MainActor.run {
                 self.preflight = checks
+                if let p = recordProblem, p != self.ejectedRecordSaid { self.ejectedRecordSaid = p; self.say(p, .warning) }
                 var list = listed ?? self.drives
                 for id in all.sorted() where !list.contains(where: { $0.id == id }) { list.append(TapeDrive(id: id, model: "", serial: "")) }
                 self.setDriveList(list)
@@ -708,6 +711,41 @@ final class TapeModel: ObservableObject {
     }
 
     // MARK: Maintenance
+
+    /// A firmware update takes every drive first (ITDT names drives its own way, so all of them):
+    /// no look, probe, mount or job of this AlphaReplica touches a drive while ITDT may open it, and
+    /// the drives' locks keep `replica` off too. Refused while any drive is in use. Returns the
+    /// drives taken, for `endFirmwareUpdate`.
+    func beginFirmwareUpdate() throws -> [String] {
+        let ids = orderedDrives.map(\.id)
+        if let busy = ids.first(where: { driveStates[$0].map { !$0.isIdle || $0.mount != nil } ?? false }) {
+            throw TapeError("Drive \(busy) is in use: a firmware update waits until every drive is idle and unmounted.")
+        }
+        var taken: [String] = []
+        do {
+            for id in ids {
+                try scheduler.take(id, for: "firmware")
+                do { try driver.claim(drive: id) } catch { scheduler.giveBack(id, holds: driveStates[id]?.holds); throw error }
+                taken.append(id)
+                driveStates[id]?.activity = .firmware
+            }
+        } catch {
+            endFirmwareUpdate(taken)
+            throw error
+        }
+        return taken
+    }
+
+    /// The firmware update is over: the drives are given back and looked at again (a drive that was
+    /// flashed is power-cycled: what it holds is not known).
+    func endFirmwareUpdate(_ ids: [String]) {
+        for id in ids {
+            driver.release(drive: id)
+            driveStates[id]?.activity = nil
+            driveStates[id]?.holds = .unknown
+            scheduler.giveBack(id)
+        }
+    }
 
     func refreshMaintenance() {
         Task.detached(priority: .utility) {
@@ -1072,6 +1110,7 @@ final class TapeModel: ObservableObject {
     /// `keptMounts`: drives whose browse mount the job could not take over (finding C): they keep
     /// their mount, what they hold, and their use as a browse mount.
     private func finished(_ job: TapeJob, _ r: Result<[TapeSession.Result], Error>, keptMounts: Set<String> = []) {
+        if case .failure(let e as TapeError) = r, e.isNotReady, keptMounts.isEmpty { waitAgain(job, e); return }
         job.session = nil
         job.finished = Date()
         for i in job.tapes.indices { job.progress[i].tick() }
@@ -1138,6 +1177,24 @@ final class TapeModel: ObservableObject {
         tryStartWaiting()
     }
 
+    /// A job refused before anything was loaded or mounted because a drive did not say what it
+    /// holds (`TapeLook.prepareForJob`): it waits again, its drives given back as they were, and is
+    /// tried again once the drive is looked at (not before `waitAgainAfter`). Said once.
+    static let waitAgainAfter: TimeInterval = 15
+    private func waitAgain(_ job: TapeJob, _ e: TapeError) {
+        job.session = nil
+        for d in job.drives {
+            driveStates[d]?.activity = nil
+            scheduler.giveBack(d, holds: driveStates[d]?.holds)
+            scheduler.lookSoon(d)
+        }
+        job.notBefore = Date().addingTimeInterval(Self.waitAgainAfter)
+        job.phase = .waiting("\(e)")
+        if job.lastProblem != "\(e)" { job.lastProblem = "\(e)"; say("\(job.title): \(e)", .warning) }
+        stopTickerIfIdle()
+        ensureWaitTimer()
+    }
+
     /// Stop: every running session (the top bar).
     func stop() { for j in jobs where j.phase.isActive { stop(j) } }
 
@@ -1195,7 +1252,8 @@ final class TapeModel: ObservableObject {
     /// Jobs whose tapes are now where they need to be start. A named tape is used in whichever idle
     /// drive holds it; a new tape is the blank one in the drive proposed for it.
     func tryStartWaiting() {
-        for job in jobs.reversed() where job.phase.isWaiting {
+        let now = Date()
+        for job in jobs.reversed() where job.phase.isWaiting && (job.notBefore.map { $0 <= now } ?? true) {
             func ready(_ id: String, _ i: Int) -> Bool {
                 guard let d = driveStates[id], d.isIdle else { return false }
                 // The tape AlphaReplica ejected there, still in the mouth, is loaded again by the job.
@@ -1319,6 +1377,7 @@ final class TapeModel: ObservableObject {
     /// loaded back), and nothing looks at the drive. `browseMountKept`: the browse mount could not be
     /// handed over; it is still there.
     private func restored(_ job: TapeJob, drive d: String, _ r: Result<TapeRestore.Result, Error>, browseMountKept: Bool) {
+        if case .failure(let e as TapeError) = r, e.isNotReady, !browseMountKept { waitAgain(job, e); return }
         let tape = job.tapes[0]
         job.finished = Date()
         driveStates[d]?.activity = nil
@@ -1349,6 +1408,14 @@ final class TapeModel: ObservableObject {
         } else if browseMountKept {
             scheduler.giveBack(d, holds: driveStates[d]?.holds)
             try? scheduler.take(d, for: "mount")
+        } else if let root = stillMounted(r) {
+            // The restore's mount could not be unmounted: still this AlphaReplica's, read-only. The
+            // card offers Unmount (LTFS writes the index then), as for a browse mount.
+            driveStates[d]?.holds = .tape(tape)
+            driveStates[d]?.mount = .readOnly(root)
+            scheduler.giveBack(d, holds: .tape(tape))
+            try? scheduler.take(d, for: "mount")
+            say("Drive \(d) · \(tape) is still mounted read-only: unmount it from its card before taking it out.", .warning)
         } else {
             // Not ejected, nothing looked at: the drive holds what it held, unless the error says the
             // tape is not the one asked (then it is looked at again).
@@ -1363,6 +1430,15 @@ final class TapeModel: ObservableObject {
         }
         stopTickerIfIdle()
         tryStartWaiting()
+    }
+
+    /// Where a restore's mount stayed when it could not be unmounted (nil: unmounted, or never mounted).
+    private func stillMounted(_ r: Result<TapeRestore.Result, Error>) -> URL? {
+        switch r {
+        case .success(let res): return res.stillMounted
+        case .failure(let e as TapeRestore.StillMounted): return e.root
+        case .failure: return nil
+        }
     }
 
     // MARK: Cockpit (version 1)

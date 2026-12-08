@@ -109,6 +109,8 @@ final class TapeJob: ObservableObject, Identifiable {
     var session: TapeSession?
     /// The last problem said in the log while the job waits (a refusal at each poll is said once).
     var lastProblem: String?
+    /// A job put back to waiting because its drive did not say what it holds: not tried before then.
+    var notBefore: Date?
     // A restore.
     var restoreFiles: [TapeCatalog.FileRow] = []
     var destination: URL?

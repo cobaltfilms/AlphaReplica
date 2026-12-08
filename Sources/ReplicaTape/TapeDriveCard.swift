@@ -16,6 +16,8 @@ public struct DriveCard: Equatable, Sendable {
         case verifying(bytesPerSecond: Double?)
         /// A job waits for this tape in this drive (a restore asked for it).
         case waitingForTape(String)
+        /// A firmware update (ITDT) runs: every drive is left alone meanwhile.
+        case firmware
     }
 
     /// A mount this AlphaReplica made.
@@ -153,6 +155,7 @@ public struct DriveCard: Equatable, Sendable {
                 case .formatting: words = "Formatting"
                 case .restoring: words = "Restoring"
                 case .indexing: words = "Indexing"
+                case .firmware: words = "Firmware update running (ITDT): do not use the drive"
                 default: words = "Preparing the session"
                 }
                 state = words

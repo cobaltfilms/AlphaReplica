@@ -62,13 +62,18 @@ public protocol TapeDriver: AnyObject {
     func mount(drive: String, readOnly: Bool, ejectAtUnmount: Bool) throws -> URL
     /// Whether `eject` can take out a blank (or non-LTFS) tape: LTFS ejects only a tape it can mount.
     var canEjectBlank: Bool { get }
-    /// What the drive holds, asked without loading or mounting anything (`TapePresence`); nil when
-    /// this driver cannot tell without a mount. Every automatic look asks it first (`TapeLook`).
+    /// What the drive holds, asked without loading or mounting anything (`TapePresence`); nil only
+    /// when this driver has no way to ask (no probe at all). A drive that cannot be asked now is
+    /// `.notReady`, never nil. Every automatic look asks it first (`TapeLook`).
     func presence(of drive: String) -> TapePresence?
+    /// `presence`, with what was sent and what came back (`replica tape probe`, the probe log).
+    func probe(drive: String) -> TapeProbeAnswer?
     /// The tape AlphaReplica ejected from `drive`, while its cartridge is still in the mouth (shared
     /// by the app and `replica`). nil: none, or forgotten (the drive answered empty or loaded).
     func ejectedTape(in drive: String) -> EjectedTapes.Entry?
     func forgetEjected(in drive: String)
+    /// Why the record of ejected tapes was set aside (it could not be read), if it was.
+    var ejectedRecordProblem: String? { get }
 }
 
 public extension TapeDriver {
@@ -90,8 +95,10 @@ public extension TapeDriver {
     }
     var canEjectBlank: Bool { false }
     func presence(of drive: String) -> TapePresence? { nil }
+    func probe(drive: String) -> TapeProbeAnswer? { presence(of: drive).map { TapeProbeAnswer($0, drive: drive) } }
     func ejectedTape(in drive: String) -> EjectedTapes.Entry? { nil }
     func forgetEjected(in drive: String) {}
+    var ejectedRecordProblem: String? { nil }
     /// Mounted for writing.
     func mount(drive: String) throws -> URL { try mount(drive: drive, readOnly: false) }
     /// Name of the LTFS volume in `drive`, nil when the tape is blank or not LTFS.
@@ -313,7 +320,7 @@ public final class FolderTapeDriver: TapeDriver {
     func loadIfEjected(_ drive: String) {
         var loaded = false
         changeState { if case .ejected(let t)? = $0.slots[drive] { $0.slots[drive] = t.map { .tape($0) } ?? .blank; loaded = true } }
-        if loaded { lock.lock(); loads[drive, default: 0] += 1; lock.unlock() }
+        if loaded { lock.lock(); loads[drive, default: 0] += 1; lock.unlock(); ejected.forget(drive) }
     }
 
     /// As TEST UNIT READY: never loads anything. A drive found empty or loaded forgets the tape
@@ -329,6 +336,7 @@ public final class FolderTapeDriver: TapeDriver {
     let ejected: EjectedTapes
     public func ejectedTape(in drive: String) -> EjectedTapes.Entry? { ejected.entry(drive) }
     public func forgetEjected(in drive: String) { ejected.forget(drive) }
+    public var ejectedRecordProblem: String? { ejected.problem }
     /// Another program (Canister…) mounts `drive`: AlphaReplica must not open it. nil gives it back.
     public func holdByOtherProgram(_ drive: String, owner: String?, tape: String? = nil) {
         changeState { $0.holders[drive] = owner.map { DriveHolder(owner: $0, tape: tape) } }
@@ -523,7 +531,7 @@ public final class FolderTapeDriver: TapeDriver {
         opened(drive)
         switch slot(drive) {
         case .empty: throw TapeError.noTape(drive)
-        case .ejected: return   // out already: nothing to load or eject
+        case .ejected: try TapeEject.alreadyInMouth(drive: drive, tape: tape, remembered: ejected.entry(drive)?.tape); return
         case .tape(let t) where tape != nil && t != tape:
             throw TapeError("Drive \(drive) holds \(t), not \(tape!): nothing was ejected.")
         case .blank where tape != nil:
@@ -628,7 +636,7 @@ public final class LTFSDriver: TapeDriver {
     var umountTool = URL(fileURLWithPath: "/sbin/umount")
     /// How a drive is asked what it holds without loading anything: IOKit's TEST UNIT READY for the
     /// app and `replica` (`init()`); nil in tests (no real drive is ever asked), which may set one.
-    var presenceProbe: ((String) -> TapePresence?)?
+    var presenceProbe: ((String) -> TapeProbeAnswer)?
     /// How long an unmount waits for ltfs to write its index and exit before it gives up (and keeps
     /// the drive).
     var ltfsExitTimeout: TimeInterval = 600
@@ -713,7 +721,7 @@ public final class LTFSDriver: TapeDriver {
         mounts = Self.mountRoot
         logs = Self.logFolder
         locks = DriveLocks(folder: Self.mountRoot)
-        ejected = EjectedTapes(folder: Self.mountRoot)
+        ejected = EjectedTapes(folder: Self.mountRoot, serial: TapePresence.serialIOKit)
         presenceProbe = TapePresence.probeIOKit
         if let own = Self.ownLTFS(), let conf = try? Self.writeConfig(plugins: own.appendingPathComponent("lib/ltfs"), folder: Self.configFolder) {
             ltfs = own.appendingPathComponent("bin/ltfs")
@@ -839,14 +847,7 @@ public final class LTFSDriver: TapeDriver {
     /// Every drive an LTFS tool holds, by device name, read from the process list only: an `ltfs`
     /// mount (`-o devname=`), and an `mkltfs` or `ltfsck` at work (`--device=`, `-d`), whoever runs them.
     public static func busyDrives(processList: String? = nil) -> [String: Busy] {
-        let text: String
-        if let processList { text = processList } else {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-axww", "-o", "pid=,command="]
-            let out = Pipe(); p.standardOutput = out
-            guard (try? p.run()) != nil else { return [:] }
-            text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            p.waitUntilExit()
-        }
+        let text = processList ?? processListNow()
         var found: [String: Busy] = [:]
         for raw in text.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -878,6 +879,51 @@ public final class LTFSDriver: TapeDriver {
                     found[drive] = Busy(pid: pid, owner: owner(tool), tape: tape, mountPoint: "", tool: tool)
                 }
                 break
+            }
+        }
+        return found
+    }
+
+    /// `ps -axww -o pid=,command=` now ("" when it cannot run).
+    static func processListNow() -> String {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/ps"); p.arguments = ["-axww", "-o", "pid=,command="]
+        let out = Pipe(); p.standardOutput = out
+        guard (try? p.run()) != nil else { return "" }
+        let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        return text
+    }
+
+    /// Tape tools that may open any drive, whichever it is: IBM ITDT (`itdt`, which scans every
+    /// drive and flashes firmware), IBM `tapeutil`, Quantum xTalk, HPE L&TT, and an LTFS tool whose
+    /// drive is not on its command line (`ltfs -o device_list`, which LTFS runs to list the drives,
+    /// opens every one). While one runs no drive is probed, looked at, mounted or ejected: SCSITaskLib
+    /// opens a drive exclusively, so two openers make one of them fail (a firmware update among them).
+    /// Read from the process list only. `tool` is the program's path, `owner` its name.
+    public static func tapeTools(processList: String? = nil) -> [Busy] {
+        let text = processList ?? processListNow()
+        var found: [Busy] = []
+        for raw in text.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard let sp = line.firstIndex(of: " "), let pid = Int32(line[..<sp]) else { continue }
+            let cmd = String(line[line.index(after: sp)...])
+            let words = cmd.split(separator: " ").map(String.init)
+            guard let first = words.first else { continue }
+            let program = (first as NSString).lastPathComponent
+            let lower = cmd.lowercased()
+            func add(_ owner: String) { found.append(Busy(pid: pid, owner: owner, tape: nil, mountPoint: "", tool: first)) }
+            switch program.lowercased() {
+            case "itdt": add("ITDT"); continue
+            case "tapeutil": add("tapeutil"); continue
+            case "hpe_ltt", "hp_ltt", "ltt_cli": add("HPE L&TT"); continue
+            default: break
+            }
+            if lower.contains("xtalk") && (lower.contains("java") || program.lowercased().contains("xtalk")) { add("Quantum xTalk"); continue }
+            if lower.contains("/itdt/itdt ") || lower.hasSuffix("/itdt/itdt") { add("ITDT"); continue }
+            // An LTFS tool with no drive of its own on its command line.
+            if program == "ltfs" || cmd.contains("/ltfs "), cmd.contains("device_list") || !cmd.contains("devname=") {
+                guard !cmd.contains(" -V") && !cmd.contains(" --version") && !cmd.contains(" -h") else { continue }
+                add("an LTFS tool listing the drives"); continue
             }
         }
         return found
@@ -967,12 +1013,15 @@ public final class LTFSDriver: TapeDriver {
     }
 
     /// Another program's LTFS tool on the drive (an ltfs not on this driver's mount point, an mkltfs
-    /// or ltfsck this driver did not start), else another AlphaReplica process holding the drive's
-    /// lock. The drive itself is not opened.
+    /// or ltfsck this driver did not start), a tape tool that may open any drive (`tapeTools`: ITDT…),
+    /// else another AlphaReplica process holding the drive's lock. The drive itself is not opened.
     public func holder(of drive: String) -> DriveHolder? {
-        if let b = busyNow(drive), !isOurs(b, drive: drive) {
+        let ps = processList?() ?? Self.processListNow()
+        if let b = Self.busyDrives(processList: ps)[drive], !isOurs(b, drive: drive) {
             return DriveHolder(owner: b.owner, pid: b.pid, tape: b.tape, mountPoint: b.mountPoint.isEmpty ? nil : b.mountPoint)
         }
+        // A tool that may open any drive holds them all while it runs.
+        if let t = Self.tapeTools(processList: ps).first { return DriveHolder(owner: t.owner, pid: t.pid) }
         return locks.holder(drive)
     }
 
@@ -982,25 +1031,76 @@ public final class LTFSDriver: TapeDriver {
         return locks.isClaimed(drive) && b.tool == mkltfs?.path
     }
 
-    /// TEST UNIT READY (`presenceProbe`), never while another program's LTFS tool or this
-    /// AlphaReplica uses the drive: a tape mounted on this driver's mount point is loaded; a drive
-    /// this driver claims (a session, a look) is not asked. The drive's lock is held for the probe,
-    /// so no other AlphaReplica process mounts it meanwhile.
-    /// A drive found empty or loaded forgets the tape ejected there.
-    public func presence(of drive: String) -> TapePresence? {
+    /// TEST UNIT READY (`presenceProbe`). Nothing is sent while a tape tool runs that may open any
+    /// drive (ITDT, a firmware tool, an LTFS tool listing the drives: `tapeTools`), while another
+    /// program's LTFS tool holds this drive or is starting on it, or while this driver claims the
+    /// drive (a session, a look, a job that took over a browse mount): the answer is then « not
+    /// ready », with why (a tape mounted on this driver's mount point is « loaded »). The drive's
+    /// lock is taken exclusively for the probe, checked and taken in one step, so neither another
+    /// AlphaReplica process nor a session of this one starts on the drive while the probe has it
+    /// open. Each probe sent is written to the drive's probe log (`probeLog`). A drive found empty
+    /// or loaded forgets the tape ejected there. nil only without a probe (`presenceProbe` nil).
+    public func presence(of drive: String) -> TapePresence? { probe(drive: drive)?.presence }
+
+    public func probe(drive: String) -> TapeProbeAnswer? {
         guard let probe = presenceProbe else { return nil }
-        if let b = busyNow(drive), !isOurs(b, drive: drive) { return .notReady("in use by \(b.owner)") }
-        if mountSign(drive) != nil { ejected.forget(drive); return .loaded }
-        guard !locks.isClaimed(drive) else { return .notReady("in use by this AlphaReplica") }
-        do { try claim(drive: drive) } catch { return .notReady("\(error)") }
-        defer { release(drive: drive) }
-        let p = probe(drive)
-        if p == .empty || p == .loaded { ejected.forget(drive) }
-        return p
+        let ps = processList?() ?? Self.processListNow()
+        if let tool = Self.tapeTools(processList: ps).first {
+            return logged(.notSent(drive, "\(tool.owner) (pid \(tool.pid)) may be opening the drives"))
+        }
+        if let b = Self.busyDrives(processList: ps)[drive], !isOurs(b, drive: drive) {
+            return logged(.notSent(drive, "in use by \(b.owner)\(b.tape.map { " (\($0))" } ?? "")"))
+        }
+        if mountSign(drive) != nil {
+            ejected.forget(drive)
+            var a = TapeProbeAnswer.notSent(drive, "mounted by this AlphaReplica", presence: .loaded)
+            a.mountedHere = true
+            return a
+        }
+        let exclusive: ExclusiveClaim
+        do { exclusive = try locks.claimExclusively(drive) } catch is DriveLocks.HeldHere {
+            var a = TapeProbeAnswer.notSent(drive, "in use by this AlphaReplica")
+            a.heldHere = true
+            return a
+        } catch {
+            return logged(.notSent(drive, "\(error)".trimmingCharacters(in: CharacterSet(charactersIn: "."))))
+        }
+        defer { locks.release(exclusive) }
+        let a = probe(drive)
+        if a.presence == .empty || a.presence == .loaded { ejected.forget(drive) }
+        return logged(a)
     }
+
+    /// The drive's probe log: one line per probe sent (drive, rc, status, sense, state, ms), and a
+    /// line when the probe is held back for a new reason. Beside the drive's ltfs log, which every
+    /// mount starts afresh; kept under a megabyte (the older half dropped).
+    func probeLog(_ drive: String) -> URL {
+        logs.appendingPathComponent("probe-drive\(drive.filter { $0.isLetter || $0.isNumber }).log")
+    }
+    private var lastNotSent: [String: String] = [:]
+    private func logged(_ a: TapeProbeAnswer) -> TapeProbeAnswer {
+        if case .notSent(let why) = a.outcome {
+            stateLock.lock(); let same = lastNotSent[a.drive] == why; lastNotSent[a.drive] = why; stateLock.unlock()
+            if same { return a }
+        } else {
+            stateLock.lock(); lastNotSent[a.drive] = nil; stateLock.unlock()
+        }
+        let line = "\(ISO8601DateFormatter().string(from: Date())) pid \(getpid()) \(a.line)\n"
+        let url = probeLog(a.drive)
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path), let size = attrs[.size] as? Int, size > 1 << 20,
+           let data = try? Data(contentsOf: url) {
+            try? data.suffix(512 << 10).write(to: url, options: .atomic)
+        }
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        if fd >= 0 { _ = line.withCString { write(fd, $0, strlen($0)) }; close(fd) }
+        return a
+    }
+
     let ejected: EjectedTapes
     public func ejectedTape(in drive: String) -> EjectedTapes.Entry? { ejected.entry(drive) }
     public func forgetEjected(in drive: String) { ejected.forget(drive) }
+    public var ejectedRecordProblem: String? { ejected.problem }
 
     public func claim(drive: String) throws { try locks.claim(drive) }
     public func claimExclusively(drive: String) throws -> ExclusiveClaim { try locks.claimExclusively(drive) }
@@ -1101,7 +1201,11 @@ public final class LTFSDriver: TapeDriver {
 
     func refuseIfBusy(_ drive: String) throws {
         guard ltfs != nil else { throw TapeError("LTFS is not installed on this Mac.") }
-        if let b = busyNow(drive), !isOurs(b, drive: drive) {
+        let ps = processList?() ?? Self.processListNow()
+        if let t = Self.tapeTools(processList: ps).first {
+            throw TapeError("Drive \(drive) is left alone while \(t.owner) (pid \(t.pid)) runs: it may open any drive.")
+        }
+        if let b = Self.busyDrives(processList: ps)[drive], !isOurs(b, drive: drive) {
             throw TapeError("Drive \(drive) is in use by \(b.owner)\(b.tape.map { " (\($0) mounted)" } ?? ""). Unmount it there first.")
         }
     }
@@ -1370,7 +1474,8 @@ public final class LTFSDriver: TapeDriver {
         try p.run()
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if state(mp) != nil { return mp }
+            // Mounted: the cartridge is loaded, whatever was in the drive's mouth before.
+            if state(mp) != nil { ejected.forget(drive); return mp }
             if !p.isRunning {
                 let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
                 throw TapeError("LTFS could not mount drive \(drive): \(Self.errorSummary(text))")
@@ -1523,8 +1628,8 @@ public final class LTFSDriver: TapeDriver {
         defer { releaseExclusive(exclusive) }
         if let why = mountSign(drive) { throw TapeError("Drive \(drive) is not idle (\(why)): nothing was ejected.") }
         // Ejected already (in the mouth), or empty: a mount would load it only to eject it again.
-        switch presenceProbe?(drive) {   // under this eject's own claim
-        case .inMouth?: return
+        switch presenceProbe.map({ logged($0(drive)) })?.presence {   // under this eject's own claim
+        case .inMouth?: try TapeEject.alreadyInMouth(drive: drive, tape: tape, remembered: ejected.entry(drive)?.tape); return
         case .empty?: throw TapeError.noTape(drive)
         default: break
         }

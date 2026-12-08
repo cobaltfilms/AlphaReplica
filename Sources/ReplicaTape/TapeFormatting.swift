@@ -30,10 +30,25 @@ public enum TapeFormatting {
     /// Refused before the drive is written when the catalogue knows a tape of that name and the tape
     /// being erased is not that very tape: two cartridges would bear one name, and the other's
     /// catalogue would be lost.
+    ///
+    /// `askFirst`: the drive is asked first without loading anything (`TapeDriver.presence`): a
+    /// cartridge ejected into the drive's mouth is refused (« Reload it first »), never loaded to be
+    /// formatted; a drive that does not say what it holds is refused for now. A session that already
+    /// asked (`TapeLook.prepareForJob`) and holds the drive passes false.
     @discardableResult
     public static func format(_ format: TapeFormat, drive: String, driver: TapeDriver, catalog: TapeCatalog?,
-                              generation: Int?, confirmed: String?, now: Date = Date()) throws -> [String] {
+                              generation: Int?, confirmed: String?, now: Date = Date(), askFirst: Bool = true) throws -> [String] {
         if let why = format.problems.first { throw TapeError(why) }
+        if askFirst {
+            let ejected = { TapeError("Drive \(drive): \(driver.ejectedTape(in: drive).map { "\($0.tape) is" } ?? "a cartridge is") ejected in the drive's mouth: Reload it first. Nothing was done.") }
+            switch driver.presence(of: drive) {
+            case .inMouth?: throw ejected()
+            case .empty?: throw TapeError.noTape(drive)
+            case .notReady(let why)?: throw TapeError.notReady(drive, why)
+            case .loaded?: break
+            case nil: if driver.ejectedTape(in: drive) != nil { throw ejected() }
+            }
+        }
         try driver.claim(drive: drive)
         defer { driver.release(drive: drive) }
         let current = try driver.tapeInfo(in: drive)?.name

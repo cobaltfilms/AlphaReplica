@@ -79,7 +79,18 @@ USAGE
   replica tapes [--json] [--loaded]
       LTFS drives, who holds each one (another program's LTFS mount, or another AlphaReplica process),
       and the preflight checks (ltfs, mkltfs, macFUSE). --loaded also names the tape in each free
-      drive: it mounts it read-only (about 30 s per drive) and unmounts it. A held drive is never opened.
+      drive: the drive is asked first without loading anything (TEST UNIT READY); only a loaded
+      cartridge is mounted read-only (about 30 s per drive) to read its name, then unmounted. A
+      cartridge ejected into the drive's mouth is shown as such (with the name AlphaReplica remembers)
+      and never loaded. A held drive is never opened.
+
+  replica tape probe [--drive N | --all]
+      Ask drive N (default 0), or every tape drive macOS lists, what it holds with one TEST UNIT READY,
+      and print what came back: the probe's return code, the SCSI status, the sense key/ASC/ASCQ, the
+      state it maps to (empty, in the drive's mouth, loaded, not ready) and how long it took. Never
+      mounts, never loads, never sends anything to a drive an ltfs (anybody's) holds or is starting on,
+      that a session of AlphaReplica holds, or while a tape tool such as ITDT runs: it says so instead.
+      Exit 1 when a drive did not answer.
 
   replica tape write <folder>... --tape NAME [--drive N] [--hash LIST] [--catalog PATH] [--no-full-speed]
       Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
@@ -99,10 +110,12 @@ USAGE
       only that volume, read from the tape first). LTFS ejects through its own eject option, so a blank
       tape cannot be ejected. The drive is asked afterwards, without loading anything (TEST UNIT READY):
       "ejected" when it is empty or the cartridge sits in its mouth (exit 0); a tape still loaded exits 1.
+      A cartridge already in the mouth is not taken for --tape NAME unless AlphaReplica ejected NAME there.
       The name of the tape ejected is remembered for that drive until the cartridge is taken out.
 
   replica tape load [--drive N] [--tape NAME] [--force]
       Load again a cartridge ejected into drive N's mouth (looks never load it), then read its name.
+      The drive is asked first: empty or not ready, nothing is loaded.
       With --tape: refused unless NAME is the tape AlphaReplica ejected there (--force: load it all the
       same), and the volume loaded must be NAME (exit 1 otherwise; it stays loaded, unused).
 
@@ -623,11 +636,18 @@ func main() -> Int32 {
             for id in busy.keys.sorted() where !drives.contains(where: { $0.id == id }) { drives.append(TapeDrive(id: id, model: "", serial: "")) }
             var holders: [String: DriveHolder] = [:]
             for dr in drives { if let h = d.holder(of: dr.id) { holders[dr.id] = h } }
-            // A free drive is mounted read-only to read the tape's name, never one somebody holds.
+            // A free drive is asked first without loading anything; only a loaded cartridge is mounted
+            // read-only to read its name, never one somebody holds, never one in the drive's mouth.
             var loaded: [String: String] = [:]
             if a.flags.contains("--loaded") {
                 for dr in drives where holders[dr.id] == nil {
-                    do { loaded[dr.id] = try d.loadedTape(in: dr.id) ?? "(blank or not LTFS)" } catch { loaded[dr.id] = "✗ \(error)" }
+                    switch TapeLook.seen(driver: d, drive: dr.id) {
+                    case .success(.loaded(let info)): loaded[dr.id] = info?.name ?? "(blank or not LTFS)"
+                    case .success(.empty): loaded[dr.id] = "empty"
+                    case .success(.inMouth(let name)): loaded[dr.id] = "ejected (in the drive's mouth)\(name.map { ": \($0)" } ?? "")"
+                    case .success(.notReady(let why)): loaded[dr.id] = "? \(why)"
+                    case .failure(let e): loaded[dr.id] = "✗ \(e)"
+                    }
                 }
             }
             if a.flags.contains("--json") {
@@ -681,6 +701,10 @@ func main() -> Int32 {
                 if let found = e.found, confirmed == nil { print("✗ drive \(t(drive)) holds the LTFS volume \(t(found)): to destroy it, add --erase \(t(found)); nothing was done") }
                 else { print("✗ \(t(e.description))") }
                 return 1
+            } catch let e as TapeError {
+                // Refused before anything was done (a cartridge in the drive's mouth, a drive not ready…).
+                print("✗ \(t(e.description))")
+                return 1
             }
             let now = try d.loadedTape(in: drive)
             guard now == name else { print("✗ after formatting, drive \(t(drive)) reads \(t(now ?? "a blank tape"))"); return 1 }
@@ -689,6 +713,26 @@ func main() -> Int32 {
             for w in warnings { print("! \(t(w))") }
             print("  recorded in the catalogue (\(t(catalog.url.path)))")
             return 0
+
+        case "tape" where a.positional.first == "probe":
+            // Read-only: TEST UNIT READY and nothing else, never to a drive somebody uses.
+            let d = try tapeDriver(a)
+            let ids: [String]
+            if a.flags.contains("--all") {
+                if let f = d as? FolderTapeDriver { ids = ((try? f.drives()) ?? []).map(\.id) }
+                else { ids = (0..<TapePresence.driveCountIOKit()).map(String.init) }
+                if ids.isEmpty { print("✗ macOS lists no tape drive"); return 1 }
+            } else { ids = [a.value("--drive") ?? "0"] }
+            var failed = false
+            for id in ids {
+                guard let answer = d.probe(drive: id) else { print("✗ drive \(t(id)): this driver has no probe"); failed = true; continue }
+                let remembered = d.ejectedTape(in: id)?.tape
+                var line = answer.line
+                if answer.presence == .inMouth, let remembered { line += " — AlphaReplica ejected \(remembered) there" }
+                if case .notReady = answer.presence { failed = true }
+                print("\(answer.wasSent && answer.outcome == .answered ? "✓" : answer.wasSent ? "✗" : "–") \(t(line))")
+            }
+            return failed ? 1 : 0
 
         case "tape" where a.positional.first == "load":
             let drive = a.value("--drive") ?? "0"
@@ -709,6 +753,9 @@ func main() -> Int32 {
                 print("✗ drive \(t(drive)) holds \(remembered.map { "\(t($0)) (ejected by AlphaReplica)" } ?? "a cartridge AlphaReplica did not eject"), not \(t(want)): not loaded (--force loads it all the same)")
                 return 1
             }
+            // In the drive's mouth (the drive said so) is not the same as « no probe » (nobody asked).
+            if presence == .inMouth { print("  drive \(t(drive)): a cartridge is in the drive's mouth (\(remembered.map { "\(t($0)), ejected by AlphaReplica" } ?? "AlphaReplica did not eject it: its name is not known")): loading it") }
+            if presence == nil { print("  drive \(t(drive)) cannot be asked without loading (no probe)\(remembered.map { "; AlphaReplica ejected \(t($0)) there" } ?? ""): loading whatever it holds") }
             do {
                 let info = try TapeLook.reload(driver: d, drive: drive, tape: a.value("--tape"))
                 print("✓ drive \(t(drive)): \(t(info?.name ?? "a blank or non-LTFS tape")) loaded")
@@ -728,7 +775,9 @@ func main() -> Int32 {
                 return 1
             }
             // The drive is looked at after: « ejected » only when it answers empty.
-            let outcome = try TapeEject.ejectAndLook(driver: d, drive: drive, tape: a.value("--tape"))
+            let outcome: TapeEject.Outcome
+            do { outcome = try TapeEject.ejectAndLook(driver: d, drive: drive, tape: a.value("--tape")) }
+            catch { print("✗ \(t("\(error)"))"); return 1 }
             print("\(outcome.isEjected ? "✓" : "✗") \(t(outcome.words(drive: drive, tape: a.value("--tape"))))")
             return outcome.isEjected ? 0 : 1
 
@@ -800,7 +849,7 @@ func main() -> Int32 {
             return r.isClean ? 0 : 1
 
         case "tape":
-            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write, format, eject or load") }
+            guard a.positional.first == "write" else { throw UsageError("tape needs a subcommand: write, format, eject, load or probe") }
             let folders = a.positional.dropFirst().map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL }
             guard !folders.isEmpty, let tape = a.value("--tape") else { throw UsageError("tape write needs --tape NAME and at least one folder") }
             // Two tapes or two drives without --duplicate would write only the last one named.
@@ -871,6 +920,14 @@ func main() -> Int32 {
                 // ITDT opens every drive to list it: never while LTFS or Canister holds one.
                 let busy = ITDTTool.busy()
                 if !busy.isEmpty { busy.forEach { stderr("✗ \($0)") }; return 1 }
+                // Every drive's lock is taken while ITDT runs: the app's looks and probes, and any
+                // other `replica`, keep off (they also see ITDT in the process list).
+                let locks = LTFSDriver()
+                var held: [String] = []
+                defer { for id in held { locks.release(drive: id) } }
+                for id in (0..<max(TapePresence.driveCountIOKit(), 1)).map(String.init) {
+                    do { try locks.claim(drive: id); held.append(id) } catch { stderr("✗ \(t("\(error)"))"); return 1 }
+                }
                 let scanned = ITDTTool.scan(tool: tool)
                 if a.positional.first == "scan" {
                     if scanned.isEmpty { print("ITDT lists no drive.") }

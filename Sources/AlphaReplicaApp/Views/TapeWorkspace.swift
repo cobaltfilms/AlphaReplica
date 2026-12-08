@@ -1147,10 +1147,13 @@ struct FirmwareUpdateSheet: View {
                     }
                     Button(scanning ? "Listing…" : "List drives") {
                         guard let tool = ITDTTool.locate() else { return }
+                        // ITDT opens every drive to list them: they are taken for it, as for an update.
+                        let taken: [String]
+                        do { taken = try tape.beginFirmwareUpdate() } catch { output.append("✗ \(error)"); return }
                         scanning = true; target = nil; confirm = ""
                         Task.detached(priority: .userInitiated) {
                             let found = ITDTTool.scan(tool: tool)
-                            await MainActor.run { scanned = found; scanning = false }
+                            await MainActor.run { scanned = found; scanning = false; tape.endFirmwareUpdate(taken) }
                         }
                     }
                     // ITDT opens every drive to list it: never while LTFS or Canister holds one.
@@ -1178,12 +1181,15 @@ struct FirmwareUpdateSheet: View {
                 Button(result == nil ? "Cancel" : "Close") { dismiss() }.disabled(running)
                 Button(running ? "Updating…" : "Update firmware") {
                     guard let f = file, let tool = ITDTTool.locate(), let dev = target?.name else { return }
+                    // Every drive is taken for the update: nothing of AlphaReplica opens one meanwhile.
+                    let taken: [String]
+                    do { taken = try tape.beginFirmwareUpdate() } catch { output.append("✗ \(error)"); return }
                     running = true
                     Task.detached(priority: .userInitiated) {
                         let r = ITDTTool.updateFirmware(tool: tool, device: dev, file: f) { line in
                             DispatchQueue.main.async { output.append(line) }
                         }
-                        await MainActor.run { running = false; result = r.passed; tape.refreshMaintenance() }
+                        await MainActor.run { running = false; result = r.passed; tape.endFirmwareUpdate(taken); tape.refreshMaintenance() }
                     }
                 }
                 .buttonStyle(ConsoleButtonStyle(primary: true)).disabled(!refusals.isEmpty || running || result != nil)

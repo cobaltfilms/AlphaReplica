@@ -321,10 +321,13 @@ final class EjectedCartridgeTests: ReviewCase {
     }
 
     /// The IOKit probe on a drive number no Mac has: nothing found, nothing sent (no real drive is
-    /// ever asked by the tests).
+    /// ever asked by the tests) — and that is « not ready », never « cannot tell, mount it ».
     func testTheIOKitProbeFindsNoSuchDrive() {
-        XCTAssertNil(TapePresence.probeIOKit(drive: "250"))
-        XCTAssertNil(TapePresence.probeIOKit(drive: "SERIAL01"))
+        let a = TapePresence.probeIOKit(drive: "250")
+        XCTAssertEqual(a.outcome, .noDevice)
+        guard case .notReady = a.presence else { return XCTFail("\(a.presence)") }
+        XCTAssertEqual(TapePresence.probeIOKit(drive: "SERIAL01").outcome, .noDevice)
+        guard case .notReady = TapePresence.probeIOKit(drive: "SERIAL01").presence else { return XCTFail() }
     }
 
     /// After an eject the drive is asked, not mounted: the cartridge stays in its mouth, its name is

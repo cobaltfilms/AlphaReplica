@@ -129,7 +129,7 @@ extension TapeSession {
             // Identified again under the claim: formatted only if it is still blank.
             do {
                 formatWarnings[i] = try TapeFormatting.format(TapeFormat(name: t.tape, serial: Self.serial(for: t.tape)), drive: t.drive, driver: driver,
-                                                              catalog: catalog, generation: gens[i], confirmed: nil)
+                                                              catalog: catalog, generation: gens[i], confirmed: nil, askFirst: false)
             } catch { throw withFormatted(error) }
             formatted.append(t.tape)
             if let free = try driver.tapeInfo(in: t.drive)?.usableFree, needed > free {

@@ -437,7 +437,7 @@ final class FakeLTFS {
         drv.ltfsExitTimeout = 5
         // TEST UNIT READY, as the drive would answer it: never loads anything.
         let ejectedPath = ejected.path, removedPath = removed.path
-        drv.presenceProbe = { _ in fm.fileExists(atPath: removedPath) ? .empty : fm.fileExists(atPath: ejectedPath) ? .inMouth : .loaded }
+        drv.presenceProbe = { d in TapeProbeAnswer(fm.fileExists(atPath: removedPath) ? .empty : fm.fileExists(atPath: ejectedPath) ? .inMouth : .loaded, drive: d) }
         try fm.createDirectory(at: mp, withIntermediateDirectories: true)
         let name = Array(volume.utf8)
         XCTAssertEqual(setxattr(mp.path, "ltfs.volumeName", name, name.count, 0, 0), 0)

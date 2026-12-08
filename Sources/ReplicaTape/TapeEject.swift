@@ -50,6 +50,17 @@ public enum TapeEject {
         }
     }
 
+    /// The drive's cartridge is already ejected, in its mouth: nothing to do for an eject of any tape
+    /// or of the tape remembered there. Asked for another `tape`, refused: the remembered one is not
+    /// it, or no name is known (ejected by hand) — never « ✓ ejected » for a name nobody checked.
+    static func alreadyInMouth(drive: String, tape: String?, remembered: String?) throws {
+        guard let tape, remembered != tape else { return }
+        if let remembered {
+            throw TapeError("Drive \(drive) holds \(remembered), already ejected (in the drive's mouth), not \(tape): nothing was done.")
+        }
+        throw TapeError("Drive \(drive): a cartridge is in the drive's mouth; its name is unknown, so it is not taken for \(tape): nothing was done.")
+    }
+
     /// Ejects (throws as `TapeDriver.eject` does: refused, nothing done), then looks.
     public static func ejectAndLook(driver: TapeDriver, drive: String, tape: String?, identified: Bool = false) throws -> Outcome {
         try driver.eject(drive: drive, tape: tape, identified: identified)

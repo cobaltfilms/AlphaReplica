@@ -117,7 +117,7 @@ public final class TapeSession {
             onEvent(.status("Formatting \(tape)"))
             // Identified again under the claim: formatted only if it is still blank.
             formatWarnings = try TapeFormatting.format(TapeFormat(name: tape, serial: Self.serial(for: tape)), drive: drive, driver: driver,
-                                                       catalog: catalog, generation: gen, confirmed: nil)
+                                                       catalog: catalog, generation: gen, confirmed: nil, askFirst: false)
             blank = true
         } else if loaded != tape {
             // The loaded name comes from the tape itself; it is only compared, never used as a path.
@@ -381,7 +381,22 @@ public enum TapeRestore {
         /// When the restore was asked to eject: what the drive said after the eject (nil: no eject
         /// was made — not asked, or the restore is not verified and the tape stays in the drive).
         public var ejected: TapeEject.Outcome?
+        /// The restore's mount could not be unmounted: it is still there, this AlphaReplica's (Unmount
+        /// on the drive's card). The tape is not ejected then.
+        public var stillMounted: URL?
         public var isVerified: Bool { copy.isSealed && catalogMismatches.isEmpty }
+    }
+
+    /// A restore that failed and whose mount could not be unmounted either: both are said, and the
+    /// mount (still this AlphaReplica's) is named so the drive's card offers Unmount.
+    public struct StillMounted: Error, CustomStringConvertible {
+        public var error: Error
+        public var unmountError: Error
+        public var tape: String, drive: String
+        public var root: URL
+        public var description: String {
+            "\(error) — and \(tape) could not be unmounted from drive \(drive) (\(unmountError)): it stays mounted read-only; unmount it before taking the tape out."
+        }
     }
 
     /// Whether a restore that failed (thrown, or not verified) ejects its tape all the same. Paul,
@@ -413,7 +428,7 @@ public enum TapeRestore {
     /// otherwise), then asks the drive whether it came out (`Result.ejected`). For a caller that held
     /// the drive around the restore (a browse mount handed over): it calls this once it let go.
     public static func ejectIfDue(_ result: inout Result, tape: String, drive: String, driver: TapeDriver) {
-        guard result.isVerified || ejectAfterFailedRestore else { return }
+        guard result.isVerified || ejectAfterFailedRestore, result.stillMounted == nil else { return }
         do { result.ejected = try TapeEject.ejectAndLook(driver: driver, drive: drive, tape: tape, identified: true) }
         catch {
             result.ejected = .unknown("\(error)")
@@ -433,9 +448,16 @@ public enum TapeRestore {
         let root = try driver.mount(drive: drive, readOnly: true)
         var result: Result
         do { result = try restoreMounted(root: root, paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog, destination: destination, onEvent: onEvent) }
-        catch { try? driver.unmount(drive: drive); throw error }
+        catch {
+            // The unmount's own failure is said with the restore's, never swallowed.
+            do { try driver.unmount(drive: drive) } catch let u { throw StillMounted(error: error, unmountError: u, tape: tape, drive: drive, root: root) }
+            throw error
+        }
         do { try driver.unmount(drive: drive) }
-        catch { result.warnings.append("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out.") }
+        catch {
+            result.stillMounted = root
+            result.warnings.append("\(tape) could not be unmounted from drive \(drive) (\(error)). It stays mounted; unmount it before taking the tape out.")
+        }
         return result
     }
 
