@@ -27,6 +27,8 @@ final class FilePrefetcher: @unchecked Sendable {
     private enum Slot { case loading, loaded(Loaded), failed }
 
     private let root: URL
+    /// A merged job: the folder a file is read from when it is not `root`.
+    private let rootOf: [String: URL]
     private let files: [(path: String, size: UInt64)]
     private let index: [String: Int]
     private let reads: SourceReads
@@ -40,9 +42,10 @@ final class FilePrefetcher: @unchecked Sendable {
     private var stopped = false
 
     /// `files`: in the order the copy visits them, only those it is expected to read.
-    init(root: URL, files: [(path: String, size: UInt64)], reads: SourceReads, workers: Int,
+    init(root: URL, rootOf: [String: URL] = [:], files: [(path: String, size: UInt64)], reads: SourceReads, workers: Int,
          budget: Int, maxFile: Int, chunk: Int) {
         self.root = root
+        self.rootOf = rootOf
         self.files = files.filter { $0.size > 0 && $0.size <= UInt64(maxFile) }
         var ix: [String: Int] = [:]
         for (i, f) in self.files.enumerated() { ix[f.path] = i }
@@ -141,7 +144,7 @@ final class FilePrefetcher: @unchecked Sendable {
     private func load(_ i: Int) -> Loaded? {
         let f = files[i]
         let size = Int(f.size)
-        guard let fd = try? FileIO.openRead(root.appendingPathComponent(f.path).path) else { return nil }
+        guard let fd = try? FileIO.openRead((rootOf[f.path] ?? root).appendingPathComponent(f.path).path) else { return nil }
         defer { close(fd) }
         let ptr = UnsafeMutableRawPointer.allocate(byteCount: size + 1, alignment: 16384)
         var off = 0

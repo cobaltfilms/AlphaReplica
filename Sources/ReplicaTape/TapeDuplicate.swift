@@ -58,9 +58,11 @@ extension TapeSession {
         units.removeAll { u in
             do {
                 try TapePath.validate(u.pathOnTape)
-                guard TapePath.isAllowed(source: u.source, roots: allowedSourceRoots) else {
-                    throw TapePath.Refusal("\(u.source.path) is outside the folders this Mac archives from (Settings › Archive only from)")
+                for src in u.sources where !TapePath.isAllowed(source: src, roots: allowedSourceRoots) {
+                    throw TapePath.Refusal("\(src.path) is outside the folders this Mac archives from (Settings › Archive only from)")
                 }
+                // A merged item's folders are compared again, file by file, before a drive is touched.
+                try TapeMerge.checkBeforeWriting(u, options: options)
                 return false
             } catch {
                 refused.append((u.name, "\(error)"))
@@ -275,7 +277,7 @@ extension TapeSession {
             itemHooks.destinationGate = { i in closed.contains(i) ? "not written on this tape" : hooks.destinationGate?(i) }
             engine.hooks = itemHooks
             self.engine = engine
-            var spec = CopyJobSpec(source: u.source, destinations: dests, options: writeOnly)
+            var spec = CopyJobSpec(source: u.source, destinations: dests, options: TapeMerge.options(writeOnly, for: u), mergedSources: u.merged)
             do {
                 let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }
                 for i in on {
@@ -285,7 +287,7 @@ extension TapeSession {
                         onEvent(.status("\(u.name) on \(targets[i].tape): written with errors (\(why.description)); read-back decides"))
                     }
                 }
-                spec.options = opts
+                spec.options = TapeMerge.options(opts, for: u)
                 if !on.isEmpty { written.append((u, spec, dests, on)) }
             } catch {
                 // Every tape left (the watches) or the source failed: the item fails where it was written.

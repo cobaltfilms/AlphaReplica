@@ -92,9 +92,42 @@ public struct CopyJobSpec: Codable, Sendable, Equatable {
     /// Only these relative paths (files or folders) are copied — used to restore a
     /// selection from tape. Nil copies everything.
     public var include: [String]?
+    /// More folders laid over `source` into one tree (a merged tape item): a file found under the
+    /// same relative path in several is read from the first that has it. The caller has checked they
+    /// hold the same file there (`TapeMerge`); the engine takes the first and never reads the others'.
+    /// Each file is read and hashed from its own folder. Empty for every other job.
+    public var mergedSources: [URL] = []
 
-    public init(id: UUID = UUID(), source: URL, destinations: [URL], options: CopyOptions = CopyOptions(), include: [String]? = nil) {
+    /// Every folder read, `source` first.
+    public var allSources: [URL] { [source] + mergedSources }
+
+    public init(id: UUID = UUID(), source: URL, destinations: [URL], options: CopyOptions = CopyOptions(), include: [String]? = nil,
+                mergedSources: [URL] = []) {
         self.id = id; self.source = source; self.destinations = destinations; self.options = options; self.include = include
+        self.mergedSources = mergedSources
+    }
+
+    enum CodingKeys: String, CodingKey { case id, source, destinations, options, include, mergedSources }
+
+    /// A job saved by an earlier version has no `mergedSources`: it decodes as none.
+    public init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        source = try c.decode(URL.self, forKey: .source)
+        destinations = try c.decode([URL].self, forKey: .destinations)
+        options = try c.decode(CopyOptions.self, forKey: .options)
+        include = try c.decodeIfPresent([String].self, forKey: .include)
+        mergedSources = try c.decodeIfPresent([URL].self, forKey: .mergedSources) ?? []
+    }
+
+    public func encode(to e: Encoder) throws {
+        var c = e.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(source, forKey: .source)
+        try c.encode(destinations, forKey: .destinations)
+        try c.encode(options, forKey: .options)
+        try c.encodeIfPresent(include, forKey: .include)
+        if !mergedSources.isEmpty { try c.encode(mergedSources, forKey: .mergedSources) }
     }
 }
 

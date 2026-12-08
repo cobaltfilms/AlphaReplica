@@ -578,6 +578,40 @@ enum SelfTest {
                    && t.log.contains { $0.text.contains("(on both tapes)") },
                    "Duplicate: sealed on both tapes, the same hashes catalogued for each") && ok
 
+        // Two folders of one name dropped at once (Paul, 2026-12-08): the sheet asks; Merge compares
+        // the folders and makes one item; a third whose shared file differs is refused, then renamed.
+        do {
+            func same(_ parent: String, _ files: [String: UInt8]) -> URL {
+                let u = tmp.appendingPathComponent("RAID/\(parent)/Same")
+                for (rel, byte) in files {
+                    let f = u.appendingPathComponent(rel)
+                    try? FileManager.default.createDirectory(at: f.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? Data(repeating: byte, count: 200_000).write(to: f)
+                }
+                return u
+            }
+            let sa = same("FILM_A", ["a.mov": 1, "shared.mov": 9]), sb = same("FILM_B", ["b/b.mov": 2, "shared.mov": 9])
+            let sc = same("FILM_C", ["shared.mov": 8])
+            t.addUnits([sa, sb, sc])
+            let first = t.sameName
+            ok = check(t.units.count == 1 && first?.folder.path == sb.standardizedFileURL.path && first?.canMerge == true
+                       && first?.suggestion == "FILM_B_Same" && t.foldersWaiting == 1,
+                       "two folders of one name dropped: the first is listed, the second asks (Merge offered, FILM_B_Same proposed), the third waits") && ok
+            t.startMerge()
+            wait(m, seconds: 10) { t.sameName?.folder.path == sc.standardizedFileURL.path }
+            let merged = t.units.first
+            ok = check(t.units.count == 1 && merged?.sources.map(\.path) == [sa.standardizedFileURL.path, sb.standardizedFileURL.path] && merged?.bytes == 600_000,
+                       "Merge: one item read from both folders, the shared file counted once") && ok
+            t.startMerge()
+            wait(m, seconds: 10) { if case .refused = t.mergeState { return true }; return false }
+            let refusedMerge: Bool = { if case .refused(let why)? = t.mergeState { return why.contains("shared.mov") }; return false }()
+            ok = check(refusedMerge && t.sameName != nil, "a file that differs refuses the merge, with its path, and the sheet stays open") && ok
+            try? t.answerSameName(.rename("FILM_C_Same"))
+            ok = check(t.sameName == nil && t.units.map(\.name) == ["Same", "FILM_C_Same"] && t.units.last?.pathOnTape == "FILM_C_Same",
+                       "Rename: the third folder listed under its new name and tape place") && ok
+            t.units = []
+        }
+
         // Mount (read-only), Eject refused while mounted, Unmount, then Eject.
         t.mountReadOnly("0")
         wait(m, seconds: 10) { t.driveStates["0"]?.mount != nil || t.driveStates["0"]?.activity == nil && t.log.last?.level == .error }

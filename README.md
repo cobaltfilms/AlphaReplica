@@ -72,6 +72,7 @@ scripts/announce-discord.sh 0.2.0 [--dry-run]   # post build/discord-0.2.0.md (r
                                                   # TAPE: two drives at work; --pane 1 CATALOGUE, --left 1 FIND & RESTORE
 .build/debug/AlphaReplica --snapshot-tape-states out.png   # one drive card per state (free, mounted, writing, asked, held…)
 .build/debug/AlphaReplica --snapshot-tape-drive out.png [--erase]   # DRIVES and the Format / Erase sheet
+.build/debug/AlphaReplica --snapshot-tape-same-name out.png [--refused]   # a folder of the same name as a listed one: Cancel / Rename / Merge
 .build/debug/AlphaReplica --snapshot-update out.png [--beta] [--offline]          # the update window, three versions skipped
 .build/debug/AlphaReplica --snapshot-release-notes out.png [--beta] [--offline]   # Help › Release Notes…
 ```
@@ -99,6 +100,8 @@ replica tape format --name ARCLTO8_118 --drive 1                # LTFS format, r
 replica tapes --simulated ~/SimLibrary --drives 2 --loaded      # the tape commands on a simulated library (no drive; its own catalogue)
 replica tape write /Volumes/RAID/PEX --tape TAPE_001 --drive 0   # archive to the loaded tape: write, read back, seal; prints both speeds
 replica tape write /Volumes/RAID/PEX --tape TAPE_002 --drive 0 --tape TAPE_003 --drive 1 --duplicate   # the same folders on two tapes at once
+replica tape write /RAID/FILM_A/RUSHES /RAID/FILM_B/RUSHES --as FILM_B_RUSHES --tape TAPE_001   # a second folder of one name, renamed on the tape
+replica tape write /RAID/FILM_A/RUSHES /RAID/FILM_B/RUSHES --merge --tape TAPE_001   # both as one item (refused if a file differs)
 replica tape eject --drive 1 [--tape TAPE_003]                  # only an unmounted tape in an idle drive (LTFS: its eject option)
 replica tape load --drive 1 [--tape TAPE_003]                   # load again a cartridge ejected into the drive's mouth
 replica catalog import-canister "<Canister data folder>" --pad 3

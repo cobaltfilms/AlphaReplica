@@ -105,18 +105,23 @@ public enum TapeItems {
 
     /// Why `unit` cannot go beside `others`, nil when it can.
     public static func conflict(_ unit: TapeSession.Unit, with others: [TapeSession.Unit]) -> String? {
+        firstConflict(unit, with: others)?.why
+    }
+
+    /// The first of `others` `unit` cannot go beside, and why.
+    public static func firstConflict(_ unit: TapeSession.Unit, with others: [TapeSession.Unit]) -> (other: TapeSession.Unit, why: String)? {
         let name = key(unit.name), path = components(unit.pathOnTape)
         for o in others {
             if key(o.name) == name {
-                return "“\(TapePath.printable(unit.name))” is already in the list (\(o.source.path)): two items of one name cannot be told apart. Rename one folder, or archive them one after the other."
+                return (o, "“\(TapePath.printable(unit.name))” is already in the list (\(o.sources.map(\.path).joined(separator: " + "))): two items of one name cannot be told apart. Rename one folder, or archive them one after the other.")
             }
             let p = components(o.pathOnTape)
             if p == path {
-                return "“\(TapePath.printable(unit.name))” would land on the tape at \(TapePath.printable(unit.pathOnTape)), where “\(TapePath.printable(o.name))” lands already."
+                return (o, "“\(TapePath.printable(unit.name))” would land on the tape at \(TapePath.printable(unit.pathOnTape)), where “\(TapePath.printable(o.name))” lands already.")
             }
             if p.starts(with: path) || path.starts(with: p) {
                 let (outer, inner) = p.count < path.count ? (o, unit) : (unit, o)
-                return "“\(TapePath.printable(inner.name))” would land on the tape inside “\(TapePath.printable(outer.name))” (\(TapePath.printable(inner.pathOnTape)) in \(TapePath.printable(outer.pathOnTape))): an item's folder holds only that item."
+                return (o, "“\(TapePath.printable(inner.name))” would land on the tape inside “\(TapePath.printable(outer.name))” (\(TapePath.printable(inner.pathOnTape)) in \(TapePath.printable(outer.pathOnTape))): an item's folder holds only that item.")
             }
         }
         return nil

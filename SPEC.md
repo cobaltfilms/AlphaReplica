@@ -1012,9 +1012,48 @@ production tape without Paul.
      format, `tapes --loaded`, eject of another name, a restore's failed unmount),
      `CompositionLedgerReviewTests` (F, refusals, defaults, a failed save). The reviewer's probes
      reproduced B, C, D, E, F and H on 2e65103.
-   - Settled (Paul, 2026-12-08): two folders with the same last name in one session stay refused.
-     Items are film folders (FILM_A, FILM_B, each holding its RUSHES), so this never happens in
-     normal use; the refusal is only a safety net.
+   - **Same name: Cancel, Rename or Merge** (Paul, 2026-12-08, replacing the same day's « stay
+     refused »: « Si deux dossiers de même nom sont glissés, demande quoi faire : annuler, renommer
+     ou merger »). A folder dropped (or added with *Browse…*) whose name an item already has (NFC,
+     case ignored), or that would land on its tape place or around/inside it, opens a sheet naming
+     both folders (`SameNameSheet`; the logic in `TapeSameName`, tested as a library):
+     - **Cancel**: the new folder is not added.
+     - **Rename**: the new item gets another name on the tape, its tape place following it; the folder
+       on disk is never renamed. Proposed: its parent's name and its own (…/FILM_B/RUSHES →
+       `FILM_B_RUSHES`), then `_2`, `_3`… until free and valid. Checked as typed: one folder name
+       (TapePath's rules, no « / », not starting with « . »), free in the list and in active jobs, by
+       name and by place. The card shows RENAMED.
+     - **Merge** (same name only, both dropped by hand, the listed one not in a job): the folders
+       become one item, one folder on the tape (`Unit.merged`, the engine's `CopyJobSpec.mergedSources`:
+       the trees laid one over the other, each file read and hashed from its own folder). A file at
+       the same relative path in both is written once if it is the same file — same size and the
+       same xxh128, both read in full when Merge is pressed (`TapeMerge.compare`, away from the main
+       thread, the sheet showing what it read) — and the merge is refused otherwise: different
+       contents or size, a file where the other has a folder, two names one only by case or Unicode
+       form, one folder inside the other, both with their own `ascmhl/` history at the top. The
+       refusal lists the first 20 paths and how many more; the sheet stays open for Cancel or Rename.
+       The comparison runs again right before the item is written (`TapeMerge.checkBeforeWriting`,
+       in `write` and `writeDuplicate`, before any drive is touched): folders changed since fail
+       the item with the same list, nothing of it written. The card shows MERGED and each folder.
+       The catalogue has a row per file of the merged tree with the hashes read from its real source
+       file; the MHL generation lists every file and names the folders in its comment (« Merged from
+       2 folders: A ; B »); a restore gives back the merged tree. A merged item is one item: the
+       planner never splits it (Spread, Duplicate, One drive), its size the merged tree's.
+     - Several folders dropped at once are looked at in order: one question per clash, the others
+       waiting (« N more folders dropped with it »); a composition used meanwhile drops the folders
+       still waiting, said in the log.
+     - Cockpit: an item of the composition keeps its name; a dropped folder that clashes with it is
+       offered Cancel or Rename only. Two items of one composition with one name stay refused —
+       « the planner must give them different names » —, nothing planned.
+     - CLI `replica tape write`: a clash is still refused before any drive is touched, the message
+       naming `--as NAME` (right after a folder: its name on the tape) and `--merge` (folders of one
+       name written as one item, the same conflict rule, compared before the write).
+     - Tests: `SameNameTests` (rename, suggestion and validation, merge kept once / refused with the
+       list / two histories / changed before writing, catalogue rows, MHL comment and restore on the
+       simulated library, several folders in order, composition and job clashes, the planner and a
+       duplicate write of a merged item, old items and jobs decoding, the CLI's `--as` and `--merge`).
+       Self-test: three folders « Same » dropped at once — merged, then a differing one refused and
+       renamed. Snapshot: `--snapshot-tape-same-name out.png [--refused]`.
 
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),

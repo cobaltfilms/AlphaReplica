@@ -51,6 +51,8 @@ struct ArchivePane: View {
             if tab == 0 { toArchive } else { FindAndRestore() }
         }
         .background(Theme.b2)
+        // Closed only by an answer (the model then asks the next clash, if any): never by a binding set to nil.
+        .sheet(item: Binding(get: { tape.sameName }, set: { _ in })) { c in SameNameSheet(clash: c).environmentObject(tape) }
     }
 
     var toArchive: some View {
@@ -70,7 +72,17 @@ struct ArchivePane: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(RoundedRectangle(cornerRadius: 8).strokeBorder(dropHover ? Theme.accent : Theme.rgb(0x333333), style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                     .padding(.horizontal, 10).padding(.vertical, 4)
-                    .dropDestination(for: URL.self) { urls, _ in urls.forEach { tape.addUnit($0) }; return !urls.isEmpty } isTargeted: { dropHover = $0 }
+                    .dropDestination(for: URL.self) { urls, _ in tape.addUnits(urls); return !urls.isEmpty } isTargeted: { dropHover = $0 }
+                HStack {
+                    Spacer()
+                    Button("Browse…") {
+                        let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.allowsMultipleSelection = true
+                        p.prompt = "Add to archive"
+                        if p.runModal() == .OK { tape.addUnits(p.urls) }
+                    }
+                    .buttonStyle(ConsoleButtonStyle(small: true)).help("Choose folders to archive")
+                }
+                .padding(.horizontal, 10).padding(.bottom, 4)
                 if !tape.unitsToPlan.isEmpty { PlanSummary() }
             }
         }
@@ -154,16 +166,24 @@ struct FilmCard: View {
         let pathOK = (try? TapePath.validate(u.pathOnTape)) != nil
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
-                TapeCardIcon(system: "folder")
+                TapeCardIcon(system: u.isMerged ? "square.stack" : "folder")
                 VStack(alignment: .leading, spacing: 1) {
                     Text(u.name).font(Theme.ui(12.5, .semibold)).lineLimit(1)
-                    Text(u.source.path).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle).help(u.source.path)
+                    // A merged item: each folder it is read from (one folder on the tape).
+                    ForEach(u.sources, id: \.self) { src in
+                        Text((u.isMerged ? "+ " : "") + src.path).font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle).help(src.path)
+                    }
                 }
                 Spacer(minLength: 4)
                 HStack(spacing: 4) {
+                    if u.isMerged { Pill(text: "Merged", style: .accent).help("\(u.sources.count) folders written as one folder on the tape") }
+                    if u.name != u.source.lastPathComponent && !tape.isFromComposition(u) {
+                        Pill(text: "Renamed", style: .neutral).help("On the tape as “\(u.name)”; the folder keeps its name")
+                    }
                     ForEach(dest.drives, id: \.self) { d in DrivePill(drive: d) }
                     if dest.drives.isEmpty { Pill(text: tape.writePlan.leftOver.contains(u.name) ? "Later" : "—", style: .neutral) }
                 }
+                .fixedSize()
             }
             HStack {
                 Text(dest.tapes.isEmpty ? "no tape yet" : dest.tapes.count == 1 ? "→ \(dest.tapes[0]):/\(u.pathOnTape)" : "→ /\(u.pathOnTape) on \(dest.tapes.count) tapes")
@@ -179,7 +199,7 @@ struct FilmCard: View {
         .padding(.horizontal, 10).padding(.bottom, 8)
         .contextMenu {
             Button("Remove") { tape.units.removeAll { $0.id == u.id } }.disabled(dest.job != nil)
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([u.source]) }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(u.sources) }
         }
         .overlay(alignment: .topTrailing) {
             if dest.job == nil {
@@ -1273,5 +1293,135 @@ struct TapeStatusBar: View {
         .frame(height: 24)
         .background(Theme.rgb(0x171717))
         .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+}
+
+
+// MARK: - Same name
+
+/// A folder dropped with the name (or the tape place) of an item already listed: Cancel, Rename (the
+/// new folder gets another name on the tape; the folder itself is never renamed), or Merge (both
+/// folders one item, one folder on the tape — offered for two folders dropped by hand only).
+struct SameNameSheet: View {
+    @EnvironmentObject var tape: TapeModel
+    let clash: TapeSameName.Clash
+    @State private var name = ""
+    @State private var failure: String?
+
+    var problem: String? { TapeSameName.renameProblem(name, folder: clash.folder, items: tape.units, tape.sameNameContext) }
+    var comparing: Bool { if case .comparing = tape.mergeState { return true }; return false }
+    var sameName: Bool { clash.name.precomposedStringWithCanonicalMapping.lowercased() == clash.existing.name.precomposedStringWithCanonicalMapping.lowercased() }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "square.on.square").font(.system(size: 18)).foregroundStyle(Theme.warn)
+                Text(sameName ? "Two folders named “\(clash.name)”" : "“\(clash.name)” would land on another item's place")
+                    .font(Theme.ui(15, .semibold)).lineLimit(2)
+            }
+            Text(sameName ? "On the tape an item is its name and its folder: these two cannot be told apart. Choose what to do with the folder just added."
+                          : clash.why)
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t2).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                source(title: "Already listed", paths: clash.existing.sources, onTape: clash.existing.pathOnTape,
+                       pill: clash.existingIsFromComposition ? ("Cockpit", .accent) : clash.existingIsInJob ? ("In a job", .warn) : clash.existing.isMerged ? ("Merged", .accent) : nil)
+                source(title: "Just added", paths: [clash.folder], onTape: clash.name, pill: ("New", .neutral))
+            }
+            if clash.existingIsFromComposition {
+                note("“\(clash.existing.name)” comes from Cockpit's composition and keeps its name. Rename the new folder, or cancel.")
+            } else if clash.existingIsInJob {
+                note("“\(clash.existing.name)” is in a job already. Rename the new folder, or cancel.")
+            }
+
+            // Rename
+            VStack(alignment: .leading, spacing: 6) {
+                Caps("Rename the new folder on the tape", size: 9.5, color: Theme.t2)
+                HStack(spacing: 8) {
+                    TextField("", text: $name, prompt: Text("Name on the tape"))
+                        .textFieldStyle(.plain).font(Theme.mono(12)).padding(.horizontal, 8).frame(height: 26)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(problem == nil ? Theme.rgb(0x2A2A2A) : Theme.warn.opacity(0.6))))
+                        .onSubmit(rename)
+                }
+                Text(problem ?? "Free: written to tape:/\(name.trimmingCharacters(in: .whitespaces)). The folder on disk keeps its name.")
+                    .font(Theme.ui(10.5)).foregroundStyle(problem == nil ? Theme.ok : Theme.warn).fixedSize(horizontal: false, vertical: true)
+            }
+            .disabled(comparing)
+
+            // Merge
+            if clash.canMerge {
+                VStack(alignment: .leading, spacing: 6) {
+                    Caps("Or merge both into one item", size: 9.5, color: Theme.t2)
+                    Text("Both folders are written as tape:/\(clash.existing.pathOnTape), never split across tapes. A file at the same place in both is kept once if it is the same file (size and xxh128, compared now); any other is refused.")
+                        .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+                    switch tape.mergeState {
+                    case .comparing(let hashed):
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(hashed > 0 ? "Comparing the folders… \(ByteCount.format(hashed)) read" : "Comparing the folders…").font(Theme.ui(11)).foregroundStyle(Theme.t2)
+                        }
+                    case .refused(let why):
+                        ScrollView {
+                            Text(why).font(Theme.mono(10.5)).foregroundStyle(Theme.t1).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxHeight: 150)
+                        .padding(8).background(RoundedRectangle(cornerRadius: 6).fill(Theme.error.opacity(0.10)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.error.opacity(0.35))))
+                    case nil: EmptyView()
+                    }
+                }
+            }
+            if let failure { Text(failure).font(Theme.ui(11)).foregroundStyle(Theme.error).fixedSize(horizontal: false, vertical: true) }
+            if tape.foldersWaiting > 0 {
+                Text("\(tape.foldersWaiting) more folder\(tape.foldersWaiting == 1 ? "" : "s") dropped with it, added after this one.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Cancel") { answer(.cancel) }.keyboardShortcut(.cancelAction).buttonStyle(ConsoleButtonStyle())
+                    .help("The new folder is not added")
+                if clash.canMerge {
+                    let refused: Bool = { if case .refused = tape.mergeState { return true }; return false }()
+                    Button("Merge") { failure = nil; tape.startMerge() }.buttonStyle(ConsoleButtonStyle())
+                        .disabled(comparing || refused).help(refused ? "These folders cannot be merged: cancel or rename" : "Both folders become one item")
+                }
+                Button("Rename") { rename() }.keyboardShortcut(.defaultAction).buttonStyle(ConsoleButtonStyle(primary: true))
+                    .disabled(problem != nil || comparing)
+            }
+        }
+        .padding(20).frame(width: 540)
+        .background(Theme.b2)
+        .onAppear { if name.isEmpty { name = clash.suggestion } }
+    }
+
+    func rename() {
+        guard problem == nil else { return }
+        answer(.rename(name))
+    }
+
+    func answer(_ a: TapeSameName.Answer) {
+        do { failure = nil; try tape.answerSameName(a) } catch { failure = "\(error)" }
+    }
+
+    func note(_ text: String) -> some View {
+        Text(text).font(Theme.ui(11)).foregroundStyle(Theme.t1).fixedSize(horizontal: false, vertical: true)
+            .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 6).fill(Theme.accent.opacity(0.10)))
+    }
+
+    func source(title: String, paths: [URL], onTape: String, pill: (String, Pill.Style)?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            TapeCardIcon(system: paths.count > 1 ? "square.stack" : "folder")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Caps(title, size: 9, color: Theme.t3)
+                    if let pill { Pill(text: pill.0, style: pill.1) }
+                }
+                ForEach(paths, id: \.self) { p in
+                    Text(p.path).font(Theme.mono(11)).foregroundStyle(Theme.t1).lineLimit(1).truncationMode(.middle).help(p.path).textSelection(.enabled)
+                }
+                Text("→ tape:/\(onTape)").font(Theme.mono(10.5)).foregroundStyle(Theme.t3)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(10).raised()
     }
 }

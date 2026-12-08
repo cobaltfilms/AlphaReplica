@@ -32,6 +32,8 @@ public final class CopyEngine {
         let size: UInt64
         let modified: Date?
         let created: Date?
+        /// The folder it is read from when it is not the job's `source` (a merged job).
+        var root: URL? = nil
     }
 
     struct Scan {
@@ -70,12 +72,16 @@ public final class CopyEngine {
         let opt = spec.options
         let fm = FileManager.default
         guard !spec.destinations.isEmpty else { throw CopyError.noDestinations }
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: spec.source.path, isDirectory: &isDir), isDir.boolValue else { throw CopyError.sourceMissing(spec.source) }
-        let srcPath = spec.source.standardizedFileURL.path
-        for d in spec.destinations where (d.standardizedFileURL.path + "/").hasPrefix(srcPath + "/") {
-            throw CopyError.destinationInsideSource(d)
+        for src in spec.allSources {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: src.path, isDirectory: &isDir), isDir.boolValue else { throw CopyError.sourceMissing(src) }
+            let srcPath = src.standardizedFileURL.path
+            for d in spec.destinations where (d.standardizedFileURL.path + "/").hasPrefix(srcPath + "/") {
+                throw CopyError.destinationInsideSource(d)
+            }
         }
+        /// The folder a file is read from: its own in a merged job, else the source.
+        func root(_ f: SourceFile) -> URL { f.root ?? spec.source }
 
         var warnings: [String] = []
         let warn: (String) -> Void = { warnings.append($0); onEvent(.warning($0)) }
@@ -85,6 +91,14 @@ public final class CopyEngine {
 
         onEvent(.phase(.scanning))
         var scan = try scan(spec.source, options: opt, warn: warn)
+        // A merged job: the other folders' files laid over the first's, a path already there kept
+        // from the folder before (the caller checked both hold the same file there).
+        for more in spec.mergedSources {
+            let other = try self.scan(more, options: opt, warn: warn)
+            let have = Set(scan.files.map(\.path))
+            for var f in other.files where !have.contains(f.path) { f.root = more; scan.files.append(f) }
+            for (dir, date) in other.directories where scan.directories[dir] == nil { scan.directories[dir] = date }
+        }
         if let include = spec.include {
             let wanted = include.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
             func inside(_ p: String) -> Bool { wanted.contains { p == $0 || p.hasPrefix($0 + "/") } }
@@ -100,7 +114,14 @@ public final class CopyEngine {
         // The card's own ascmhl/ history is outside input: if it cannot be read safely, the copy goes on
         // without it (read-back still verifies every file) and the operator is told why.
         var sourceHistory: MHLHistory?
-        do { sourceHistory = try MHLHistory.load(root: spec.source) }
+        // A merged item carries the history of the first of its folders that has one (`TapeMerge`
+        // refuses two folders that both have one).
+        do {
+            for src in spec.allSources {
+                let h = try MHLHistory.load(root: src)
+                if !h.isEmpty || src == spec.allSources.last { sourceHistory = h; break }
+            }
+        }
         catch { warn("The source's ascmhl/ history was not used (\(error)). The copy is verified by read-back as usual and starts a new history.") }
         let recorded = sourceHistory?.latestEntries() ?? [:]
 
@@ -200,8 +221,8 @@ public final class CopyEngine {
             UnsafeMutableRawPointer.allocate(byteCount: opt.bufferSize, alignment: 16384)
         }
         defer { for b in ring { b.deallocate() } }
-        let sourceRoot = spec.source.path
-        let reads = SourceReads(options: opt, hooks: hooks, sourceGone: { !FileManager.default.fileExists(atPath: sourceRoot) })
+        let sourceRoots = spec.allSources.map(\.path)
+        let reads = SourceReads(options: opt, hooks: hooks, sourceGone: { sourceRoots.contains { !FileManager.default.fileExists(atPath: $0) } })
         // Spot check: per file, the hashes of a few windows as first read (window offset → hash).
         let window = Self.spotWindow(bufferSize: opt.bufferSize)
         var spotFirst: [String: [UInt64: String]] = [:]
@@ -209,6 +230,7 @@ public final class CopyEngine {
         // Only those the copy is expected to read: not what an earlier run already copied.
         let prefetch = opt.prefetchFiles > 0
             ? FilePrefetcher(root: spec.source,
+                             rootOf: Dictionary(scan.files.compactMap { f in f.root.map { (f.path, $0) } }, uniquingKeysWith: { a, _ in a }),
                              files: scan.files.filter { already[$0.path] == nil }.map { ($0.path, $0.size) },
                              reads: reads, workers: opt.prefetchFiles, budget: opt.prefetchBytes,
                              maxFile: opt.prefetchMaxFile, chunk: opt.bufferSize)
@@ -276,7 +298,7 @@ public final class CopyEngine {
                     var refused = Set<Int>()
                     let plan = opt.spotCheckSource ? Self.spotPlan(size: file.size, window: window, seed: "\(spec.id)/\(file.path)") : []
                     var firstReads: [UInt64: String] = [:]
-                    let hashes = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: write,
+                    let hashes = try copyFile(file, from: root(file), to: spec.destinations, writeTo: write,
                                               options: opt, buffers: ring, flush: opt.flushEachFile, reads: reads,
                                               preloaded: prefetch?.take(file.path),
                                               spot: (plan, window, { firstReads[$0] = $1 }),
@@ -354,7 +376,7 @@ public final class CopyEngine {
         // A file that changed on the source since it was scanned (a folder still being written) is not
         // the card's fault: it fails, is set aside and the next Start copies it again.
         func changedSinceScan(_ file: SourceFile) -> Bool {
-            let url = spec.source.appendingPathComponent(file.path)
+            let url = root(file).appendingPathComponent(file.path)
             return FileIO.fileSize(url) != file.size || modDate(url) != file.modified
         }
         func changedWhileCopied(_ file: SourceFile) {
@@ -384,7 +406,7 @@ public final class CopyEngine {
                     defer { outcomes.with { $0[i] = o } }
                     if isCancelled || stop.get { o.cancelled = true; continue }
                     let fd: Int32
-                    do { fd = try FileIO.openRead(spec.source.appendingPathComponent(file.path).path) } catch {
+                    do { fd = try FileIO.openRead(root(file).appendingPathComponent(file.path).path) } catch {
                         if reads.disconnected(error) { o.gone = "the source was disconnected (\(error))"; stop.with { $0 = true } }
                         else { o.openFailed = true }
                         continue
@@ -431,7 +453,7 @@ public final class CopyEngine {
             for file in scan.files where !carried.contains(file.path) && sourceHashes[file.path] != nil && !rereadDiffers.contains(file.path) {
                 if isCancelled { try? journal?.setState(spec.id, .interrupted); throw CopyError.cancelled }
                 let again: String?
-                do { again = try hashSource(file, in: spec.source, algorithm: a, reads: reads, buffer: ring[0], size: opt.bufferSize) } catch {
+                do { again = try hashSource(file, in: root(file), algorithm: a, reads: reads, buffer: ring[0], size: opt.bufferSize) } catch {
                     if case CopyError.cancelled = error { try? journal?.setState(spec.id, .interrupted); throw error }
                     if reads.disconnected(error) {
                         try? journal?.setState(spec.id, .interrupted)
@@ -543,7 +565,7 @@ public final class CopyEngine {
                         attempts += 1
                         do {
                             var notWritten = false
-                            let again = try copyFile(file, from: spec.source, to: spec.destinations, writeTo: [d], options: opt,
+                            let again = try copyFile(file, from: root(file), to: spec.destinations, writeTo: [d], options: opt,
                                                      buffers: ring, flush: true, reads: reads, spot: ([], window, { _, _ in }),
                                                      onBytes: { _, _ in }, veto: { _, _ in nil },
                                                      onDestFailure: { _, _, _ in notWritten = true })

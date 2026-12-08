@@ -782,21 +782,115 @@ final class TapeModel: ObservableObject {
 
     // MARK: Units and plan
 
-    func addUnit(_ url: URL) {
-        guard !units.contains(where: { $0.source == url }) else { return }
-        let name = url.lastPathComponent
-        do { try TapePath.validate(name) } catch { say("\(url.path): \(error)", .error); return }
-        guard TapePath.isAllowed(source: url, roots: settings.archiveRoots) else {
-            say("\(url.path) is outside the folders this Mac archives from (TAPE › Settings › Archive only from).", .error)
-            return
+    func addUnit(_ url: URL) { addUnits([url]) }
+
+    /// Folders dropped or chosen with Browse, looked at in order (`TapeSameName.Queue`): one whose name
+    /// or tape place an item already has stops the queue and opens the same-name sheet
+    /// (`sameName`); the answer goes on with the rest.
+    func addUnits(_ urls: [URL]) {
+        var items = units
+        let steps = dropQueue.add(urls, to: &items, sameNameContext)
+        if items != units { units = items }
+        applied(steps)
+    }
+
+    /// The question the same-name sheet asks (nil: no sheet).
+    @Published private(set) var sameName: TapeSameName.Clash?
+    /// The sheet's Merge: comparing the folders, or why they cannot be merged (the sheet stays open).
+    @Published var mergeState: MergeState?
+    enum MergeState: Equatable { case comparing(hashed: UInt64), refused(String) }
+    private var dropQueue = TapeSameName.Queue()
+    /// Folders dropped with the one asked about, added after it.
+    var foldersWaiting: Int { dropQueue.waiting.count }
+    private var mergeStop: MergeStop?
+    final class MergeStop: @unchecked Sendable {
+        private let lock = NSLock(); private var stopped = false; private var bytes: UInt64 = 0
+        var isStopped: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+        func stop() { lock.lock(); stopped = true; lock.unlock() }
+        func add(_ n: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; bytes += n; return bytes }
+    }
+
+    var sameNameContext: TapeSameName.Context {
+        TapeSameName.Context(inJobs: itemsInActiveJobs, isFromComposition: { [weak self] in self?.isFromComposition($0) ?? false },
+                             allowedRoots: settings.archiveRoots)
+    }
+
+    /// Whether a listed item is one of the composition the list was planned from (its name is Cockpit's).
+    func isFromComposition(_ u: TapeSession.Unit) -> Bool {
+        guard let c = fromComposition, let t = ledger.track(c.id) else { return false }
+        return t.ids.contains(Self.unitKey(u))
+    }
+
+    /// The sheet's answer. Throws, the sheet staying open, when a new name is not free or valid.
+    func answerSameName(_ a: TapeSameName.Answer) throws {
+        var items = units
+        let steps = try dropQueue.answer(a, items: &items, sameNameContext)
+        mergeStop?.stop(); mergeStop = nil
+        mergeState = nil
+        if items != units { units = items }
+        applied(steps)
+    }
+
+    /// The sheet's Merge: the folders compared file by file away from the main thread (same-size
+    /// files at one path hashed, xxh128); merged when nothing differs, else the sheet shows the list.
+    func startMerge() {
+        guard let c = sameName, c.canMerge, mergeStop == nil else { return }
+        let sources = c.existing.sources + [c.folder]
+        let ignore = app.settings.copyPreset.copyOptions(authors: []).extraIgnorePatterns
+        let stop = MergeStop()
+        mergeStop = stop
+        mergeState = .comparing(hashed: 0)
+        let tick = Throttled()
+        Task.detached(priority: .userInitiated) {
+            let r = TapeMerge.compare(sources, extraIgnorePatterns: ignore, progress: { n in
+                let total = stop.add(n)
+                if tick.ready() { DispatchQueue.main.async { if self.mergeStop === stop { self.mergeState = .comparing(hashed: total) } } }
+            }, shouldContinue: { !stop.isStopped })
+            await MainActor.run {
+                guard self.mergeStop === stop, self.sameName?.id == c.id else { return }
+                self.mergeStop = nil
+                guard r.canMerge else { self.mergeState = .refused(r.refusal(name: c.existing.name) ?? "Cannot be merged."); return }
+                do { try self.answerSameName(.merge(r)) } catch { self.mergeState = .refused("\(error)") }
+            }
         }
-        let unit = TapeSession.Unit(name: name, source: url, pathOnTape: name, bytes: 0)
-        if let why = TapeItems.conflict(unit, with: itemsInUse) { say("\(url.path) was not added: \(why)", .error); return }
-        units.append(unit)
+    }
+    final class Throttled: @unchecked Sendable {
+        private let lock = NSLock(); private var last = Date.distantPast
+        func ready() -> Bool { lock.lock(); defer { lock.unlock() }; guard Date().timeIntervalSince(last) > 0.25 else { return false }; last = Date(); return true }
+    }
+
+    private func applied(_ steps: [TapeSameName.Step]) {
+        for step in steps {
+            switch step {
+            case .added(let u): measure(u.source)
+            case .renamed(let u, let old):
+                say("\(u.source.path): written to the tape as “\(u.name)” (its name, “\(old)”, is another item's); the folder itself keeps its name.")
+                measure(u.source)
+            case .merged(let u, let folder):
+                say("\(folder.path) merged into “\(u.name)”: \(u.sources.count) folders, one folder on the tape, \(ByteCount.format(u.bytes)).")
+            case .cancelled(let f): say("\(f.path) was not added (same name as an item of the list).")
+            case .refused(_, let why): say(why, .error)
+            case .alreadyListed: break
+            }
+        }
+        sameName = dropQueue.asking
+        if sameName == nil { mergeState = nil }
+    }
+
+    /// The folder's size, once counted (a merged item's comes from its comparison and is kept).
+    private func measure(_ url: URL) {
         Task.detached(priority: .utility) {
             let size = OffloadModel.folderSize(url)
-            await MainActor.run { if let i = self.units.firstIndex(where: { $0.source == url }) { self.units[i].bytes = size } }
+            await MainActor.run { if let i = self.units.firstIndex(where: { $0.source == url && !$0.isMerged }) { self.units[i].bytes = size } }
         }
+    }
+
+    /// The questions still open are dropped (the list is being replaced).
+    private func dropPendingFolders() {
+        mergeStop?.stop(); mergeStop = nil; mergeState = nil
+        let left = dropQueue.clear()
+        sameName = nil
+        if !left.isEmpty { say("\(left.count) folder\(left.count == 1 ? "" : "s") dropped earlier not added: \(left.map(\.lastPathComponent).joined(separator: ", ")).", .warning) }
     }
 
     /// A composition from Cockpit decides what is read and where it lands on the tape, so every
@@ -814,8 +908,9 @@ final class TapeModel: ObservableObject {
                 }
                 let unit = TapeSession.Unit(name: item.name, source: source, pathOnTape: onTape, bytes: item.bytes)
                 // The list is replaced by the composition's items: each is checked against the ones
-                // before it and against the items of jobs still running or waiting.
-                if let why = TapeItems.conflict(unit, with: planned + itemsInActiveJobs) { throw TapePath.Refusal(why) }
+                // before it and against the items of jobs still running or waiting. Names are
+                // Cockpit's: two alike are the planner's to fix, never renamed or merged here.
+                if let why = TapeSameName.compositionProblem(unit, planned: planned, inJobs: itemsInActiveJobs) { throw TapePath.Refusal(why) }
                 planned.append(unit)
             } catch {
                 problems.append("\(item.name): \(error)")
@@ -834,6 +929,7 @@ final class TapeModel: ObservableObject {
         // Items an earlier session of this composition archived are not written again.
         let archived = ledger.track(c.id)?.archived ?? []
         let done = planned.filter { archived.contains(Self.unitKey($0)) }
+        dropPendingFolders()
         fromComposition = c
         units = planned.filter { !archived.contains(Self.unitKey($0)) }
         say("Composition “\(c.name)”\(c.author.map { " by \($0)" } ?? ""): \(c.items.count) items, \(ByteCount.format(c.bytes))")

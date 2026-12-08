@@ -182,6 +182,56 @@ enum Snapshot {
         try? FileManager.default.removeItem(at: tmp)
     }
 
+    /// `--snapshot-tape-same-name out.png [--refused]`: the TAPE list (a merged item, a renamed one)
+    /// and the sheet a folder of the same name as a listed one opens; `--refused`: the merge refused,
+    /// with the list of the paths that differ.
+    static func renderTapeSameName(to url: URL, refused: Bool) {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        Notifier.offline = true
+        let m = demoModel()
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-same-\(UUID().uuidString)", isDirectory: true)
+        m.settings.tape.driver = "ltfs"
+        m.settings.tape.newTapePrefix = "ARCLTO8_"
+        m.settings.tape.padDigits = 3
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
+        t.setDriveList([TapeDrive(id: "0", model: "LTO-8 HH", serial: "10WT000001"), TapeDrive(id: "1", model: "LTO-8 HH", serial: "10WT000002")])
+        t.driveStates["0"]?.holds = .blank
+        t.driveStates["1"]?.holds = .empty
+        let GB: UInt64 = 1_000_000_000
+        let u = { (name: String, path: String, bytes: UInt64, merged: [String]) in
+            TapeSession.Unit(name: name, source: URL(fileURLWithPath: path), pathOnTape: name, bytes: bytes, merged: merged.map { URL(fileURLWithPath: $0) })
+        }
+        t.units = [u("RUSHES", "/Volumes/RAID_A/FILM_A/RUSHES", 1_840 * GB, []),
+                   u("SOUND", "/Volumes/RAID_A/FILM_A/SOUND", 96 * GB, ["/Volumes/RAID_B/FILM_B/SOUND"]),
+                   u("FILM_B_GRADE", "/Volumes/RAID_B/FILM_B/GRADE", 410 * GB, [])]
+        t.addUnits([URL(fileURLWithPath: "/Volumes/RAID_B/FILM_B/RUSHES"), URL(fileURLWithPath: "/Volumes/RAID_B/FILM_B/VFX")])
+        guard let clash = t.sameName else { FileHandle.standardError.write(Data("no question was asked\n".utf8)); return }
+        if refused {
+            var r = TapeMerge.Report(sources: clash.existing.sources + [clash.folder])
+            for i in 1...23 {
+                let path = String(format: "DAY_%02d/A%03d_C%03d.MXF", (i + 1) / 2, 7 + i % 3, i * 4)
+                let size: UInt64 = 3_221_225_472 + UInt64(i) * 4096
+                let why: String = i % 4 == 0 ? "\(size) bytes in /Volumes/RAID_A/FILM_A/RUSHES, 3221225472 in /Volumes/RAID_B/FILM_B/RUSHES"
+                                             : "same size, different contents"
+                r.conflicts.append(TapeMerge.Conflict(path: path, why: why))
+            }
+            t.mergeState = .refused(r.refusal(name: clash.existing.name) ?? "")
+        }
+        let view = HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                SectionLabel(title: "Films", note: "never split across tapes")
+                ForEach(t.units) { FilmCard(u: $0) }
+                Spacer(minLength: 0)
+            }
+            .frame(width: 340, height: 640).background(Theme.b2)
+            SameNameSheet(clash: clash).frame(maxHeight: .infinity, alignment: .top).background(Theme.b1)
+        }
+        .environmentObject(m).environmentObject(t)
+        render(view, size: CGSize(width: 880, height: 640), to: url)
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
     /// `--snapshot-tape-states out.png`: one drive card per state (free, not mounted, mounted
     /// read-only, writing, asked by Cockpit, held by another program, unmounting, blank).
     static func renderTapeStates(to url: URL) {

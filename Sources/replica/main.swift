@@ -93,9 +93,14 @@ USAGE
       Exit 1 when a drive did not answer. --raw (to check the probe itself): sends it to a drive
       AlphaReplica itself has mounted, and only then — expected « cannot open », nothing reaching the drive.
 
-  replica tape write <folder>... --tape NAME [--drive N] [--hash LIST] [--catalog PATH] [--no-full-speed]
+  replica tape write <folder> [--as NAME]... --tape NAME [--drive N] [--merge] [--hash LIST] [--catalog PATH] [--no-full-speed]
       Archive folders to the LTFS tape loaded in drive N (default 0), which must be NAME: all written
       in one go, read back from the tape in one pass, sealed. Prints the speed of both passes.
+      Each folder lands on the tape under its own name; two folders of one name (case ignored) are
+      refused, nothing done. --as NAME right after a folder: its name on the tape (the folder itself
+      is not renamed). --merge: folders of one name are written as one item, one folder on the tape —
+      a file at the same place in both is kept once if it is the same file (size and xxh128, compared
+      first, and again before the write); any other is refused, with the list of paths.
       Never opens a drive another program holds. --no-full-speed leaves the Mac in its idle power
       state while writing (to compare: an Apple-silicon Mac feeds a Thunderbolt SAS adapter faster
       while its GPU works, so a tiny GPU task runs during the write).
@@ -158,9 +163,11 @@ struct Args {
     var positional: [String] = []
     var options: [String: [String]] = [:]
     var flags: Set<String> = []
+    /// `--as NAME` given right after a positional argument: that argument's index in `positional` → NAME.
+    var renamed: [Int: String] = [:]
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
                                       "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
-                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives"]
+                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives", "--as"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -168,6 +175,11 @@ struct Args {
             if Self.valued.contains(a) {
                 guard let v = it.next() else { throw UsageError("\(a) needs a value") }
                 options[a, default: []].append(v)
+                if a == "--as" {
+                    guard !positional.isEmpty else { throw UsageError("--as NAME goes right after the folder it renames") }
+                    guard renamed[positional.count - 1] == nil else { throw UsageError("--as given twice for \(positional[positional.count - 1])") }
+                    renamed[positional.count - 1] = v
+                }
             } else if a.hasPrefix("--") { flags.insert(a) }
             else { positional.append(a) }
         }
@@ -182,6 +194,44 @@ func stderr(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8))
 func t(_ s: String) -> String { TextSafety.terminal(s) }
 
 /// Bytes in the regular files under `url`.
+/// `tape write`'s folders as items: named after the folder (a link's own name), or `--as NAME` given
+/// right after it; with `--merge`, folders of one name (NFC, case ignored) become one merged item when
+/// no file differs (`TapeMerge`). A clash left — two items of one name, or one tape place — is refused
+/// here, before any drive is touched, saying how to solve it.
+func tapeWriteUnits(_ a: Args) throws -> [TapeSession.Unit] {
+    // positional: ["write", folder…]
+    for i in a.renamed.keys where i == 0 { throw UsageError("--as NAME goes right after the folder it renames") }
+    var units: [TapeSession.Unit] = []
+    for (i, arg) in a.positional.enumerated().dropFirst() {
+        let f = URL(fileURLWithPath: (arg as NSString).expandingTildeInPath).standardizedFileURL
+        let src = f.resolvingSymlinksInPath()
+        var name = f.lastPathComponent
+        if let n = a.renamed[i] {
+            if let why = TapeSameName.renameProblem(n, folder: src, items: [], TapeSameName.Context()) { throw UsageError("--as \(n): \(why)") }
+            name = n.trimmingCharacters(in: .whitespaces)
+        }
+        units.append(TapeSession.Unit(name: name, source: src, pathOnTape: name, bytes: 0))
+    }
+    if a.flags.contains("--merge") {
+        let key = { (s: String) in s.precomposedStringWithCanonicalMapping.lowercased() }
+        var merged: [TapeSession.Unit] = []
+        for u in units {
+            guard let i = merged.firstIndex(where: { key($0.name) == key(u.name) }) else { merged.append(u); continue }
+            print("Comparing \(t(merged[i].sources.map(\.path).joined(separator: " + "))) with \(t(u.source.path))…")
+            let r = TapeMerge.compare(merged[i].sources + [u.source])
+            if let why = r.refusal(name: merged[i].name) { throw UsageError(why) }
+            merged[i] = try TapeMerge.merged(merged[i], adding: u.source, report: r)
+            print("  merged as tape:/\(t(merged[i].pathOnTape)): \(r.files) files, \(r.shared.count) in both folders kept once")
+        }
+        units = merged
+    }
+    if let why = TapeItems.conflicts(in: units).first {
+        throw UsageError("\(why) Give a folder another name on the tape with --as NAME right after it\(a.flags.contains("--merge") ? "" : ", or write folders of one name as one item with --merge").")
+    }
+    for i in units.indices where !units[i].isMerged { units[i].bytes = folderBytes(units[i].source) }
+    return units
+}
+
 func folderBytes(_ url: URL) -> UInt64 {
     var total: UInt64 = 0
     let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
@@ -797,10 +847,7 @@ func main() -> Int32 {
             var opt = CopyOptions()
             if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
             opt.incremental = true
-            let units = folders.map { f -> TapeSession.Unit in
-                let src = f.resolvingSymlinksInPath()
-                return TapeSession.Unit(name: f.lastPathComponent, source: src, pathOnTape: f.lastPathComponent, bytes: folderBytes(src))
-            }
+            let units = try tapeWriteUnits(a)
             let session = TapeSession(driver: driver, catalog: catalog)
             session.holdFullSpeed = !a.flags.contains("--no-full-speed")
             let stops = SignalStops { first in
@@ -872,10 +919,7 @@ func main() -> Int32 {
             if let h = a.value("--hash") { opt.algorithms = try HashAlgorithm.parseList(h) }
             opt.incremental = true
             // A link to a folder (a share's folder linked from elsewhere) is archived under the link's name.
-            let units = folders.map { f -> TapeSession.Unit in
-                let src = f.resolvingSymlinksInPath()
-                return TapeSession.Unit(name: f.lastPathComponent, source: src, pathOnTape: f.lastPathComponent, bytes: folderBytes(src))
-            }
+            let units = try tapeWriteUnits(a)
             var progress = TapeSessionProgress(tape: tape, items: units.map { .init(name: $0.name, bytes: $0.bytes) })
             let lock = NSLock()
             var lastLine = Date()

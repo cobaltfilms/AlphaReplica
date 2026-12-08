@@ -19,8 +19,32 @@ public final class TapeSession {
         /// Where it lands on the tape, relative to the tape root.
         public var pathOnTape: String
         public var bytes: UInt64
-        public init(name: String, source: URL, pathOnTape: String, bytes: UInt64) {
-            self.name = name; self.source = source; self.pathOnTape = pathOnTape; self.bytes = bytes
+        /// A merged item (Paul, 2026-12-08): more folders of the same name, written with `source` as
+        /// one folder on the tape (`TapeMerge`). Empty for every other item.
+        public var merged: [URL] = []
+        /// Every folder the item is read from, `source` first.
+        public var sources: [URL] { [source] + merged }
+        public var isMerged: Bool { !merged.isEmpty }
+        public init(name: String, source: URL, pathOnTape: String, bytes: UInt64, merged: [URL] = []) {
+            self.name = name; self.source = source; self.pathOnTape = pathOnTape; self.bytes = bytes; self.merged = merged
+        }
+        enum CodingKeys: String, CodingKey { case name, source, pathOnTape, bytes, merged }
+        /// An item saved before merges existed decodes with none.
+        public init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            name = try c.decode(String.self, forKey: .name)
+            source = try c.decode(URL.self, forKey: .source)
+            pathOnTape = try c.decode(String.self, forKey: .pathOnTape)
+            bytes = try c.decodeIfPresent(UInt64.self, forKey: .bytes) ?? 0
+            merged = try c.decodeIfPresent([URL].self, forKey: .merged) ?? []
+        }
+        public func encode(to e: Encoder) throws {
+            var c = e.container(keyedBy: CodingKeys.self)
+            try c.encode(name, forKey: .name)
+            try c.encode(source, forKey: .source)
+            try c.encode(pathOnTape, forKey: .pathOnTape)
+            try c.encode(bytes, forKey: .bytes)
+            if !merged.isEmpty { try c.encode(merged, forKey: .merged) }
         }
     }
 
@@ -85,9 +109,11 @@ public final class TapeSession {
         units.removeAll { u in
             do {
                 try TapePath.validate(u.pathOnTape)
-                guard TapePath.isAllowed(source: u.source, roots: allowedSourceRoots) else {
-                    throw TapePath.Refusal("\(u.source.path) is outside the folders this Mac archives from (Settings › Archive only from)")
+                for src in u.sources where !TapePath.isAllowed(source: src, roots: allowedSourceRoots) {
+                    throw TapePath.Refusal("\(src.path) is outside the folders this Mac archives from (Settings › Archive only from)")
                 }
+                // A merged item's folders are compared again, file by file, before the drive is touched.
+                try TapeMerge.checkBeforeWriting(u, options: options)
                 return false
             } catch {
                 refused.append((u.name, "\(error)"))
@@ -234,14 +260,14 @@ public final class TapeSession {
             let engine = CopyEngine(journal: jobs)
             engine.hooks = hooks
             self.engine = engine
-            var spec = CopyJobSpec(source: u.source, destinations: [dest], options: writeOnly)
+            var spec = CopyJobSpec(source: u.source, destinations: [dest], options: TapeMerge.options(writeOnly, for: u), mergedSources: u.merged)
             do {
                 let r = try engine.run(spec) { onEvent(.unit(u.name, $0)) }
                 if let why = r.destinations.first?.failures.first, r.destinations.first?.state != .copied {
                     onEvent(.status("\(u.name): written with errors (\(why.description)); read-back decides"))
                 }
                 if let f = watch.failure { stop(f); result.failedUnits.append((u.name, result.stopped!)); continue }
-                spec.options = opts
+                spec.options = TapeMerge.options(opts, for: u)
                 written.append((u, spec, dest))
             } catch {
                 // The engine reports a failed check as a failed read of the source: the check's own
