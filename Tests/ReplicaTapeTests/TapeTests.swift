@@ -508,6 +508,35 @@ final class TapeSessionTests: XCTestCase {
         XCTAssertEqual(bad.catalogMismatches, ["SecondProjet/MASTER/reel0.mov"])
         XCTAssertFalse(bad.isVerified)
 
+        // A folder restore reads all the folder holds: the catalogue must cover it both ways (Fable's
+        // review, 2026-12-08). A file on the tape the catalogue does not list is restored, not verified.
+        let extra = onTape.appendingPathComponent("ProjetExemple/MASTER/extra.mov")
+        try Data(repeating: 7, count: 1000).write(to: extra)
+        let unlisted = try TapeRestore.restore(paths: ["ProjetExemple"], tape: "ARCLTO8_117", drive: "0", driver: driver, catalog: cat,
+                                               destination: root.appendingPathComponent("RESTORE3"))
+        XCTAssertEqual(unlisted.notInCatalogue, ["ProjetExemple/MASTER/extra.mov"])
+        XCTAssertEqual(unlisted.notRestored, [])
+        XCTAssertFalse(unlisted.isVerified)
+        try FileManager.default.removeItem(at: extra)
+        // A file the catalogue lists that does not come back.
+        let gone = onTape.appendingPathComponent("ProjetExemple/MASTER/reel1.mov")
+        let kept = try Data(contentsOf: gone)
+        try FileManager.default.removeItem(at: gone)
+        let missing = try TapeRestore.restore(paths: ["ProjetExemple/"], tape: "ARCLTO8_117", drive: "0", driver: driver, catalog: cat,
+                                              destination: root.appendingPathComponent("RESTORE4"))
+        XCTAssertEqual(missing.notRestored, ["ProjetExemple/MASTER/reel1.mov"])
+        XCTAssertFalse(missing.isVerified)
+        try kept.write(to: gone)
+        // The folder whole, as catalogued: verified (its ascmhl/ on the tape is neither expected nor a surprise).
+        let whole = try TapeRestore.restore(paths: ["ProjetExemple"], tape: "ARCLTO8_117", drive: "0", driver: driver, catalog: cat,
+                                            destination: root.appendingPathComponent("RESTORE5"))
+        XCTAssertTrue(whole.isVerified, "\(whole.notInCatalogue) \(whole.notRestored) \(whole.catalogMismatches)")
+        XCTAssertEqual(whole.withoutHash, 0)
+        // Nothing found under what was asked: never verified.
+        let none = try TapeRestore.restore(paths: ["NotOnThisTape"], tape: "ARCLTO8_117", drive: "0", driver: driver, catalog: cat,
+                                           destination: root.appendingPathComponent("RESTORE6"))
+        XCTAssertFalse(none.isVerified)
+
         // Export for other tools.
         let n = try CatalogExport.exportAll(catalog: cat, to: root.appendingPathComponent("Export"))
         XCTAssertEqual(n, 1, "the refused tape never entered the catalogue")

@@ -420,7 +420,24 @@ public enum TapeRestore {
         /// The restore's mount could not be unmounted: it is still there, this AlphaReplica's (Unmount
         /// on the drive's card). The tape is not ejected then.
         public var stillMounted: URL?
-        public var isVerified: Bool { copy.isSealed && catalogMismatches.isEmpty }
+        /// Restored, but the catalogue does not list them (an item never catalogued: a stopped
+        /// session, a read-back that failed): copied and checked against the tape only.
+        public var notInCatalogue: [String] = []
+        /// The catalogue lists them under what was asked, but they were not restored (not on the
+        /// tape any more, or not readable).
+        public var notRestored: [String] = []
+        /// Restored and listed, but the catalogue has no hash for them (some Canister tapes):
+        /// checked against the tape only.
+        public var withoutHash = 0
+        /// Paths were asked and nothing under them was found on the tape.
+        public var nothingFound = false
+        /// Verified: every file asked for came back, each one the catalogue knows with its hash, and
+        /// nothing restored that the catalogue does not know (Fable's review, 2026-12-08: a folder
+        /// restore reads everything in the folder, the catalogue must cover all of it).
+        public var isVerified: Bool {
+            copy.isSealed && !nothingFound && catalogMismatches.isEmpty && notInCatalogue.isEmpty && notRestored.isEmpty
+        }
+        public init(copy: CopyResult, catalogMismatches: [String]) { self.copy = copy; self.catalogMismatches = catalogMismatches }
     }
 
     /// A restore that failed and whose mount could not be unmounted either: both are said, and the
@@ -511,13 +528,30 @@ public enum TapeRestore {
         // Files read from a mount point the tape has left would come from a folder on the Mac's disk.
         do { try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false) }
         catch { throw TapeError("The restore stopped and nothing it copied is verified: \(error)") }
-        var mismatches: [String] = []
+        var mismatches: [String] = [], unlisted: [String] = [], withoutHash = 0
         for (path, h) in r.sourceHashes {
-            guard let row = byPath[TapeCatalog.key(path)] else { continue }
-            if let want = row.xxh128, let got = h[.xxh128], want != got { mismatches.append(path) }
-            else if row.xxh128 == nil, let want = row.xxh64, let got = h[.xxh64], want.lowercased() != got.lowercased() { mismatches.append(path) }
+            guard let row = byPath[TapeCatalog.key(path)] else {
+                if !CanisterImport.noise.contains((path as NSString).lastPathComponent) { unlisted.append(path) }
+                continue
+            }
+            if let want = row.xxh128, let got = h[.xxh128] { if want != got { mismatches.append(path) } }
+            else if let want = row.xxh64, let got = h[.xxh64] { if want.lowercased() != got.lowercased() { mismatches.append(path) } }
+            else { withoutHash += 1 }
         }
-        return Result(copy: r, catalogMismatches: mismatches.sorted())
+        // What the catalogue lists under what was asked and did not come back (files every copy
+        // leaves out — ascmhl/, .DS_Store, ._* — are not expected).
+        let ignore = MHLIgnore(MHLIgnore.defaultPatterns + MHLIgnore.volumeNoise)
+        let wanted = paths.map { TapeCatalog.key($0.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) }.filter { !$0.isEmpty }
+        let restored = Set(r.sourceHashes.keys.map(TapeCatalog.key))
+        let missing = expected.map { TapeCatalog.key($0.path) }.filter { p in
+            wanted.contains { p == $0 || p.hasPrefix($0 + "/") } && !restored.contains(p) && !ignore.isIgnored(relativePath: p, isDirectory: false)
+        }
+        var result = Result(copy: r, catalogMismatches: mismatches.sorted())
+        result.notInCatalogue = unlisted.sorted()
+        result.notRestored = missing.sorted()
+        result.withoutHash = withoutHash
+        result.nothingFound = !wanted.isEmpty && r.fileCount == 0
+        return result
     }
 }
 

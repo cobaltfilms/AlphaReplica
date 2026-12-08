@@ -46,19 +46,24 @@ final class TapeModel: ObservableObject {
     /// The catalogue rows the last search found (at most `searchLimit`).
     @Published var results: [TapeCatalog.FileRow] = []
     @Published var searchHits = TapeSearch.Hits()
-    /// The search found more rows than it reads: type more to narrow it.
-    @Published var searchTruncated = false
+    /// Tapes with more matching files than the search reads: only their first are shown.
+    @Published var searchCut: [String] = []
+    /// A search is under way (as the operator types).
+    @Published var searching = false
+    /// Bumped when a tape is opened, so Find & restore comes to the front.
+    @Published var restoreTabRequest = 0
     /// What is ticked, on any number of tapes.
     @Published var restoreSelection = RestoreSelection()
     /// The size and file count of each ticked item (and of folders a search found).
-    @Published var itemTotals: [RestoreSelection.Item: (bytes: UInt64, files: Int)] = [:]
+    @Published var itemTotals: [RestoreSelection.Item: TotalPair] = [:]
     /// The tape opened in Find & restore (nil: the list of tapes), and the folder shown.
     @Published var browseTape: String?
     @Published var browsePath = ""
     /// Each tape opened, its folders (dropped when the catalogue says the tape changed).
     @Published var trees: [String: TapeTree] = [:]
     private var searchGeneration = 0
-    static let searchLimit = 20_000
+    nonisolated static let searchLimit = 20_000
+    nonisolated static let perTapeLimit = 5_000
     /// The items to archive. An item of a composition leaving the list (removed by hand, or the list
     /// replaced) may make that composition's report due.
     @Published var units: [TapeSession.Unit] = [] {
@@ -274,8 +279,10 @@ final class TapeModel: ObservableObject {
             let now = tapes.first { $0.name == name }
             if now?.fileCount != tree.folder("")?.files || now?.used != tree.folder("")?.bytes { trees[name] = nil }
         }
-        if let t = browseTape, tapes.contains(where: { $0.name == t }) { loadTree(t) }
-        itemTotals = [:]
+        // A tape gone from the catalogue (erased under another name, another catalogue): closed, unticked.
+        let names = Set(tapes.map(\.name))
+        if let t = browseTape { if names.contains(t) { loadTree(t) } else { closeTape() } }
+        for t in restoreSelection.tapes where !names.contains(t) { restoreSelection.removeAll(onTape: t) }
         for i in restoreSelection.items { itemTotals[i] = totals(of: i) }
         erasedNames = ((try? catalog?.erasedTapes()) ?? []).map(\.name)
     }
@@ -283,31 +290,56 @@ final class TapeModel: ObservableObject {
     /// Searches at once (the self-test, Return in the field). Within the open tape, else every tape.
     func search() {
         searchGeneration += 1
-        let rows = (try? catalog?.search(query, tape: browseTape, limit: Self.searchLimit)) ?? []
-        showSearch(rows, query: query)
+        guard let c = catalog else { return }
+        let found = Self.runSearch(c, query: query, tape: browseTape, tapes: tapes.map(\.name))
+        showSearch(found, query: query)
     }
 
     /// Searches in the background (as the operator types); an older search never replaces a newer one.
     func searchSoon() {
         searchGeneration += 1
-        let gen = searchGeneration, q = query, tape = browseTape, limit = Self.searchLimit
-        guard let c = catalog, !q.trimmingCharacters(in: .whitespaces).isEmpty else { showSearch([], query: q); return }
+        let gen = searchGeneration, q = query, tape = browseTape, names = tapes.map(\.name)
+        guard let c = catalog, !q.trimmingCharacters(in: .whitespaces).isEmpty else { searching = false; showSearch(.init(), query: q); return }
+        searching = true
         Task.detached(priority: .userInitiated) {
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard await MainActor.run(body: { gen == self.searchGeneration }) else { return }
-            let rows = (try? c.search(q, tape: tape, limit: limit)) ?? []
-            await MainActor.run { if gen == self.searchGeneration { self.showSearch(rows, query: q) } }
+            let found = Self.runSearch(c, query: q, tape: tape, tapes: names)
+            await MainActor.run { if gen == self.searchGeneration { self.searching = false; self.showSearch(found, query: q) } }
         }
     }
 
-    private func showSearch(_ rows: [TapeCatalog.FileRow], query q: String) {
-        results = rows
-        searchTruncated = rows.count >= Self.searchLimit
-        searchHits = TapeSearch.group(rows, query: q)
-        for h in searchHits.folders.prefix(300) {
-            let item = RestoreSelection.Item(tape: h.tape, path: h.path, isFolder: true)
-            if itemTotals[item] == nil { itemTotals[item] = totals(of: item) }
+    struct Found: Sendable {
+        var rows: [TapeCatalog.FileRow] = []
+        var hits = TapeSearch.Hits()
+        /// Tapes with more matching files than read: only their first are grouped.
+        var cut: [String] = []
+        var totals: [RestoreSelection.Item: TotalPair] = [:]
+    }
+    typealias TotalPair = (bytes: UInt64, files: Int)
+
+    /// Tape by tape (Fable's review, 2026-12-08: one limit over all tapes hid every tape after a big
+    /// one), grouped into folders, with each folder's size: off the main thread when it can be.
+    nonisolated static func runSearch(_ c: TapeCatalog, query q: String, tape: String?, tapes: [String]) -> Found {
+        var f = Found()
+        for t in tape.map({ [$0] }) ?? tapes {
+            let limit = tape == nil ? perTapeLimit : searchLimit
+            let rows = (try? c.search(q, tape: t, limit: limit)) ?? []
+            if rows.count >= limit { f.cut.append(t) }
+            f.rows += rows
         }
+        f.hits = TapeSearch.group(f.rows, query: q)
+        for h in f.hits.folders.prefix(500) {
+            f.totals[.init(tape: h.tape, path: h.path, isFolder: true)] = (try? c.totals(onTape: h.tape, under: h.path)) ?? (0, 0)
+        }
+        return f
+    }
+
+    private func showSearch(_ found: Found, query q: String) {
+        results = found.rows
+        searchCut = found.cut
+        searchHits = found.hits
+        for (k, v) in found.totals { itemTotals[k] = v }
     }
 
     /// Tapes whose name holds the search (a tape named in the field, "ARCLTO8_115/" too).
@@ -321,26 +353,33 @@ final class TapeModel: ObservableObject {
     func openTape(_ tape: String, at path: String = "") {
         browseTape = tape
         browsePath = TapeTree.clean(path)
-        if !query.isEmpty { query = ""; showSearch([], query: "") }
+        restoreTabRequest += 1
+        if !query.isEmpty { query = ""; showSearch(.init(), query: "") }
         loadTree(tape)
     }
 
     private func loadTree(_ tape: String) {
         guard trees[tape] == nil, let c = catalog else { return }
         Task.detached(priority: .userInitiated) {
-            let rows = (try? c.files(onTape: tape)) ?? []
-            let tree = TapeTree(tape: tape, rows: rows)
-            await MainActor.run { self.trees[tape] = tree }
+            do {
+                let tree = TapeTree(tape: tape, rows: try c.files(onTape: tape))
+                await MainActor.run { self.trees[tape] = tree }
+            } catch {
+                await MainActor.run {
+                    self.say("\(tape): its folders cannot be read from the catalogue (\(error)).", .error)
+                    if self.browseTape == tape { self.closeTape() }
+                }
+            }
         }
     }
 
-    func closeTape() { browseTape = nil; browsePath = ""; if !query.isEmpty { query = ""; showSearch([], query: "") } }
+    func closeTape() { browseTape = nil; browsePath = ""; if !query.isEmpty { query = ""; showSearch(.init(), query: "") } }
 
     /// The size and file count of an item: from the tape's folders when opened, else the catalogue.
-    func totals(of item: RestoreSelection.Item) -> (bytes: UInt64, files: Int) {
+    func totals(of item: RestoreSelection.Item) -> TotalPair {
         if let t = trees[item.tape] {
             if item.isFolder, let f = t.folder(item.path) { return (f.bytes, f.files) }
-            if !item.isFolder, let f = t.files(in: (item.path as NSString).deletingLastPathComponent).first(where: { $0.path == item.path }) { return (f.size, 1) }
+            if !item.isFolder, let f = t.file(item.path) { return (f.size, 1) }
         }
         return (try? catalog?.totals(onTape: item.tape, under: item.path)) ?? (0, 0)
     }
@@ -1552,7 +1591,16 @@ final class TapeModel: ObservableObject {
             }
             switch job.kind {
             case .restore:
-                if let d = holding(job.tapes[0]) { job.drives = [d]; runRestore(job) }
+                // Restores into one folder run one after the other, never at once (Fable's review,
+                // 2026-12-08: two at once into one folder fail on a shared folder, and their ascmhl/
+                // generations overwrite each other).
+                let into = job.destination?.standardizedFileURL.path
+                let sameFolderBusy = jobs.contains { $0 !== job && $0.kind == .restore && $0.phase == .restoring
+                                                     && $0.destination?.standardizedFileURL.path == into }
+                if let d = holding(job.tapes[0]) {
+                    if sameFolderBusy { job.phase = .waiting("\(job.tapes[0]) is in drive \(d): waits for the restore into the same folder") }
+                    else { job.drives = [d]; runRestore(job) }
+                }
             case .write:
                 if !job.isNew[0], let d = holding(job.tapes[0]) { job.drives = [d] }
                 if ready(job.drives[0], 0) { run(job) }
@@ -1681,15 +1729,25 @@ final class TapeModel: ObservableObject {
         switch r {
         case .success(let res):
             ejected = res.ejected
+            let unchecked = res.withoutHash > 0 ? " (\(res.withoutHash) without a hash in the catalogue: checked against the tape only)" : ""
             if res.isVerified {
                 job.phase = .sealed(Date())
-                job.summary = "\(res.copy.fileCount) files restored to \(job.destination?.path ?? "") and verified against the catalogue"
-                say("Restored \(res.copy.fileCount) files from \(tape) to \(job.destination?.path ?? ""), verified against the catalogue")
+                job.summary = "\(res.copy.fileCount) files restored to \(job.destination?.path ?? "") and verified against the catalogue\(unchecked)"
+                say("Restored \(res.copy.fileCount) files from \(tape) to \(job.destination?.path ?? ""), verified against the catalogue\(unchecked)")
             } else {
-                job.phase = .failed("Not verified")
-                say("Restore from \(tape) is NOT verified; \(tape) stays in drive \(d)", .error)
+                let why = !res.catalogMismatches.isEmpty ? "\(res.catalogMismatches.count) file\(res.catalogMismatches.count == 1 ? "" : "s") differ from what was archived"
+                    : !res.notRestored.isEmpty ? "\(res.notRestored.count) file\(res.notRestored.count == 1 ? "" : "s") the catalogue lists did not come back"
+                    : !res.notInCatalogue.isEmpty ? "\(res.notInCatalogue.count) file\(res.notInCatalogue.count == 1 ? " is" : "s are") on the tape but not in the catalogue"
+                    : res.nothingFound ? "nothing of what was asked is on the tape" : "the copy is not sealed"
+                job.phase = .failed("Not verified: \(why)")
+                say("Restore from \(tape) is NOT verified (\(why)); \(tape) stays in drive \(d)", .error)
                 for m in res.catalogMismatches.prefix(10) { say("✗ \(m) differs from what was archived", .error) }
+                for m in res.notRestored.prefix(10) { say("✗ \(m) is in the catalogue but was not restored", .error) }
+                for m in res.notInCatalogue.prefix(10) {
+                    say("! \(m) was restored and checked against the tape, but the catalogue does not list it (an item never sealed?)", .warning)
+                }
             }
+            for w in res.copy.warnings.prefix(20) { say(w, .warning) }
             for w in res.warnings { say(w, .warning) }
         case .failure(let e):
             job.phase = .failed("\(e)")

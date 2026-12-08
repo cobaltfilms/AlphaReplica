@@ -712,6 +712,22 @@ enum SelfTest {
                    && lib.slot("1") == .ejected("ARCLTO8_007") && t.driveStates["1"]?.holds == .ejected("ARCLTO8_007") && t.driveStates["1"]?.mount == nil
                    && !t.log.contains { $0.text.contains("runs another job") },
                    "a restore from a tape mounted to browse takes the mount over, restores, ejects") && ok
+
+        // Two tapes, one in each drive, restored into one folder: one after the other, never at once
+        // (Fable's review, 2026-12-08: their ascmhl/ generations would overwrite each other).
+        t.query = "MASTER"
+        t.search()
+        t.restoreSelection.set(t.results.filter { ($0.tape == "ARCLTO8_001" && $0.path.hasSuffix("reel0.mov")) || ($0.tape == "ARCLTO8_007" && $0.path.hasSuffix("clip1.mov")) }
+                                        .map { .init(tape: $0.tape, path: $0.path, isFolder: false) })
+        let pair = t.restoreSelection.tapes
+        let back4 = tmp.appendingPathComponent("RESTORED4")
+        t.restoreSelected(to: back4)
+        let restores = t.jobs.filter { $0.kind == .restore && $0.destination == back4 }
+        let oneAtATime = restores.filter { $0.phase == .restoring }.count == 1
+        wait(m, seconds: 60) { restores.allSatisfy { !$0.phase.isActive } }
+        ok = check(pair == ["ARCLTO8_001", "ARCLTO8_007"] && restores.count == 2 && oneAtATime
+                   && restores.allSatisfy { if case .sealed = $0.phase { return true }; return false },
+                   "two tapes restored into one folder run one after the other, each verified") && ok
         return ok
     }
 

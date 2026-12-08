@@ -810,9 +810,11 @@ public final class TapeCatalog {
     public func totals(onTape tape: String, under prefix: String) throws -> (bytes: UInt64, files: Int) {
         let p = Self.key(prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         var out: (UInt64, Int) = (0, 0)
+        // A range on (tape, path) — '0' follows '/' — reads only the folder's rows, and compares as
+        // the tree and the copy engine do (case counts), unlike LIKE.
         let sql = p.isEmpty ? "SELECT COALESCE(SUM(size),0), COUNT(*) FROM files WHERE tape=?"
-                            : "SELECT COALESCE(SUM(size),0), COUNT(*) FROM files WHERE tape=? AND (path=? OR path LIKE ? ESCAPE '\\')"
-        try query(sql, p.isEmpty ? [.text(tape)] : [.text(tape), .text(p), .text(Self.escapeLike(p) + "/%")]) { st in
+                            : "SELECT COALESCE(SUM(size),0), COUNT(*) FROM files WHERE tape=? AND (path=? OR (path>=? AND path<?))"
+        try query(sql, p.isEmpty ? [.text(tape)] : [.text(tape), .text(p), .text(p + "/"), .text(p + "0")]) { st in
             out = (UInt64(sqlite3_column_int64(st, 0)), Int(sqlite3_column_int64(st, 1)))
         }
         return out

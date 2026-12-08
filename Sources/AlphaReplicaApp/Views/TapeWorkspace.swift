@@ -55,7 +55,7 @@ struct ArchivePane: View {
         }
         .background(Theme.b2)
         // A tape opened from the catalogue on the right shows here.
-        .onChange(of: tape.browseTape) { _, t in if t != nil { tab = 1 } }
+        .onChange(of: tape.restoreTabRequest) { _, _ in tab = 1 }
     }
 
     var toArchive: some View {
@@ -349,11 +349,14 @@ struct FindAndRestore: View {
             SectionLabel(title: "Files", note: "\(hits.files.count)")
             ForEach(hits.files, id: \.self) { f in RestoreFileRow(row: f, showTape: tape.browseTape == nil) }
         }
-        if tape.searchTruncated {
-            Text("More than \(TapeModel.searchLimit.formatted()) files match: type more to narrow the search.")
-                .font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12)
+        if !tape.searchCut.isEmpty {
+            Text("So many files match on \(tape.searchCut.joined(separator: ", ")) that only the first \((tape.browseTape == nil ? TapeModel.perTapeLimit : TapeModel.searchLimit).formatted()) of \(tape.searchCut.count == 1 ? "it" : "each") are shown. Open the tape, or search a longer name.")
+                .font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
         }
-        if tapes.isEmpty && hits.folders.isEmpty && hits.files.isEmpty {
+        if tape.searching && hits.folders.isEmpty && hits.files.isEmpty {
+            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Searching…") }
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+        } else if tapes.isEmpty && hits.folders.isEmpty && hits.files.isEmpty {
             Text(tape.browseTape.map { "Nothing on \($0) matches." } ?? "Nothing in the catalogue matches.")
                 .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
         }
@@ -520,7 +523,7 @@ struct RestoreFooter: View {
             Button("Restore…") {
                 let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
                 p.prompt = "Restore here"
-                p.message = "The folders are restored as they are on the tape, under the folder chosen."
+                p.message = "Each folder is restored with the folders above it on the tape (FILM_A/RUSHES), under the folder chosen."
                 if p.runModal() == .OK, let u = p.url { tape.restoreSelected(to: u) }
             }
             .buttonStyle(ConsoleButtonStyle(primary: !sel.isEmpty, small: true)).disabled(sel.isEmpty)

@@ -79,8 +79,8 @@ final class TapeBrowseTests: XCTestCase {
         // A query with a slash matches along the path.
         let p = TapeSearch.group(found, query: "film_a/rushes/day0")
         XCTAssertEqual(p.folders.map(\.path), ["FILM_A/RUSHES/DAY01", "FILM_A/RUSHES/DAY02"])
-        // Accents and case are not told apart.
-        let e = TapeSearch.group([row("Scène/a.mov")], query: "scene")
+        // Case is not told apart (accents are, as in the catalogue's search).
+        let e = TapeSearch.group([row("Scène/a.mov")], query: "SCÈNE")
         XCTAssertEqual(e.folders.map(\.path), ["Scène"])
         XCTAssertEqual(TapeSearch.group(found, query: "  "), TapeSearch.Hits())
     }

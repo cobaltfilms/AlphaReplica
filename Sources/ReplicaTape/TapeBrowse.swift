@@ -44,7 +44,12 @@ public struct TapeTree: Sendable {
             r.path = parts.joined(separator: "/")
             childFiles[parent, default: []].append(r)
         }
+        // Sorted once (Finder order), not at every look.
+        for (k, v) in childFolders { childFolders[k] = v.sorted { Self.name($0).localizedStandardCompare(Self.name($1)) == .orderedAscending } }
+        for (k, v) in childFiles { childFiles[k] = v.sorted { Self.name($0.path).localizedStandardCompare(Self.name($1.path)) == .orderedAscending } }
     }
+
+    static func name(_ path: String) -> String { (path as NSString).lastPathComponent }
 
     public static func clean(_ path: String) -> String {
         path.split(separator: "/", omittingEmptySubsequences: true).joined(separator: "/")
@@ -56,13 +61,15 @@ public struct TapeTree: Sendable {
     /// The folders directly inside `path`, in Finder order.
     public func folders(in path: String) -> [Folder] {
         (childFolders[Self.clean(path)] ?? []).compactMap { folders[$0] }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// The files directly inside `path`, in Finder order.
-    public func files(in path: String) -> [TapeCatalog.FileRow] {
-        (childFiles[Self.clean(path)] ?? [])
-            .sorted { ($0.path as NSString).lastPathComponent.localizedStandardCompare(($1.path as NSString).lastPathComponent) == .orderedAscending }
+    public func files(in path: String) -> [TapeCatalog.FileRow] { childFiles[Self.clean(path)] ?? [] }
+
+    /// The file at `path` (nil: not a file the tape holds).
+    public func file(_ path: String) -> TapeCatalog.FileRow? {
+        let p = Self.clean(path)
+        return childFiles[(p as NSString).deletingLastPathComponent]?.first { $0.path == p }
     }
 
     /// Every file at any depth under `path` ("" : the whole tape).
@@ -125,7 +132,7 @@ public struct RestoreSelection: Equatable, Sendable {
         }
     }
 
-    public mutating func set(_ new: [Item]) { items = []; for i in new where state(tape: i.tape, path: i.path, isFolder: i.isFolder) == .off { toggle(tape: i.tape, path: i.path, isFolder: i.isFolder) } }
+    public mutating func set(_ new: [Item]) { items = []; for i in new where [.off, .partial].contains(state(tape: i.tape, path: i.path, isFolder: i.isFolder)) { toggle(tape: i.tape, path: i.path, isFolder: i.isFolder) } }
     public mutating func removeAll() { items = [] }
     public mutating func removeAll(onTape tape: String) { items = items.filter { $0.tape != tape } }
 
@@ -143,8 +150,7 @@ public struct RestoreSelection: Equatable, Sendable {
                 files += tree.allFiles(under: i.path)
             } else {
                 paths.append(i.path)
-                let parent = (i.path as NSString).deletingLastPathComponent
-                if let f = tree.files(in: parent).first(where: { $0.path == i.path }) { files.append(f) }
+                if let f = tree.file(i.path) { files.append(f) }
             }
         }
         return (paths, files)
@@ -174,7 +180,8 @@ public enum TapeSearch {
         guard !q.isEmpty else { return hits }
         let needle = TapeTree.clean(q)
         var seen = Set<FolderHit>()
-        func matches(_ s: String) -> Bool { s.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        // Case is not told apart; accents are (as the catalogue's search: SQLite folds ASCII case only).
+        func matches(_ s: String) -> Bool { s.range(of: needle, options: .caseInsensitive) != nil }
         for r in rows {
             let parts = r.path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             var folder: String?
