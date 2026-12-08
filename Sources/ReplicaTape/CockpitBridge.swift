@@ -43,6 +43,11 @@ public struct CockpitBridge: Sendable {
         public var tapes: [TapeUnits]
         public var failed: [String]
         public init(tapes: [TapeUnits], failed: [String]) { self.tapes = tapes; self.failed = failed }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            tapes = try c.decodeIfPresent([TapeUnits].self, forKey: .tapes) ?? []
+            failed = try c.decodeIfPresent([String].self, forKey: .failed) ?? []
+        }
 
         /// One finished job of a composition, as the report needs it. Items are named by their id
         /// (`CompositionLedger.Item.id`: unique in the composition), not by their name.
@@ -56,6 +61,13 @@ public struct CockpitBridge: Sendable {
             public var duplicate: Bool
             public init(tapes: [String], sealed: [[String]], items: [String], duplicate: Bool) {
                 self.tapes = tapes; self.sealed = sealed; self.items = items; self.duplicate = duplicate
+            }
+            public init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                tapes = try c.decodeIfPresent([String].self, forKey: .tapes) ?? []
+                sealed = try c.decodeIfPresent([[String]].self, forKey: .sealed) ?? []
+                items = try c.decodeIfPresent([String].self, forKey: .items) ?? []
+                duplicate = try c.decodeIfPresent(Bool.self, forKey: .duplicate) ?? false
             }
             /// The items this job archived.
             public var archived: Set<String> {
@@ -151,10 +163,20 @@ public struct CockpitBridge: Sendable {
         try Self.check(resp, data)
     }
 
+    /// The planner answered something other than 2xx.
+    public struct Refusal: Error, CustomStringConvertible, Equatable {
+        public var code: Int
+        public var message: String
+        public init(code: Int, message: String) { self.code = code; self.message = message }
+        public var description: String { "Cockpit answered \(code): \(message)" }
+        /// A refusal sending again will not change: a 4xx other than 408 (timeout) and 429 (too many requests).
+        public var isPermanent: Bool { (400..<500).contains(code) && code != 408 && code != 429 }
+    }
+
     static func check(_ resp: URLResponse, _ data: Data) throws {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(code) else {
-            throw TapeError("Cockpit answered \(code): \(String(decoding: data.prefix(200), as: UTF8.self))")
+            throw Refusal(code: code, message: String(decoding: data.prefix(200), as: UTF8.self))
         }
     }
 }

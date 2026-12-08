@@ -112,7 +112,9 @@ final class TapeModel: ObservableObject {
             openCatalogue()
         }
         if let p = ledger.problem { say(p, .warning) }
-        if !ledger.pending.isEmpty { sendPendingReports() }
+        ledger.onProblem = { [weak self] why in DispatchQueue.main.async { self?.say(why, .error) } }
+        for p in ledger.refused { say("Composition \(p.id): refused by the planner: \(p.refused ?? ""). Not sent again.", .error) }
+        if !ledger.toSend.isEmpty { sendPendingReports() }
     }
 
     /// Opens the catalogue away from the main thread (a catalogue of an earlier version gets its new
@@ -825,6 +827,10 @@ final class TapeModel: ObservableObject {
             return
         }
         ledger.begin(c, items: planned.map { .init(id: Self.unitKey($0), name: $0.name) })
+        if ledger.track(c.id)?.reported == true {
+            let refusal = ledger.refused.first { $0.id == c.id }?.refused
+            say("Composition “\(c.name)” was reported to Cockpit already\(refusal.map { " (refused by the planner: \($0))" } ?? ""): what is written now is not reported again.", .warning)
+        }
         // Items an earlier session of this composition archived are not written again.
         let archived = ledger.track(c.id)?.archived ?? []
         let done = planned.filter { archived.contains(Self.unitKey($0)) }
@@ -1486,8 +1492,10 @@ final class TapeModel: ObservableObject {
                     ledger.sent(p.id)
                     say("Cockpit told: composition \(p.id) archived (\(p.report.tapes.map(\.tape).joined(separator: ", "))\(p.report.failed.isEmpty ? "" : "; \(p.report.failed.count) not archived"))\(p.attempts > 0 ? " after \(p.attempts + 1) tries" : "")")
                 } catch {
-                    ledger.failed(p.id, "\(error)")
-                    if p.attempts == 0 { say("Could not report composition \(p.id) to Cockpit (\(error)): it is sent again until Cockpit takes it.", .warning) }
+                    // A refusal for good (a 4xx other than 408/429) is kept and shown, not sent again.
+                    let permanent = (error as? CockpitBridge.Refusal)?.isPermanent == true
+                    ledger.failed(p.id, permanent ? (error as! CockpitBridge.Refusal).message : "\(error)", permanent: permanent)
+                    if !permanent && p.attempts == 0 { say("Could not report composition \(p.id) to Cockpit (\(error)): it is sent again until Cockpit takes it.", .warning) }
                 }
                 sending.remove(p.id)
                 ensureReportTimer()
@@ -1497,7 +1505,7 @@ final class TapeModel: ObservableObject {
     }
 
     private func ensureReportTimer() {
-        if ledger.pending.isEmpty { reportTimer?.invalidate(); reportTimer = nil; return }
+        if ledger.toSend.isEmpty { reportTimer?.invalidate(); reportTimer = nil; return }
         guard reportTimer == nil else { return }
         reportTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sendPendingReports() }

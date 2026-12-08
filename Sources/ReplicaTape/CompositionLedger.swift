@@ -9,7 +9,13 @@ import Foundation
 /// the list replaced) — an item that failed and is still listed may be tried again, and version 1
 /// takes one report per composition (`POST …/archived` closes it). A report goes to `pending`
 /// first and leaves it only once the planner answered 2xx; until then it is sent again, also after
-/// a restart (`due`, with a growing pause between tries).
+/// a restart (`due`, with a growing pause between tries) — unless the planner refused it for good
+/// (a 4xx other than 408 or 429): it is then kept, marked `refused` with the planner's message,
+/// and not sent again. A composition reported (accepted or not) is never reported a second time.
+///
+/// The file decodes with defaults for keys it lacks (a record written by another version); a
+/// record that cannot be read is left out and the file copied aside first; a file that cannot be
+/// parsed at all is set aside whole. A save that fails is said when it happens (`onProblem`).
 public final class CompositionLedger {
     /// An item of a composition: `id` tells it apart (where it is read from and where it lands on
     /// the tape), `name` is what the report carries.
@@ -27,6 +33,16 @@ public final class CompositionLedger {
         /// The ids some finished job archived.
         public var archived: Set<String> { outcomes.reduce(into: Set<String>()) { $0.formUnion($1.archived) } }
         public var ids: Set<String> { Set(items.map(\.id)) }
+        public init(composition: CockpitBridge.Composition, items: [Item], outcomes: [CockpitBridge.Archived.JobOutcome] = [], reported: Bool = false) {
+            self.composition = composition; self.items = items; self.outcomes = outcomes; self.reported = reported
+        }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            composition = try c.decode(CockpitBridge.Composition.self, forKey: .composition)
+            items = try c.decodeIfPresent([Item].self, forKey: .items) ?? []
+            outcomes = try c.decodeIfPresent([CockpitBridge.Archived.JobOutcome].self, forKey: .outcomes) ?? []
+            reported = try c.decodeIfPresent(Bool.self, forKey: .reported) ?? false
+        }
     }
 
     /// A report the planner has not accepted yet.
@@ -36,26 +52,71 @@ public final class CompositionLedger {
         public var attempts = 0
         public var lastError: String?
         public var nextTry: Date
+        /// The planner refused it for good (its message): kept, shown, not sent again.
+        public var refused: String?
+        public init(id: String, report: CockpitBridge.Archived, attempts: Int = 0, lastError: String? = nil, nextTry: Date, refused: String? = nil) {
+            self.id = id; self.report = report; self.attempts = attempts; self.lastError = lastError; self.nextTry = nextTry; self.refused = refused
+        }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            report = try c.decode(CockpitBridge.Archived.self, forKey: .report)
+            attempts = try c.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
+            lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+            nextTry = try c.decodeIfPresent(Date.self, forKey: .nextTry) ?? Date(timeIntervalSince1970: 0)
+            refused = try c.decodeIfPresent(String.self, forKey: .refused)
+        }
+    }
+
+    /// One record of the file, read on its own: a record that cannot be read is left out, not the file.
+    struct Lossy<T: Decodable>: Decodable {
+        var value: T?
+        init(from decoder: Decoder) throws { value = try? T(from: decoder) }
     }
 
     struct State: Codable {
         var tracks: [String: Track] = [:]
         var pending: [Pending] = []
+        init() {}
+        enum CodingKeys: String, CodingKey { case tracks, pending }
+        /// Records left out because they could not be read.
+        var dropped = 0
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let t = try c.decodeIfPresent([String: Lossy<Track>].self, forKey: .tracks) ?? [:]
+            let p = try c.decodeIfPresent([Lossy<Pending>].self, forKey: .pending) ?? []
+            tracks = t.compactMapValues(\.value)
+            pending = p.compactMap(\.value)
+            dropped = (t.count - tracks.count) + (p.count - pending.count)
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(tracks, forKey: .tracks)
+            try c.encode(pending, forKey: .pending)
+        }
     }
 
     /// nil: kept in memory only (tests, snapshots).
     public let url: URL?
     private var state = State()
-    /// Why the file could not be read (it was set aside, never overwritten), once.
+    /// Why the file could not be read or saved (it was set aside, never overwritten), the last time.
     public private(set) var problem: String?
+    /// Told at once when the record cannot be saved (the app's log), and of a refusal for good.
+    public var onProblem: ((String) -> Void)?
 
     public init(url: URL?) {
         self.url = url
         guard let url, FileManager.default.fileExists(atPath: url.path) else { return }
+        let stamp = Int(Date().timeIntervalSince1970)
         do {
             state = try Self.decoder.decode(State.self, from: Data(contentsOf: url))
+            if state.dropped > 0 {
+                let copy = url.appendingPathExtension("partly-unreadable-\(stamp)")
+                try? FileManager.default.copyItem(at: url, to: copy)
+                problem = "\(state.dropped) record\(state.dropped == 1 ? "" : "s") of Cockpit compositions could not be read and \(state.dropped == 1 ? "was" : "were") left out; the file as it was is kept as \(copy.lastPathComponent)."
+            }
         } catch {
-            let aside = url.appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970))")
+            let aside = url.appendingPathExtension("unreadable-\(stamp)")
             try? FileManager.default.moveItem(at: url, to: aside)
             problem = "The record of Cockpit compositions could not be read (\(error)); it was set aside as \(aside.lastPathComponent) and a new one started."
         }
@@ -72,7 +133,9 @@ public final class CompositionLedger {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Self.encoder.encode(state).write(to: url, options: .atomic)
         } catch {
-            problem = "The record of Cockpit compositions could not be saved (\(error))."
+            let why = "The record of Cockpit compositions could not be saved (\(error)): what AlphaReplica keeps for Cockpit is lost if it quits now."
+            problem = why
+            onProblem?(why)
         }
     }
 
@@ -80,14 +143,15 @@ public final class CompositionLedger {
     public var tracks: [Track] { Array(state.tracks.values) }
 
     /// The operator plans composition `c` with these items. What earlier jobs of it archived is kept
-    /// (a composition used again after a restart, or after a failure), and it may be reported again
-    /// if it was not accepted.
+    /// (a composition used again after a restart, or after a failure). One already reported stays
+    /// reported (`Track.reported`): no second report.
     public func begin(_ c: CockpitBridge.Composition, items: [Item]) {
         var t = state.tracks[c.id] ?? Track(composition: c, items: items)
         t.composition = c
         // Items an earlier use knew keep their place; new ones are added.
         for i in items where !t.items.contains(where: { $0.id == i.id }) { t.items.append(i) }
-        if !pending.contains(where: { $0.id == c.id }) { t.reported = false }
+        // Reported once, for good: used again, it is not reported a second time (version 1 takes one
+        // report per composition), whether the planner accepted the report, has yet to, or refused it.
         state.tracks[c.id] = t
         save()
     }
@@ -114,8 +178,12 @@ public final class CompositionLedger {
     }
 
     public var pending: [Pending] { state.pending }
+    /// The reports refused for good by the planner (kept to be seen, not sent again).
+    public var refused: [Pending] { state.pending.filter { $0.refused != nil } }
+    /// The reports still to be sent (now or later).
+    public var toSend: [Pending] { state.pending.filter { $0.refused == nil } }
     /// The reports to send now.
-    public func due(now: Date = Date()) -> [Pending] { state.pending.filter { $0.nextTry <= now } }
+    public func due(now: Date = Date()) -> [Pending] { state.pending.filter { $0.refused == nil && $0.nextTry <= now } }
 
     /// The planner accepted the report (2xx).
     public func sent(_ id: String) {
@@ -124,12 +192,20 @@ public final class CompositionLedger {
     }
 
     /// Sending failed: tried again after a pause that doubles, from a minute up to `maxPause`.
+    /// `permanent` (the planner refused it: a 4xx other than 408 or 429): not sent again, kept as
+    /// refused with `why`, and said (`onProblem`).
     public static let maxPause: TimeInterval = 1800
-    public func failed(_ id: String, _ why: String, now: Date = Date()) {
+    public func failed(_ id: String, _ why: String, permanent: Bool = false, now: Date = Date()) {
         guard let i = state.pending.firstIndex(where: { $0.id == id }) else { return }
         state.pending[i].attempts += 1
         state.pending[i].lastError = why
-        state.pending[i].nextTry = now.addingTimeInterval(min(Self.maxPause, 60 * pow(2, Double(state.pending[i].attempts - 1))))
+        if permanent {
+            state.pending[i].refused = why
+            state.pending[i].nextTry = .distantFuture
+            onProblem?("Composition \(id): the report was refused by the planner: \(why). It is not sent again; it stays in \(url?.lastPathComponent ?? "the record").")
+        } else {
+            state.pending[i].nextTry = now.addingTimeInterval(min(Self.maxPause, 60 * pow(2, Double(state.pending[i].attempts - 1))))
+        }
         save()
     }
 }
