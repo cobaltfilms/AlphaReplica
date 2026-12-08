@@ -967,8 +967,9 @@ production tape without Paul.
      tries, the state, ms; a probe held back is written once per reason; kept under 1 MB).
      `replica tape probe --drive N | --all` (all: the drives IOKit lists, none opened to count
      them) prints the same, never mounts or loads, never sends to a drive somebody uses (it says
-     why); `--raw` (step 0 only) sends it to a drive AlphaReplica itself has mounted, to see « cannot
-     open » (`LTFSDriver.probeOwnMount`), and to no other. `replica tape load` tells « in the
+     why); `--raw` (step 0 only) sends it to a drive AlphaReplica itself has mounted read-only and
+     nothing else uses, under an exclusive claim, to see « cannot open » (`LTFSDriver.probeOwnMount`;
+     the second review, below), and to no other. `replica tape load` tells « in the
      drive's mouth » from « no probe ».
    - `replica tapes --loaded` goes through `TapeLook` (`TapeLook.seen`): asked first, never loads;
      « ejected (in the drive's mouth): NAME ».
@@ -993,7 +994,7 @@ production tape without Paul.
      set aside (`.ejected.json.unreadable-<time>`, said once in the app's log), never read as empty
      and written over; entries carry the drive's serial from macOS's registry (INQUIRY unit serial
      number, `replica_tape_serial`, the drive not opened): an entry whose serial is another drive's
-     is ignored, and a renumbered drive keeps its own.
+     is ignored, and a renumbered drive keeps its own (keyed by that serial since the second review).
    - Format asks first (`TapeFormatting.format(askFirst:)`, the CLI and the app): a cartridge in
      the mouth is refused « … ejected in the drive's mouth: Reload it first », never loaded; a
      session that already asked passes `askFirst: false`.
@@ -1003,8 +1004,9 @@ production tape without Paul.
      `Result.stillMounted` with a warning), the tape is not ejected, and the app keeps the mount
      (Unmount on the card).
    - Composition ledger (bridge v1): `begin` no longer resets `reported` (no second report after
-     the planner accepted one); a 4xx other than 408/429 (`CockpitBridge.Refusal.isPermanent`) is
-     kept as refused, said at once and at each launch, not retried; Track, Pending, JobOutcome and
+     the planner accepted one); a refusal for good (`CockpitBridge.Refusal.isPermanent`: since the
+     second review 400, 404, 409, 410, 422; 401/403 wait for the token) is kept as refused, said at
+     once and at each launch, not retried on its own; Track, Pending, JobOutcome and
      Archived decode with defaults for missing keys, a record that cannot be read is left out
      (the file copied aside first), only an unparsable file is set aside; a failed save is said at
      once (`onProblem`).
@@ -1054,6 +1056,57 @@ production tape without Paul.
        duplicate write of a merged item, old items and jobs decoding, the CLI's `--as` and `--merge`).
        Self-test: three folders « Same » dropped at once — merged, then a differing one refused and
        renamed. Snapshot: `--snapshot-tape-same-name out.png [--refused]`.
+   **Second review of the drive probe** (2026-12-08, same day; fixed, simulated, with a fake `ltfs`
+   and fake probe answers — nothing of it tried on a real drive). The reviewer's probes B, C, E, F,
+   I, J, K, L and O became tests (`ProbeReview2Tests`).
+   - `--raw` (J): it went to any mount of AlphaReplica's, one open for writing included, with no
+     claim. Now only to an own mount (AlphaReplica's ltfs on its mount point) that is **read-only**
+     and that nothing else of AlphaReplica uses, under an **exclusive claim** taken in one step:
+     over the mount's own claim when this driver made it and holds nothing else there
+     (`DriveLocks.claimExclusivelyOverOnlyClaim`: a session of this process asking meanwhile is
+     refused), else the drive's lock (so never while the app, or any AlphaReplica process, holds the
+     drive). From the CLI the app's mount is therefore refused; with nothing mounted, `replica tape
+     probe --raw` asks the drive first (only a loaded cartridge, never one in the mouth), mounts it
+     read-only under that claim, probes, unmounts (`probeOwnMount(mountFirst:)`).
+   - Listing the drives (L): `LTFSDriver.drives()` (`ltfs -o device_list`, which opens every drive)
+     is refused, with why (`listingHeldBack`), while a tape tool runs, an LTFS tool holds any drive,
+     or any drive's lock is held — by this AlphaReplica (a session, a look, a probe, the firmware
+     update, which claims every drive) or another process (`replica drive update-firmware`).
+     `preflight` says « Drives: not listed … » instead of « no tape drive answered ». The app does not
+     list while a firmware update runs, says why under the drive cards, and disables « Check both
+     drives » while a firmware update or a tape tool runs (the process list is read again every 5 s,
+     nothing opened, until the tool quits).
+   - Eject on a drive that does not answer (O; Paul's decision): refused, « Drive N does not answer:
+     Mount it, then Eject » (`TapeError.doesNotAnswer`; CLI exit 1; nothing run, nothing loaded): the
+     ejecting mount would load a cartridge left in the mouth. An eject of a tape this driver itself
+     mounted is unaffected: after its own mount without the eject option is unmounted the cartridge
+     is known loaded (`knownLoaded`, 10 minutes, forgotten at the next mount, an eject, or a probe
+     answering empty or « in the mouth »), so a verified restore's eject, and the operator's Mount →
+     Unmount → Eject, go on. The app keeps the card as it was after that refusal (Mount stays offered).
+   - Tape tools (I): matched on the program each process runs, not on substrings of its line
+     (`LTFSDriver.program(of:)`: argv[0], a path with spaces taken as the shortest run of words that
+     is an executable file, else that ends in a known tool's name, never over a word starting with
+     « / » or « - »; `sudo`, `env`, `nice`, `nohup`, `caffeinate`, `arch`, `time` looked through):
+     ltfs, mkltfs, ltfsck, itdt, tapeutil, HPE L&TT, xTalk (or java running it). For ltfs, « no drive
+     on its command line » is read from its parsed `-o` options (`device_list`, `devname=`, a help or
+     version opens nothing); an mkltfs or ltfsck naming no drive holds every drive too. `busyDrives`
+     reads ltfs, mkltfs and ltfsck lines the same way (`vim …/ltfs -o devname=0` is not a mount).
+   - `prepareForJob` (C): this driver's own claim lets the remembered name decide only with
+     `tookOver: true`, passed by the browse-mount takeover alone (`TapeSession.tookOver`, set by the
+     app for the drives it handed over; `TapeRestore.restore(tookOver:)`). Any other claim of this
+     driver (a look, a session) is « not ready », refused for now.
+   - `.ejected.json` (E): keyed by the drive's serial (`serial:<SN>`) when the registry gives one,
+     by number only when not (a renumbering no longer lets drive 0's entry erase drive 1's). Entries
+     carry the number and the serial; files written before (keyed by number) are still read, and
+     replaced by the serial's key at the drive's next eject.
+   - Ledger (F): 401/403 are « not authorised — check the planner token in Settings » (said once),
+     held (`Pending.unauthorised`) and sent again once the Cockpit address or token changes
+     (`settingsChanged`, picked up by the 30 s report round) or at the next launch; 400, 404, 409,
+     410, 422 stay refused for good; any other answer is retried later. A refused (or unauthorised)
+     report can be sent again by hand: TAPE › « Reports not taken by Cockpit » › Send again
+     (`CompositionLedger.sendAgain`, its tries counted afresh).
+   - The probe log (K): trimmed in place at a line's end, under the `flock` every append takes
+     (`LTFSDriver.appendTrimmed`): no line cut, none lost to another process appending meanwhile.
 
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),

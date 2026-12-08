@@ -676,7 +676,10 @@ would load an ejected cartridge back in); a tape still loaded is `failed`, with 
 taken out (precision of 2026-12-07 and 2026-12-08: an eject returning is not a tape out). An eject
 for a drive whose cartridge is already in its mouth is `done` only when it is the tape AlphaReplica
 ejected there; for another name, or a cartridge ejected by hand (its name not known), `other_tape`.
-A planner should give an eject a short `expires`. A planner offers an eject only when both hold:
+A drive that does not answer TEST UNIT READY (§ 10) is `refused` with `busy` and the message « Drive N
+does not answer: Mount it, then Eject »: the ejecting mount could load a cartridge left in its mouth
+(Paul, 2026-12-08); a tape AlphaReplica itself has just had mounted (a restore's, an operator's mount)
+is known to be loaded and is ejected all the same. A planner should give an eject a short `expires`. A planner offers an eject only when both hold:
 the agent's last `sync` is under 120 s old (the age a restore asks for too, § 6), and that `sync`
 reports the drive `idle` with that tape in it.
 
@@ -953,9 +956,12 @@ composition written in several jobs (Spread, or one tape after another) is one r
 tape's items. `failed` lists the items no job archived (for a duplicate: not sealed on both tapes).
 
 AlphaReplica keeps the report until the planner answers 2xx, and sends it again after a pause that
-doubles from a minute up to half an hour, after a restart too. A refusal for good — a 4xx other than
-408 or 429 — stops the retries: the report is kept, shown in the app's log as « refused by the
-planner: <message> » (at once and at every launch), and not sent again. A composition reported
+doubles from a minute up to half an hour, after a restart too. A refusal for good — 400, 404, 409,
+410 or 422 — stops the retries: the report is kept, shown in the app's log as « refused by the
+planner: <message> » (at once and at every launch), and not sent again unless the operator presses
+*Send again* (TAPE › Reports not taken by Cockpit). 401 and 403 mean the token is wrong or expired:
+the report waits, « not authorised — check the planner token in Settings », and is sent again once
+the bridge's address or token changes, or at the next launch. A composition reported
 (accepted or not) is never reported a second time, even when the operator uses it again. What each job of a composition
 archived is kept on disk (`cockpit-compositions.json` beside the catalogue), so a composition used
 again after a restart writes only what is not archived yet and reports the earlier items as
@@ -1019,3 +1025,5 @@ planner and AlphaReplica need not be updated the same day.
   probe: a drive that does not say is `unknown`, never mounted, and a job for it waits (§ 10, § 6);
   tape tools hold every drive (§ 10); an eject of another name on a cartridge already in the mouth
   is refused (§ 7); a v1 report refused for good is not retried, and none is sent twice (§ 12).
+  Its second review: an eject on a drive that does not answer is refused (« Mount it, then Eject »,
+  § 7), 401/403 wait for the token and a refused report can be sent again by hand (§ 12).
