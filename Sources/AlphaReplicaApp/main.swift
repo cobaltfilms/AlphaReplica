@@ -62,7 +62,7 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
 }
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
 // `--writing` (with --tape): a session part-way through, for the progress bar.
-// `--tape-demo spread|duplicate|restore` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
+// `--tape-demo spread|duplicate|restore|browse|search` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let pane = args.firstIndex(of: "--pane").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
     MainActor.assumeIsolated {

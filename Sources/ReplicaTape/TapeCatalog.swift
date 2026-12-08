@@ -80,7 +80,7 @@ public final class TapeCatalog {
         case keepKnown
     }
 
-    public struct FileRow: Equatable, Sendable, Codable {
+    public struct FileRow: Equatable, Hashable, Sendable, Codable {
         public var tape: String
         public var path: String
         public var size: UInt64
@@ -790,12 +790,31 @@ public final class TapeCatalog {
     }
 
     /// Files whose path contains `text` (case-insensitive), across all tapes.
-    public func search(_ text: String, limit: Int = 500) throws -> [FileRow] {
+    /// `tape`: only on that tape.
+    public func search(_ text: String, tape: String? = nil, limit: Int = 500) throws -> [FileRow] {
         let q = Self.key(text.trimmingCharacters(in: .whitespaces))
         guard !q.isEmpty else { return [] }
         var out: [FileRow] = []
-        try query("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE path LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY tape, path LIMIT ?",
-                  [.text("%" + Self.escapeLike(q) + "%"), .int(Int64(limit))]) { out.append(Self.row($0)) }
+        let like = Value.text("%" + Self.escapeLike(q) + "%")
+        if let tape {
+            try query("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE tape=? AND path LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY path LIMIT ?",
+                      [.text(tape), like, .int(Int64(limit))]) { out.append(Self.row($0)) }
+        } else {
+            try query("SELECT tape, path, size, mtime, xxh64, xxh128 FROM files WHERE path LIKE ? ESCAPE '\\' COLLATE NOCASE ORDER BY tape, path LIMIT ?",
+                      [like, .int(Int64(limit))]) { out.append(Self.row($0)) }
+        }
+        return out
+    }
+
+    /// The size and number of files of a folder of a tape ("": the whole tape), or of one file.
+    public func totals(onTape tape: String, under prefix: String) throws -> (bytes: UInt64, files: Int) {
+        let p = Self.key(prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        var out: (UInt64, Int) = (0, 0)
+        let sql = p.isEmpty ? "SELECT COALESCE(SUM(size),0), COUNT(*) FROM files WHERE tape=?"
+                            : "SELECT COALESCE(SUM(size),0), COUNT(*) FROM files WHERE tape=? AND (path=? OR path LIKE ? ESCAPE '\\')"
+        try query(sql, p.isEmpty ? [.text(tape)] : [.text(tape), .text(p), .text(Self.escapeLike(p) + "/%")]) { st in
+            out = (UInt64(sqlite3_column_int64(st, 0)), Int(sqlite3_column_int64(st, 1)))
+        }
         return out
     }
 

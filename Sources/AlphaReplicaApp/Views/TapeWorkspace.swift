@@ -48,11 +48,14 @@ struct ArchivePane: View {
         VStack(spacing: 0) {
             let total = tape.units.reduce(UInt64(0)) { $0 + $1.bytes }
             PaneHeader(tabs: ["To archive", "Find & restore"], selected: $tab,
-                       note: tab == 0 ? "\(tape.units.count) film\(tape.units.count == 1 ? "" : "s") · \(ByteCount.format(total))" : "\(tape.selected.count) selected")
+                       note: tab == 0 ? "\(tape.units.count) film\(tape.units.count == 1 ? "" : "s") · \(ByteCount.format(total))"
+                                                     : "\(tape.tapes.count) tape\(tape.tapes.count == 1 ? "" : "s")")
             CatalogueNotice()
             if tab == 0 { toArchive } else { FindAndRestore() }
         }
         .background(Theme.b2)
+        // A tape opened from the catalogue on the right shows here.
+        .onChange(of: tape.browseTape) { _, t in if t != nil { tab = 1 } }
     }
 
     var toArchive: some View {
@@ -272,48 +275,257 @@ struct PlanSummary: View {
     }
 }
 
+/// Find & restore (Paul, 2026-12-08: "la bonne pratique c'est de montrer les dossiers présents sur
+/// la bande"): the tapes; a tape opened shows its folders, like the Finder; a search shows each
+/// matching folder once. Folders are ticked whole; a restore per tape, folders kept as they are.
 struct FindAndRestore: View {
     @EnvironmentObject var tape: TapeModel
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.t3)
-                TextField("Clip, folder or film name", text: $tape.query).textFieldStyle(.plain).onSubmit { tape.search() }
+                TextField(tape.browseTape.map { "Search \($0)" } ?? "Search every tape: film, folder, clip", text: $tape.query)
+                    .textFieldStyle(.plain).onSubmit { tape.search() }
+                if !tape.query.isEmpty {
+                    Button { tape.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.t3) }.buttonStyle(.plain)
+                }
             }
             .font(Theme.ui(12)).padding(.horizontal, 10).frame(height: 30)
             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
-            .padding(10)
+            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, tape.browseTape == nil ? 6 : 4)
+            .onChange(of: tape.query) { _, _ in tape.searchSoon() }
+            if let t = tape.browseTape { RestorePathBar(tapeName: t) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(tape.results, id: \.path) { r in
-                        let key = "\(r.tape)\u{1}\(r.path)"
-                        Toggle(isOn: Binding(get: { tape.selected.contains(key) }, set: { on in if on { tape.selected.insert(key) } else { tape.selected.remove(key) } })) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text((r.path as NSString).lastPathComponent).font(Theme.mono(11)).lineLimit(1)
-                                Text("\(r.tape) · \(ByteCount.format(r.size)) · \((r.path as NSString).deletingLastPathComponent)")
-                                    .font(Theme.ui(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
-                            }
-                        }
-                        .toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 4)
-                    }
-                    if tape.results.isEmpty && !tape.query.isEmpty {
-                        Text("Nothing found. Press Return to search.").font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
-                    }
+                    if !tape.query.trimmingCharacters(in: .whitespaces).isEmpty { searchResults }
+                    else if let t = tape.browseTape { folderContents(t) }
+                    else { tapeList }
                 }
             }
-            HStack {
-                Text("The tape is read where it is, or asked for; it is ejected once restored.")
-                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button("Restore…") {
-                    let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
-                    p.prompt = "Restore here"
-                    if p.runModal() == .OK, let u = p.url { tape.restoreSelected(to: u) }
-                }
-                .buttonStyle(ConsoleButtonStyle(small: true)).disabled(tape.selected.isEmpty)
-            }
-            .padding(10).overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
+            RestoreFooter()
         }
+    }
+
+    @ViewBuilder var tapeList: some View {
+        SectionLabel(title: "Tapes", note: "\(tape.tapes.count)")
+        ForEach(tape.tapes, id: \.name) { t in RestoreTapeRow(t: t) }
+        if tape.tapes.isEmpty {
+            Text("No tape in the catalogue yet. Tapes Canister wrote: Preferences › Tape › Import from Canister.")
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder func folderContents(_ name: String) -> some View {
+        if let tree = tape.trees[name] {
+            let folders = tree.folders(in: tape.browsePath), files = tree.files(in: tape.browsePath)
+            ForEach(folders, id: \.path) { f in RestoreFolderRow(tapeName: name, folder: f, showTape: false) }
+            ForEach(files, id: \.path) { f in RestoreFileRow(row: f, showTape: false) }
+            if folders.isEmpty && files.isEmpty {
+                Text(tree.folder(tape.browsePath) == nil ? "The catalogue lists nothing here." : "Empty folder.")
+                    .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+            }
+        } else {
+            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Reading \(name)'s folders from the catalogue…") }
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+        }
+    }
+
+    @ViewBuilder var searchResults: some View {
+        let tapes = tape.tapesMatchingQuery, hits = tape.searchHits
+        if !tapes.isEmpty {
+            SectionLabel(title: "Tapes", note: "\(tapes.count)")
+            ForEach(tapes, id: \.name) { t in RestoreTapeRow(t: t) }
+        }
+        if !hits.folders.isEmpty {
+            SectionLabel(title: "Folders", note: "\(hits.folders.count)")
+            ForEach(hits.folders, id: \.self) { h in
+                let tot = tape.itemTotals[.init(tape: h.tape, path: h.path, isFolder: true)]
+                RestoreFolderRow(tapeName: h.tape, folder: .init(name: h.name, path: h.path, bytes: tot?.bytes ?? 0, files: tot?.files ?? 0),
+                                 showTape: tape.browseTape == nil)
+            }
+        }
+        if !hits.files.isEmpty {
+            SectionLabel(title: "Files", note: "\(hits.files.count)")
+            ForEach(hits.files, id: \.self) { f in RestoreFileRow(row: f, showTape: tape.browseTape == nil) }
+        }
+        if tape.searchTruncated {
+            Text("More than \(TapeModel.searchLimit.formatted()) files match: type more to narrow the search.")
+                .font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12)
+        }
+        if tapes.isEmpty && hits.folders.isEmpty && hits.files.isEmpty {
+            Text(tape.browseTape.map { "Nothing on \($0) matches." } ?? "Nothing in the catalogue matches.")
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+        }
+    }
+}
+
+/// Tapes › TAPE › folder › folder: each part opens that level.
+struct RestorePathBar: View {
+    @EnvironmentObject var tape: TapeModel
+    let tapeName: String
+    var body: some View {
+        let parts = tape.browsePath.split(separator: "/").map(String.init)
+        HStack(spacing: 4) {
+            Button { tape.closeTape() } label: { Image(systemName: "chevron.left"); Text("Tapes") }
+                .buttonStyle(.plain).foregroundStyle(Theme.accent)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    sep
+                    crumb(tapeName, path: "", last: parts.isEmpty, mono: true)
+                    ForEach(Array(parts.enumerated()), id: \.offset) { i, p in
+                        sep
+                        crumb(p, path: parts[...i].joined(separator: "/"), last: i == parts.count - 1)
+                    }
+                }
+            }
+            .defaultScrollAnchor(.trailing)
+        }
+        .font(Theme.ui(11)).padding(.horizontal, 12).frame(height: 24)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+    var sep: some View { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(Theme.t3) }
+    func crumb(_ text: String, path: String, last: Bool, mono: Bool = false) -> some View {
+        Button { tape.openTape(tapeName, at: path) } label: {
+            Text(text).font(mono ? Theme.mono(11, .semibold) : Theme.ui(11, last ? .semibold : .regular)).lineLimit(1)
+                .foregroundStyle(last ? Theme.t1 : Theme.t2)
+        }.buttonStyle(.plain)
+    }
+}
+
+/// A box to tick: on, inside a ticked folder (dimmed), partly (something inside), off.
+struct TickBox: View {
+    let state: RestoreSelection.State
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: state == .on ? "checkmark.square.fill" : state == .inherited ? "checkmark.square" : state == .partial ? "minus.square.fill" : "square")
+                .font(.system(size: 13))
+                .foregroundStyle(state == .off ? Theme.t3 : state == .inherited ? Theme.accent.opacity(0.5) : Theme.accent)
+        }
+        .buttonStyle(.plain).disabled(state == .inherited)
+        .help(state == .inherited ? "Restored with the folder ticked above it" : "")
+    }
+}
+
+struct RestoreTapeRow: View {
+    @EnvironmentObject var tape: TapeModel
+    let t: TapeCatalog.Tape
+    var body: some View {
+        let item = RestoreSelection.Item(tape: t.name, path: "", isFolder: true)
+        let place = tape.whereIs(t.name)
+        HStack(spacing: 9) {
+            TickBox(state: tape.restoreSelection.state(tape: t.name, path: "", isFolder: true)) { tape.toggle(item) }
+            RoundedRectangle(cornerRadius: 2).fill(place?.inDrive == true ? Theme.lto : Theme.rgb(0x5A5A5A)).frame(width: 6, height: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(t.name).font(Theme.mono(11.5, .semibold)).lineLimit(1)
+                    Pill(text: t.origin == "canister" ? "Canister" : "Replica", style: t.origin == "canister" ? .neutral : .accent)
+                }
+                Text("\(t.fileCount.formatted()) file\(t.fileCount == 1 ? "" : "s") · \(ByteCount.format(t.used))\(place.map { " · \($0.text)" } ?? "")")
+                    .font(Theme.ui(10)).foregroundStyle(place?.inDrive == true ? Theme.lto : Theme.t3).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.t3)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { tape.openTape(t.name) }
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+}
+
+struct RestoreFolderRow: View {
+    @EnvironmentObject var tape: TapeModel
+    let tapeName: String
+    let folder: TapeTree.Folder
+    let showTape: Bool
+    var body: some View {
+        let item = RestoreSelection.Item(tape: tapeName, path: folder.path, isFolder: true)
+        let parent = (folder.path as NSString).deletingLastPathComponent
+        let inSearch = !tape.query.trimmingCharacters(in: .whitespaces).isEmpty
+        HStack(spacing: 9) {
+            TickBox(state: tape.restoreSelection.state(tape: tapeName, path: folder.path, isFolder: true)) { tape.toggle(item) }
+            Image(systemName: "folder.fill").font(.system(size: 13)).foregroundStyle(Theme.raid)
+            VStack(alignment: .leading, spacing: 1) {
+                // In a search the folder above tells two RUSHES apart: it leads, cut from the left if long.
+                (Text(inSearch && !parent.isEmpty ? parent + " / " : "").foregroundColor(Theme.t2)
+                 + Text(folder.name).font(Theme.ui(12, .semibold)))
+                    .font(Theme.ui(12, .medium)).lineLimit(1).truncationMode(.head)
+                Text([showTape ? tapeName : nil,
+                      folder.files > 0 ? "\(folder.files.formatted()) file\(folder.files == 1 ? "" : "s") · \(ByteCount.format(folder.bytes))" : nil]
+                        .compactMap { $0 }.joined(separator: " · "))
+                    .font(Theme.ui(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.t3)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .onTapGesture { tape.openTape(tapeName, at: folder.path) }
+        .help(folder.path)
+    }
+}
+
+struct RestoreFileRow: View {
+    @EnvironmentObject var tape: TapeModel
+    let row: TapeCatalog.FileRow
+    let showTape: Bool
+    var body: some View {
+        let item = RestoreSelection.Item(tape: row.tape, path: row.path, isFolder: false)
+        let state = tape.restoreSelection.state(tape: row.tape, path: row.path, isFolder: false)
+        let parent = (row.path as NSString).deletingLastPathComponent
+        HStack(spacing: 9) {
+            TickBox(state: state) { tape.toggle(item) }
+            Image(systemName: "doc").font(.system(size: 12)).foregroundStyle(Theme.t3).frame(width: 15)
+            VStack(alignment: .leading, spacing: 1) {
+                Text((row.path as NSString).lastPathComponent).font(Theme.mono(11)).lineLimit(1).truncationMode(.middle)
+                if showTape || !tape.query.isEmpty {
+                    Text([showTape ? row.tape : nil, parent.isEmpty ? nil : parent].compactMap { $0 }.joined(separator: " · "))
+                        .font(Theme.ui(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 4)
+            Text(ByteCount.format(row.size)).font(Theme.mono(10)).foregroundStyle(Theme.t3)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .onTapGesture { if state != .inherited { tape.toggle(item) } }
+        .contextMenu { Button("Show in its folder") { tape.openTape(row.tape, at: parent) } }
+        .help(row.path)
+    }
+}
+
+/// What is ticked, and Restore….
+struct RestoreFooter: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        let sel = tape.restoreSelection
+        HStack(alignment: .center, spacing: 8) {
+            if sel.isEmpty {
+                Text("Tick folders or files to restore. Each tape is read where it is, or asked for, then ejected.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).fixedSize(horizontal: false, vertical: true)
+            } else {
+                let s = tape.selectionSummary
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(s.files.formatted()) file\(s.files == 1 ? "" : "s") · \(ByteCount.format(s.bytes))")
+                        .font(Theme.mono(11, .semibold)).foregroundStyle(Theme.t1)
+                    Text(s.tapes.count == 1 ? "from \(s.tapes[0])" : "from \(s.tapes.count) tapes, one after the other: \(s.tapes.joined(separator: ", "))")
+                        .font(Theme.ui(10)).foregroundStyle(Theme.t3).lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                Button("Clear") { tape.restoreSelection.removeAll() }.buttonStyle(ConsoleButtonStyle(small: true))
+            }
+            if sel.isEmpty { Spacer(minLength: 4) }
+            Button("Restore…") {
+                let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
+                p.prompt = "Restore here"
+                p.message = "The folders are restored as they are on the tape, under the folder chosen."
+                if p.runModal() == .OK, let u = p.url { tape.restoreSelected(to: u) }
+            }
+            .buttonStyle(ConsoleButtonStyle(primary: !sel.isEmpty, small: true)).disabled(sel.isEmpty)
+        }
+        .padding(10).overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
 }
 
@@ -1020,9 +1232,12 @@ struct TapeRow: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+        .contentShape(Rectangle())
+        .onTapGesture { tape.openTape(t.name) }
+        .help("Click to see its folders in Find & restore")
         .contextMenu {
             Button("Print label…") { tape.printLabel(t.name) }
-            Button("Search this tape") { tape.query = t.name + "/"; tape.results = (try? tape.catalog?.files(onTape: t.name)) ?? [] }
+            Button("Open in Find & restore") { tape.openTape(t.name) }
         }
     }
 }

@@ -113,6 +113,8 @@ final class TapeJob: ObservableObject, Identifiable {
     var notBefore: Date?
     // A restore.
     var restoreFiles: [TapeCatalog.FileRow] = []
+    /// What the restore reads: folders whole and files (nil-empty: `restoreFiles`' paths).
+    var restorePaths: [String] = []
     var destination: URL?
     var requestedBy: String?
     /// A restore's result in words (VERIFIED line).

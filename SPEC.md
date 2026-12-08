@@ -1142,7 +1142,13 @@ production tape without Paul.
 **TAPE workspace (Paul, 2026-12-07, from the approved draft).** Laid out like OFFLOAD.
 - Left, TO ARCHIVE · FIND & RESTORE: Cockpit's compositions (a COCKPIT pill; a click plans one),
   the films as cards, each with the drive(s) and tape(s) its job or the plan gives it, a drop zone,
-  the PLAN (tapes, drive, size, what waits for later). FIND & RESTORE: search, select, *Restore…*.
+  the PLAN (tapes, drive, size, what waits for later). FIND & RESTORE (Paul, 2026-12-08: the folders on the tape, never
+  every file loose): the tapes (where each is: a drive, ejected in a drive, its shelf); a tape opens
+  like the Finder (path bar, folders with size and file count, then files); a search as you type, on
+  every tape or the one opened, shows a matching folder once (its parent leading: FILM_A / RUSHES).
+  Tick tapes, folders or files (a folder ticked covers what is inside; above it shows partly);
+  *Restore…*: one restore per tape, one after the other, folders read whole with their structure.
+  The catalogue's tape list opens a tape here.
 - Middle, SESSIONS: One drive · Spread · Duplicate (kept in `settings.tape.writeMode`), one job per
   drive with a lane per film (WRITE / READ-BACK / WRITTEN / QUEUED / SEALED / FAILED, MB/s, bytes),
   phase and time left in the header, the seal line (VERIFIED / NOT SEALED, Label), *Show speed

@@ -590,6 +590,36 @@ enum Snapshot {
                 t.jobs.insert(r, at: 0)
                 t.say("Cockpit asks for a restore from ARCLTO8_115: insert it in a free drive.", .warning)
             }
+        case "browse", "search":
+            // Find & restore: a tape's folders (browse), or a search showing folders once (search).
+            var rows: [TapeCatalog.FileRow] = []
+            for (film, days) in [("ProjetExemple", 4), ("CourtMetrage", 2)] {
+                for d in 1...days {
+                    for card in ["A00\(d)_C001", "B00\(d)_C001"] {
+                        rows += (1...24).map { TapeCatalog.FileRow(tape: "ARCLTO8_115", path: "\(film)/RUSHES/DAY0\(d)/\(card)/\(card)_\($0).ari", size: 9 * GB, modified: Date(), xxh64: nil, xxh128: nil) }
+                    }
+                }
+                rows += (1...6).map { TapeCatalog.FileRow(tape: "ARCLTO8_115", path: "\(film)/MASTER/reel\($0).mov", size: 48 * GB, modified: Date(), xxh64: nil, xxh128: nil) }
+                rows += [TapeCatalog.FileRow(tape: "ARCLTO8_115", path: "\(film)/SON/mix_stereo.wav", size: 2 * GB, modified: Date(), xxh64: nil, xxh128: nil),
+                         TapeCatalog.FileRow(tape: "ARCLTO8_115", path: "\(film)/ascmhl/0001_\(film)_2026-11-30.mhl", size: 400_000, modified: Date(), xxh64: nil, xxh128: nil)]
+            }
+            try? t.catalog?.removeTape("ARCLTO8_115")
+            try? t.catalog?.upsertTape("ARCLTO8_115", generation: 8, capacity: LTOGeneration.capacity[8] ?? 0, origin: "canister")
+            try? t.catalog?.setLocation("ARCLTO8_115", "Vault A3")
+            try? t.catalog?.addFiles(rows)
+            t.reloadTapes()
+            t.driveStates["1"]?.holds = .ejected("ARCLTO8_116")
+            t.trees["ARCLTO8_115"] = TapeTree(tape: "ARCLTO8_115", rows: rows)
+            if tapeDemo == "browse" {
+                t.browseTape = "ARCLTO8_115"
+                t.browsePath = "ProjetExemple/RUSHES"
+                t.toggle(.init(tape: "ARCLTO8_115", path: "ProjetExemple/RUSHES/DAY02", isFolder: true))
+                t.toggle(.init(tape: "ARCLTO8_115", path: "ProjetExemple/RUSHES/DAY03", isFolder: true))
+            } else {
+                t.query = "RUSHES"
+                t.search()
+                t.toggle(.init(tape: "ARCLTO8_115", path: "CourtMetrage/RUSHES", isFolder: true))
+            }
         default:
             if writing {
                 _ = demoJob(t, kind: .write, mode: .single, tapes: ["ARCLTO8_117"], drives: ["0"], units: [films[1], films[2]], isNew: [false], rates: [195], seconds: 3720)

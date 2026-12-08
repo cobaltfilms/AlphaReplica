@@ -40,9 +40,25 @@ final class TapeModel: ObservableObject {
     /// pane (and logged) until it works.
     @Published var catalogueProblem: String?
     @Published var tapes: [TapeCatalog.Tape] = []
+    // Find & restore (Paul, 2026-12-08): the tapes, then the folders of the one opened; a search
+    // shows a matching folder once, never every file inside it loose.
     @Published var query = ""
+    /// The catalogue rows the last search found (at most `searchLimit`).
     @Published var results: [TapeCatalog.FileRow] = []
-    @Published var selected: Set<String> = []          // "tape\u{1}path"
+    @Published var searchHits = TapeSearch.Hits()
+    /// The search found more rows than it reads: type more to narrow it.
+    @Published var searchTruncated = false
+    /// What is ticked, on any number of tapes.
+    @Published var restoreSelection = RestoreSelection()
+    /// The size and file count of each ticked item (and of folders a search found).
+    @Published var itemTotals: [RestoreSelection.Item: (bytes: UInt64, files: Int)] = [:]
+    /// The tape opened in Find & restore (nil: the list of tapes), and the folder shown.
+    @Published var browseTape: String?
+    @Published var browsePath = ""
+    /// Each tape opened, its folders (dropped when the catalogue says the tape changed).
+    @Published var trees: [String: TapeTree] = [:]
+    private var searchGeneration = 0
+    static let searchLimit = 20_000
     /// The items to archive. An item of a composition leaving the list (removed by hand, or the list
     /// replaced) may make that composition's report due.
     @Published var units: [TapeSession.Unit] = [] {
@@ -253,12 +269,106 @@ final class TapeModel: ObservableObject {
 
     func reloadTapes() {
         tapes = (try? catalog?.tapes()) ?? []
+        // A tape written, erased or imported since it was opened is read again when opened next.
+        for (name, tree) in trees {
+            let now = tapes.first { $0.name == name }
+            if now?.fileCount != tree.folder("")?.files || now?.used != tree.folder("")?.bytes { trees[name] = nil }
+        }
+        if let t = browseTape, tapes.contains(where: { $0.name == t }) { loadTree(t) }
+        itemTotals = [:]
+        for i in restoreSelection.items { itemTotals[i] = totals(of: i) }
         erasedNames = ((try? catalog?.erasedTapes()) ?? []).map(\.name)
     }
 
+    /// Searches at once (the self-test, Return in the field). Within the open tape, else every tape.
     func search() {
-        results = (try? catalog?.search(query, limit: 1000)) ?? []
-        selected = selected.filter { key in results.contains { "\($0.tape)\u{1}\($0.path)" == key } }
+        searchGeneration += 1
+        let rows = (try? catalog?.search(query, tape: browseTape, limit: Self.searchLimit)) ?? []
+        showSearch(rows, query: query)
+    }
+
+    /// Searches in the background (as the operator types); an older search never replaces a newer one.
+    func searchSoon() {
+        searchGeneration += 1
+        let gen = searchGeneration, q = query, tape = browseTape, limit = Self.searchLimit
+        guard let c = catalog, !q.trimmingCharacters(in: .whitespaces).isEmpty else { showSearch([], query: q); return }
+        Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard await MainActor.run(body: { gen == self.searchGeneration }) else { return }
+            let rows = (try? c.search(q, tape: tape, limit: limit)) ?? []
+            await MainActor.run { if gen == self.searchGeneration { self.showSearch(rows, query: q) } }
+        }
+    }
+
+    private func showSearch(_ rows: [TapeCatalog.FileRow], query q: String) {
+        results = rows
+        searchTruncated = rows.count >= Self.searchLimit
+        searchHits = TapeSearch.group(rows, query: q)
+        for h in searchHits.folders.prefix(300) {
+            let item = RestoreSelection.Item(tape: h.tape, path: h.path, isFolder: true)
+            if itemTotals[item] == nil { itemTotals[item] = totals(of: item) }
+        }
+    }
+
+    /// Tapes whose name holds the search (a tape named in the field, "ARCLTO8_115/" too).
+    var tapesMatchingQuery: [TapeCatalog.Tape] {
+        let q = TapeTree.clean(query.trimmingCharacters(in: .whitespaces))
+        guard !q.isEmpty, browseTape == nil else { return [] }
+        return tapes.filter { $0.name.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+    }
+
+    /// Opens `tape` at `path` in Find & restore; its folders are read from the catalogue once.
+    func openTape(_ tape: String, at path: String = "") {
+        browseTape = tape
+        browsePath = TapeTree.clean(path)
+        if !query.isEmpty { query = ""; showSearch([], query: "") }
+        loadTree(tape)
+    }
+
+    private func loadTree(_ tape: String) {
+        guard trees[tape] == nil, let c = catalog else { return }
+        Task.detached(priority: .userInitiated) {
+            let rows = (try? c.files(onTape: tape)) ?? []
+            let tree = TapeTree(tape: tape, rows: rows)
+            await MainActor.run { self.trees[tape] = tree }
+        }
+    }
+
+    func closeTape() { browseTape = nil; browsePath = ""; if !query.isEmpty { query = ""; showSearch([], query: "") } }
+
+    /// The size and file count of an item: from the tape's folders when opened, else the catalogue.
+    func totals(of item: RestoreSelection.Item) -> (bytes: UInt64, files: Int) {
+        if let t = trees[item.tape] {
+            if item.isFolder, let f = t.folder(item.path) { return (f.bytes, f.files) }
+            if !item.isFolder, let f = t.files(in: (item.path as NSString).deletingLastPathComponent).first(where: { $0.path == item.path }) { return (f.size, 1) }
+        }
+        return (try? catalog?.totals(onTape: item.tape, under: item.path)) ?? (0, 0)
+    }
+
+    func toggle(_ item: RestoreSelection.Item) {
+        restoreSelection.toggle(tape: item.tape, path: item.path, isFolder: item.isFolder)
+        if restoreSelection.items.contains(item), itemTotals[item] == nil { itemTotals[item] = totals(of: item) }
+    }
+
+    /// What is ticked: files, size, tapes.
+    var selectionSummary: (files: Int, bytes: UInt64, folders: Int, tapes: [String]) {
+        var files = 0, bytes: UInt64 = 0
+        for i in restoreSelection.items { let t = itemTotals[i] ?? totals(of: i); files += t.files; bytes += t.bytes }
+        return (files, bytes, restoreSelection.items.filter(\.isFolder).count, restoreSelection.tapes)
+    }
+
+    /// Where a tape is now: in a drive (mounted or not), ejected in a drive's mouth, or its shelf.
+    func whereIs(_ tape: String) -> (text: String, inDrive: Bool)? {
+        for d in driveStates.keys.sorted() {
+            guard let s = driveStates[d] else { continue }
+            if s.tape == tape {
+                if case .readOnly? = s.mount { return ("Drive \(d) · mounted", true) }
+                return ("Drive \(d)", true)
+            }
+            if case .ejected(tape?) = s.holds { return ("Ejected · drive \(d)", true) }
+        }
+        let loc = tapes.first { $0.name == tape }?.location ?? ""
+        return loc.isEmpty ? nil : (loc, false)
     }
 
     func importCanister(_ folder: URL) {
@@ -1474,30 +1584,39 @@ final class TapeModel: ObservableObject {
 
     // MARK: Restore
 
-    /// Restores the selected files (one tape at a time) into `destination`: from the idle drive that
-    /// holds the tape, else once it is inserted (the job waits). Read-only mount; the files are proved
-    /// against the catalogue; then the tape is ejected (Paul's decision 4: after a restore, never after
-    /// a write).
+    /// Restores what is ticked into `destination`, one restore per tape (each from the idle drive that
+    /// holds its tape, else once it is inserted: the job waits). Ticked folders are read whole, with
+    /// their structure kept. Read-only mount; the files are proved against the catalogue; then the
+    /// tape is ejected (Paul's decision 4: after a restore, never after a write).
     func restoreSelected(to destination: URL) {
-        guard catalogueFor("Restore") != nil else { return }
-        let rows = results.filter { selected.contains("\($0.tape)\u{1}\($0.path)") }
-        let byTape = Dictionary(grouping: rows, by: \.tape)
-        guard byTape.count == 1, let (tape, files) = byTape.first else {
-            say(byTape.isEmpty ? "Select files to restore." : "Select files from one tape at a time (\(byTape.keys.sorted().joined(separator: ", "))).", .warning)
-            return
+        guard let catalog = catalogueFor("Restore") else { return }
+        guard !restoreSelection.isEmpty else { say("Tick the folders or files to restore.", .warning); return }
+        for tape in restoreSelection.tapes {
+            let tree: TapeTree
+            if let t = trees[tape] { tree = t }
+            else {
+                do { tree = TapeTree(tape: tape, rows: try catalog.files(onTape: tape)) }
+                catch { say("Restore from \(tape): the catalogue cannot be read (\(error)). Nothing was done for it.", .error); continue }
+            }
+            let (paths, files) = restoreSelection.restore(onTape: tape, tree: tree)
+            guard !paths.isEmpty, !files.isEmpty else {
+                say("Restore from \(tape): the catalogue lists none of what was ticked any more.", .warning); continue
+            }
+            let total = files.reduce(UInt64(0)) { $0 + $1.size }
+            let job = TapeJob(kind: .restore, mode: .single, tapes: [tape], drives: [],
+                              items: [TapeSession.Unit(name: "restore", source: destination, pathOnTape: "", bytes: total)], isNew: [false],
+                              phase: .waiting("Insert \(tape) in a free drive"))
+            job.restoreFiles = files
+            job.restorePaths = paths
+            job.destination = destination
+            jobs.insert(job, at: 0)
+            tryStartWaiting()
+            if job.phase.isWaiting {
+                say("Restore of \(files.count) file\(files.count == 1 ? "" : "s") from \(tape): insert \(tape) in a free drive.", .warning)
+                ensureWaitTimer()
+            }
         }
-        let total = files.reduce(UInt64(0)) { $0 + $1.size }
-        let job = TapeJob(kind: .restore, mode: .single, tapes: [tape], drives: [],
-                          items: [TapeSession.Unit(name: "restore", source: destination, pathOnTape: "", bytes: total)], isNew: [false],
-                          phase: .waiting("Insert \(tape) in a free drive"))
-        job.restoreFiles = files
-        job.destination = destination
-        jobs.insert(job, at: 0)
-        tryStartWaiting()
-        if job.phase.isWaiting {
-            say("Restore of \(files.count) file\(files.count == 1 ? "" : "s"): insert \(tape) in a free drive.", .warning)
-            ensureWaitTimer()
-        }
+        restoreSelection.removeAll()
     }
 
     private func runRestore(_ job: TapeJob) {
@@ -1515,8 +1634,8 @@ final class TapeModel: ObservableObject {
         driveStates[d]?.activity = .restoring
         job.phase = .restoring
         startTicker()
-        let drv = driver, paths = job.restoreFiles.map(\.path)
-        say("Drive \(d) · \(tape): restoring \(paths.count) file\(paths.count == 1 ? "" : "s") to \(destination.path)")
+        let drv = driver, paths = job.restorePaths.isEmpty ? job.restoreFiles.map(\.path) : job.restorePaths
+        say("Drive \(d) · \(tape): restoring \(job.restoreFiles.count) file\(job.restoreFiles.count == 1 ? "" : "s") to \(destination.path)")
         Task.detached(priority: .userInitiated) {
             var handed = false
             defer { if handed { drv.release(drive: d) } }

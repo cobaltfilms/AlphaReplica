@@ -474,7 +474,7 @@ enum SelfTest {
                    "simulated tapes exported to the library's own folder, not the real export or catalogue") && ok
         t.query = "reel1"
         t.search()
-        t.selected = Set(t.results.map { "\($0.tape)\u{1}\($0.path)" })
+        t.restoreSelection.set(t.results.map { .init(tape: $0.tape, path: $0.path, isFolder: false) })
         let back = tmp.appendingPathComponent("RESTORED")
         t.restoreSelected(to: back)
         wait(m, seconds: 30) { t.busy == nil && t.jobs.allSatisfy { !$0.phase.isActive } }
@@ -650,7 +650,7 @@ enum SelfTest {
         func restoreJob(_ query: String, tape: String, to folder: String) -> URL {
             t.query = query
             t.search()
-            t.selected = Set(t.results.filter { $0.tape == tape }.map { "\($0.tape)\u{1}\($0.path)" })
+            t.restoreSelection.set(t.results.filter { $0.tape == tape }.map { .init(tape: $0.tape, path: $0.path, isFolder: false) })
             let back = tmp.appendingPathComponent(folder)
             t.restoreSelected(to: back)
             return back
@@ -675,11 +675,26 @@ enum SelfTest {
         // Ejected again: a restore asking for that very tape loads it back itself (a retry).
         t.eject("0")
         wait(m, seconds: 10) { t.driveStates["0"]?.holds == .ejected("ARCLTO8_001") }
-        let backAgain = restoreJob("reel0", tape: "ARCLTO8_001", to: "RESTORED2b")
+        // This time a whole folder, ticked while browsing the tape (Find & restore shows its folders).
+        t.openTape("ARCLTO8_001", at: "ProjetExemple")
+        wait(m, seconds: 10) { t.trees["ARCLTO8_001"] != nil }
+        let master = t.trees["ARCLTO8_001"]?.folders(in: "ProjetExemple").first
+        ok = check(master?.path == "ProjetExemple/MASTER" && master?.files == 3 && t.trees["ARCLTO8_001"]?.files(in: "ProjetExemple").isEmpty == true,
+                   "a tape opened in Find & restore shows its folders, each with its size and files") && ok
+        t.toggle(.init(tape: "ARCLTO8_001", path: "ProjetExemple/MASTER", isFolder: true))
+        ok = check(t.selectionSummary.files == 3 && t.restoreSelection.state(tape: "ARCLTO8_001", path: "ProjetExemple/MASTER/reel1.mov", isFolder: false) == .inherited
+                   && t.restoreSelection.state(tape: "ARCLTO8_001", path: "ProjetExemple", isFolder: true) == .partial,
+                   "a folder ticked covers its files; the folder above shows it partly ticked") && ok
+        let backAgain = tmp.appendingPathComponent("RESTORED2b")
+        t.restoreSelected(to: backAgain)
+        ok = check(t.jobs.first?.restorePaths == ["ProjetExemple/MASTER"] && t.jobs.first?.restoreFiles.count == 3 && t.restoreSelection.isEmpty,
+                   "the restore reads the folder whole (one path), counting its 3 files") && ok
         wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
-        ok = check(FileManager.default.fileExists(atPath: backAgain.appendingPathComponent("ProjetExemple/MASTER/reel0.mov").path)
+        ok = check((0..<3).allSatisfy { FileManager.default.fileExists(atPath: backAgain.appendingPathComponent("ProjetExemple/MASTER/reel\($0).mov").path) }
+                   && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true
                    && (lib.loads["0"] ?? 0) == loadsBefore + 2 && lib.slot("0") == .ejected("ARCLTO8_001"),
-                   "a restore asking for the tape ejected in a drive loads it back, restores, ejects it") && ok
+                   "a restore asking for the tape ejected in a drive loads it back, restores the folder whole, ejects it") && ok
+        t.closeTape()
 
         // A restore from a tape mounted to browse: the mount is handed over (unmounted under the
         // restore's own claim), the files restored from one ejecting mount, the drive found empty.
@@ -688,7 +703,7 @@ enum SelfTest {
         let browsing: Bool = { if case .readOnly? = t.driveStates["1"]?.mount { return true }; return false }()
         t.query = "clip2"
         t.search()
-        t.selected = Set(t.results.filter { $0.tape == "ARCLTO8_007" }.map { "\($0.tape)\u{1}\($0.path)" })
+        t.restoreSelection.set(t.results.filter { $0.tape == "ARCLTO8_007" }.map { .init(tape: $0.tape, path: $0.path, isFolder: false) })
         let back3 = tmp.appendingPathComponent("RESTORED3")
         t.restoreSelected(to: back3)
         wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }

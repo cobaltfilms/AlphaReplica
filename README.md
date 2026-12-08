@@ -68,8 +68,8 @@ scripts/announce-discord.sh 0.2.0 [--dry-run]   # post build/discord-0.2.0.md (r
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
 .build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data (--pane 1: project settings)
 .build/debug/AlphaReplica --snapshot-settings out.png --tab tape [--height 760]   # one tab of Settings (⌘,)
-.build/debug/AlphaReplica --snapshot out.png --tape [--tape-demo spread|duplicate|restore] [--writing] [--pane 1] [--left 1]
-                                                  # TAPE: two drives at work; --pane 1 CATALOGUE, --left 1 FIND & RESTORE
+.build/debug/AlphaReplica --snapshot out.png --tape [--tape-demo spread|duplicate|restore|browse|search] [--writing] [--pane 1] [--left 1]
+                                                  # TAPE: two drives at work (or browse/search: FIND & RESTORE); --pane 1 CATALOGUE, --left 1 FIND & RESTORE
 .build/debug/AlphaReplica --snapshot-tape-states out.png   # one drive card per state (free, mounted, writing, asked, held…)
 .build/debug/AlphaReplica --snapshot-tape-drive out.png [--erase]   # DRIVES and the Format / Erase sheet
 .build/debug/AlphaReplica --snapshot-tape-same-name out.png [--refused|--comparing] [--next out2.png]   # a folder of the same name as a listed one: Cancel / Rename / Merge
