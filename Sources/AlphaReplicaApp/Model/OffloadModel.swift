@@ -244,6 +244,8 @@ final class OffloadModel: ObservableObject {
     private func settingsChanged(from old: AppSettings) {
         if let f = settingsFolder { settings.save(to: f, previous: old) }
         if settings.rules != old.rules { rebuildFolderWatchers() }
+        // More copies at once allowed: the waiting ones start now, not when the running one ends.
+        if settings.copiesAtOnce != old.copiesAtOnce { runNext() }
     }
 
     // MARK: Volumes → sources
@@ -795,15 +797,14 @@ final class OffloadModel: ObservableObject {
             return
         }
         let runs = running.map { j in
-            ParallelPlanner.Running(sourceDevice: j.sourceDevice ?? j.sourceID, destinations: j.destinationDevices,
-                                    rate: j.phase == .copying || j.phase == .scanning ? j.plannedRate : j.plannedRate / 2)
+            ParallelPlanner.Running(sourceDevice: j.sourceDevice ?? j.sourceID, destinations: j.destinationDevices, rate: currentRate(j))
         }
         let candidates = queued.map { j in
             ParallelPlanner.Candidate(id: j.id, sourceDevice: j.sourceDevice ?? j.sourceID, destinations: j.destinationDevices,
                                       sourceRate: readSpeeds[j.sourceID].flatMap { $0 > 0 ? $0 : nil })
         }
         let picks: [UUID]
-        let capacities = writeSpeeds.mapValues(\.speed)
+        let capacities = effectiveCapacities(running: running)
         if limit == 0 {
             if measureIfNeeded(queued: queued, running: runs) { return }
             picks = ParallelPlanner.pick(queued: candidates, running: runs, capacities: capacities, limit: Self.automaticLimit)
@@ -816,6 +817,41 @@ final class OffloadModel: ObservableObject {
             start(job, rate: ParallelPlanner.expectedRate(c, capacities: capacities), beside: beside)
             beside += 1
         }
+    }
+
+    /// What a running copy sends now: its measured speed while it copies (what it was expected to send
+    /// until it has one), half that once it only reads back.
+    private func currentRate(_ j: TransferJob) -> Double {
+        switch j.phase {
+        case .scanning: return j.plannedRate
+        case .copying: return j.rate(lane: 0) ?? j.plannedRate
+        default: return j.plannedRate / 2
+        }
+    }
+
+    /// The measured write speeds, raised where the copies running prove the measure low: when every
+    /// copy to a destination reads as fast as its source allows, that destination is not what holds
+    /// them back, so it has room for more than they send together.
+    private func effectiveCapacities(running: [TransferJob]) -> [String: SpeedProbe.WriteSpeed] {
+        var caps = writeSpeeds.mapValues(\.speed)
+        // A copy whose source was never measured (it was running when the others were) counts for what
+        // it sends; the verdict comes from those that were.
+        var sent: [String: Double] = [:], heldBack: Set<String> = [], judged: Set<String> = []
+        for j in running {
+            for key in Set(j.destinationDevices) {
+                guard j.phase == .copying, let r = j.rate(lane: 0) else { heldBack.insert(key); continue }
+                sent[key, default: 0] += r
+                guard let src = readSpeeds[j.sourceID], src > 0 else { continue }
+                judged.insert(key)
+                if r < src * 0.85 { heldBack.insert(key) }
+            }
+        }
+        for (key, total) in sent where judged.contains(key) && !heldBack.contains(key) {
+            guard var c = caps[key], c.single > 0, c.takesSeveral else { continue }
+            c.parallel = max(c.parallel, total * 1.5)
+            caps[key] = c
+        }
+        return caps
     }
 
     /// No more copies at once than this, measured or not.
@@ -893,7 +929,7 @@ final class OffloadModel: ObservableObject {
         for (key, name) in destinations.sorted(by: { $0.name < $1.name }) {
             guard let s = writeSpeeds[key]?.speed, s.single > 0 else { parts.append("\(name): could not be measured, one copy at a time"); continue }
             parts.append(s.takesSeveral ? "\(name) takes \(mb(s.parallel)) with \(s.streams) copies (\(mb(s.single)) with one)"
-                                        : "\(name) \(mb(s.single)), one copy at a time (\(mb(s.parallel)) with \(s.streams))")
+                                        : "\(name) \(mb(s.single)), one copy at a time: slower with several (\(mb(s.parallel)) with \(s.streams))")
         }
         let rates = sources.compactMap { readSpeeds[$0.id] }.filter { $0 > 0 }
         if let lo = rates.min(), let hi = rates.max() {
@@ -962,6 +998,7 @@ final class OffloadModel: ObservableObject {
 
     private var meters: [SourceMode: ThroughputHistory] = [:]
     private var meterTicker: Timer?
+    private var replanCountdown = 15
     /// The speed of every copy running at once, per tab, for the chart above the transfers.
     @Published var throughput: [SourceMode: ThroughputHistory] = [:]
 
@@ -988,6 +1025,12 @@ final class OffloadModel: ObservableObject {
             meters[mode]?.tick(running: jobs.filter { $0.mode == mode && $0.state == .running && !$0.spec.destinations.isEmpty }.count)
         }
         if throughput != meters { throughput = meters }
+        // Every 15 s, with copies waiting: what runs may leave room the measure did not show.
+        replanCountdown -= 1
+        if replanCountdown <= 0 {
+            replanCountdown = 15
+            if jobs.contains(where: { $0.state == .queued }) { runNext() }
+        }
         if !jobs.contains(where: { $0.state == .running }) { meterTicker?.invalidate(); meterTicker = nil }
     }
 

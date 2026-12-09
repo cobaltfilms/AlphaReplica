@@ -89,11 +89,15 @@ Sources/
   hidden `.replica-speedtest-*` files at the volume's root when writable, else in the folder, removed at
   once and at the next probe; measured again after 30 min) and, when there is a choice, reads each
   queued source for 2 s (uncached). `ParallelPlanner` then starts copies in queue order: never two
-  from one device (whole disk, or server for a share); a destination not faster with four writers
-  than with one (+15 %), or not measured, gets one copy at a time; one that is gets another while
-  the copies to it leave room for half of the new one's expected rate (min of its source and the
-  destination's one-stream speed; a copy reading back counts half); at most 8. Re-planned when a copy
-  ends, reaches read-back, or is queued. The speed check is shown above the transfers.
+  from one device (whole disk, or server for a share); a destination markedly slower with four writers
+  than with one (under 85 %: a single hard drive), or not measured, gets one copy at a time; any other
+  gets another copy while the copies to it leave room for half of the new one's expected rate (min of
+  its source and the destination's one-stream speed). Running copies count at their measured speed
+  (a copy reading back counts half); when every copy to a destination reads as fast as its source, the
+  destination is not the limit and its capacity is raised to 1.5× what they send. At most 8. Re-planned
+  when a copy ends, reaches read-back, or is queued, when the setting changes, and every 15 s while
+  copies wait. The speed check is shown above the transfers. (0.3.1 required four writers to be 15 %
+  faster than one: a NAS at 303/316 MB/s with seven ~100 MB/s drives then ran one at a time.)
 - **One speed chart per tab** (OFFLOAD, COPY), for every copy running at once together — the TAPE
   session chart: copied (violet) and read back (green), averages dashed, a tick per copy starting, the
   destinations' measured capacity dotted; a batch starts when a copy starts with none running; hidden

@@ -20,6 +20,19 @@ final class ParallelCopiesTests: XCTestCase {
         XCTAssertEqual(picks, queued.map(\.id))
     }
 
+    /// Paul, 2026-12-09: a NAS that takes 303 MB/s with one copy and 316 with four, seven drives
+    /// reading ~100 MB/s. Not faster with four is not slower with four: three copies fill it (0.3.1 ran one).
+    func testDestinationAsFastWithSeveralTakesSeveralSlowCopies() {
+        let rates: [Double] = [94, 128, 74, 110, 100, 90, 120].map { $0 * mb }
+        let queued = rates.enumerated().map { cand("disk\($0.offset + 6)", rate: $0.element) }
+        let caps = ["//nas": SpeedProbe.WriteSpeed(single: 303 * mb, parallel: 316 * mb, streams: 4)]
+        XCTAssertTrue(caps["//nas"]!.takesSeveral)
+        XCTAssertEqual(ParallelPlanner.pick(queued: queued, running: [], capacities: caps, limit: 8), Array(queued.prefix(3).map(\.id)))
+        // Raised once the running copies show it was not the limit: more start.
+        let more = ["//nas": SpeedProbe.WriteSpeed(single: 303 * mb, parallel: 900 * mb, streams: 4)]
+        XCTAssertEqual(ParallelPlanner.pick(queued: queued, running: [], capacities: more, limit: 8).count, 7)
+    }
+
     /// The NAS fills: 300 MB/s drives into 700 MB/s → two, and a third would get under half its speed.
     func testStopsWhenTheDestinationIsFull() {
         let queued = (0..<5).map { cand("disk\($0)", rate: 300 * mb) }

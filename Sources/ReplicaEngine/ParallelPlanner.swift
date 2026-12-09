@@ -5,8 +5,8 @@ import Foundation
 ///
 /// - a source device (a card, a drive, a server) is read by one copy at a time: two readers on one
 ///   spinning drive seek between them, and a card reader is one bus;
-/// - a destination that does not go faster with several writers (`takesSeveral` false, or never
-///   measured) gets one copy at a time — the old rule, now kept only where it is true;
+/// - a destination that is markedly slower with several writers (`takesSeveral` false: a single
+///   spinning drive), or never measured, gets one copy at a time — the old rule, kept only there;
 /// - one that does gets another copy while what runs to it leaves room for at least half of what the
 ///   new copy will send (the slower of its source and the destination's one-stream speed);
 /// - never more than `limit` copies in all; with nothing running, the first copy always starts.
@@ -25,8 +25,8 @@ public enum ParallelPlanner {
     public struct Running: Sendable, Equatable {
         public var sourceDevice: String
         public var destinations: [String]
-        /// What it sends to each destination, bytes per second (what was expected when it started,
-        /// halved once it only reads back).
+        /// What it sends to each destination, bytes per second (its measured speed while it copies,
+        /// what was expected until then, halved once it only reads back).
         public var rate: Double
         public init(sourceDevice: String, destinations: [String], rate: Double) {
             self.sourceDevice = sourceDevice; self.destinations = destinations; self.rate = rate

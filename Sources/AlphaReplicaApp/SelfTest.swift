@@ -661,6 +661,10 @@ enum SelfTest {
         wait(m, seconds: 3) { false }   // the drives are looked at every second meanwhile
         ok = check(waited && (lib.loads["0"] ?? 0) == loadsBefore && lib.slot("0") == .ejected("ARCLTO8_006") && t.driveStates["0"]?.holds == .ejected("ARCLTO8_006"),
                    "a restore waiting for another tape never loads the ejected cartridge back") && ok
+        // The drives are looked at every second, and a drive being looked at refuses a simulated
+        // load: insert the tape once the look is over, as an operator would (a load refused here
+        // failed the four checks below whenever the two met).
+        wait(m, seconds: 10) { t.driveStates["0"]?.isIdle ?? true }
         t.loadSimulated("ARCLTO8_001", in: "0")
         wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
         ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("ProjetExemple/MASTER/reel2.mov").path)

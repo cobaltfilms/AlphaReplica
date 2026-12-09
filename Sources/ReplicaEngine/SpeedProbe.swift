@@ -13,9 +13,12 @@ public enum SpeedProbe {
         public init(single: Double, parallel: Double, streams: Int) {
             self.single = single; self.parallel = parallel; self.streams = streams
         }
-        /// Several copies at once go faster than one (a NAS, an SSD RAID); a single spinning drive
-        /// seeks between them and goes slower, so it keeps one writer at a time.
-        public var takesSeveral: Bool { parallel > single * 1.15 }
+        /// Several copies at once are not markedly slower than one, all together. A single spinning
+        /// drive seeks between writers and loses speed: it keeps one copy at a time. A NAS that takes
+        /// as much with four as with one takes several copies that each send less than that (Paul,
+        /// 2026-12-09: 303 MB/s with one, 316 with four, drives reading 74–128 MB/s — 0.3.1 wrongly ran
+        /// them one at a time).
+        public var takesSeveral: Bool { parallel >= single * 0.85 }
         /// The most it takes, all writers together.
         public var capacity: Double { max(single, parallel) }
     }
@@ -106,7 +109,7 @@ public enum SpeedProbe {
     /// can be written (so nothing is left in a folder that will be archived), else in `folder`; they are
     /// removed straight away. Nil when nothing can be written there.
     public static func writeSpeed(_ folder: URL, streams: Int = 4, seconds: Double = 2.5,
-                                  maxBytesPerStream: UInt64 = 3 << 30) -> WriteSpeed? {
+                                  maxBytesPerStream: UInt64 = 1 << 30) -> WriteSpeed? {
         guard let dir = scratchFolder(for: folder) else { return nil }
         removeScratch(in: dir)
         // Leave room: never more than a tenth of the free space, all streams together.
