@@ -98,6 +98,17 @@ Sources/
   when a copy ends, reaches read-back, or is queued, when the setting changes, and every 15 s while
   copies wait. The speed check is shown above the transfers. (0.3.1 required four writers to be 15 %
   faster than one: a NAS at 303/316 MB/s with seven ~100 MB/s drives then ran one at a time.)
+- **Then adjusted from what the copies do** (`ConcurrencyTuner`, Paul, 2026-12-09): 2.5 s of writing
+  measure a server's memory, not its disks — a Mac mini sharing a LaCie 5big (Thunderbolt 2) over SMB
+  took 316 MB/s in the probe, then 145 MB/s on average with seven copies, 94 with one. Automatic starts
+  at two copies; each number gets 30 s to settle, then 90 s averaged (copied + read back, every copy
+  together), kept 30 min. One more while it was faster than one fewer by 5 % and copies wait; one fewer
+  when a smaller number measured faster by 5 % — the copy started last that is still copying goes back
+  in the queue (it resumes from the journal, as Resume does; never one reading back) and that number is
+  not tried again for 30 min; a number a fifth slower than at its last measure means the server changed:
+  the measures are forgotten and copies come down one at a time while it helps. The planner's rules
+  (one reader per device, a single drive one writer at a time, capacity) still apply; the measures show
+  above the transfers.
 - **One speed chart per tab** (OFFLOAD, COPY), for every copy running at once together — the TAPE
   session chart: copied (violet) and read back (green), averages dashed, a tick per copy starting, the
   destinations' measured capacity dotted; a batch starts when a copy starts with none running; hidden

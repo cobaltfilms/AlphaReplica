@@ -136,8 +136,9 @@ struct ThroughputStrip: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 10) {
                     Text(atOnce(running)).foregroundStyle(Theme.t2)
-                    if let s = model.speedCheck {
-                        Text(s).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.tail).help(s)
+                    if let s = [model.tuning, model.speedCheck].compactMap({ $0 }).first {
+                        let all = [model.tuning, model.speedCheck.map { "speed check: " + $0 }].compactMap { $0 }.joined(separator: "\n")
+                        Text(s).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.tail).help(all)
                     }
                     Spacer()
                     if !h.isEmpty {
@@ -156,7 +157,7 @@ struct ThroughputStrip: View {
 
     private func atOnce(_ running: Int) -> String {
         let n = model.settings.copiesAtOnce
-        let how = n == 0 ? "automatic" : n == 1 ? "one after the other" : "up to \(n)"
+        let how = n == 0 ? "automatic, adjusted from what they do" : n == 1 ? "one after the other" : "up to \(n)"
         return running == 0 ? "Copies at once: \(how)" : "\(running) cop\(running == 1 ? "y" : "ies") at once · \(how)"
     }
 }

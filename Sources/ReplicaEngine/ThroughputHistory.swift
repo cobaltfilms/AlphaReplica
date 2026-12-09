@@ -87,6 +87,9 @@ public struct ThroughputHistory: Sendable, Equatable {
 
     public mutating func finish(job: UUID) { seen[job] = nil }
 
+    /// Bytes copied and read back since the batch began (only grows, until the next batch).
+    public var bytesDone: UInt64 { copied + readBack }
+
     /// Adds a point if `pointInterval` has passed since the last one.
     public mutating func tick(running: Int, at now: Date = Date()) {
         guard let start = startedAt, let l = last else { return }

@@ -457,6 +457,7 @@ enum Snapshot {
                                   totalFiles: 22, sourceBytesRead: 341_000_000_000, destinationBytes: [341_000_000_000, 338_000_000_000], filesDone: 14)
         b.append("Started beside 1 other copy · the source reads 520 MB/s")
         m.throughput[.offload] = demoThroughput()
+        m.tuning = "measured: 1 → 410 MB/s · 2 → 790 MB/s · 3 → 935 MB/s"
         m.speedCheck = "NAS takes 1050 MB/s with 4 copies (380 MB/s with one) · RAID_A takes 1400 MB/s with 4 copies (900 MB/s with one) · 3 sources 150–520 MB/s"
 
         m.jobs = [b, a, sealed]

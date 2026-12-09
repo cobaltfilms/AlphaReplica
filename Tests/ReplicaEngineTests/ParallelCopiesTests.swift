@@ -81,6 +81,73 @@ final class ParallelCopiesTests: XCTestCase {
         XCTAssertEqual(ParallelPlanner.pickFixed(queued: queued, running: [], limit: 3).count, 3)
     }
 
+    // MARK: Tuner
+
+    /// Runs `seconds` of a server whose total speed depends on the copies at once (`curve`, MB/s by
+    /// count), with `waiting` copies that could start; returns the copies running at the end.
+    private func simulate(_ curve: [Int: Double], start: Int = 2, waiting: Int = 6, seconds: Int = 3600,
+                          noise: Double = 0) -> (running: Int, tuner: ConcurrencyTuner) {
+        var t = ConcurrencyTuner(start: start, maximum: 8)
+        var running = min(start, 1 + waiting), queued = 1 + waiting - running
+        var bytes: UInt64 = 0
+        let t0 = Date()
+        for s in 0..<seconds {
+            let wobble = noise == 0 ? 1 : 1 + noise * sin(Double(s) / 7)
+            bytes += UInt64((curve[running] ?? 0) * 1e6 * wobble)
+            switch t.observe(running: running, canGrow: queued > 0, bytes: bytes, at: t0.addingTimeInterval(Double(s))) {
+            case .grow: running += 1; queued -= 1
+            case .shrink: running -= 1; queued += 1
+            case .hold: break
+            }
+        }
+        return (running, t)
+    }
+
+    /// The office NAS: best with three copies (made-up curve around the measures of 2026-12-09:
+    /// 94 MB/s alone, 145 with seven).
+    func testTunerFindsTheBestNumber() {
+        let curve: [Int: Double] = [1: 94, 2: 150, 3: 182, 4: 170, 5: 160, 6: 150, 7: 145]
+        let r = simulate(curve, noise: 0.03)
+        XCTAssertEqual(r.running, 3, r.tuner.summary)
+        XCTAssertEqual(r.tuner.target, 3)
+    }
+
+    /// The server gets slower with several copies half-way (another machine starts writing to it):
+    /// the copies come down to what it now takes best.
+    func testTunerComesDownWhenTheServerChanges() {
+        var t = ConcurrencyTuner(start: 2, maximum: 8)
+        var running = 2, queued = 5
+        var bytes: UInt64 = 0
+        let t0 = Date()
+        let before: [Int: Double] = [1: 100, 2: 200, 3: 300, 4: 400, 5: 500, 6: 600, 7: 700]
+        let after: [Int: Double] = [1: 150, 2: 200, 3: 180, 4: 160, 5: 140, 6: 120, 7: 100]
+        var shrinks = 0
+        for s in 0..<7200 {
+            bytes += UInt64((s < 1800 ? before : after)[running]! * 1e6)
+            switch t.observe(running: running, canGrow: queued > 0, bytes: bytes, at: t0.addingTimeInterval(Double(s))) {
+            case .grow: running += 1; queued -= 1
+            case .shrink: running -= 1; queued += 1; shrinks += 1
+            case .hold: break
+            }
+            if s == 1799 { XCTAssertEqual(running, 7, "all seven while each one helps") }
+        }
+        XCTAssertEqual(running, 2, t.summary)
+        XCTAssertGreaterThanOrEqual(shrinks, 5)
+    }
+
+    /// A fast destination: every copy adds speed, so all of them run.
+    func testTunerClimbsWhileItHelps() {
+        let curve: [Int: Double] = [1: 100, 2: 200, 3: 300, 4: 400, 5: 500, 6: 600, 7: 700]
+        XCTAssertEqual(simulate(curve).running, 7)
+    }
+
+    /// Two copies no faster than one: stays at... two is not slower, so it holds there, no further.
+    func testTunerStopsWhenNothingIsGained() {
+        let curve: [Int: Double] = [1: 300, 2: 305, 3: 250, 4: 200]
+        let r = simulate(curve)
+        XCTAssertEqual(r.running, 2, r.tuner.summary)
+    }
+
     // MARK: Devices
 
     func testDeviceKeys() {

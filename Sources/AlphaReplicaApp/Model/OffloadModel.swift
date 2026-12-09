@@ -72,6 +72,8 @@ final class TransferJob: ObservableObject, Identifiable {
     var sourceDevice: String?
     var destinationDevices: [String] = []
     var plannedRate: Double = 0
+    /// Set when the copies at once come down and this one goes back in the queue: why, for its log.
+    var putBackBecause: String?
     /// When the current phase started and where each lane stood then — rates and time left per phase.
     private(set) var phaseStartedAt: Date?
     private(set) var phaseBaseline: [UInt64] = []
@@ -807,7 +809,8 @@ final class OffloadModel: ObservableObject {
         let capacities = effectiveCapacities(running: running)
         if limit == 0 {
             if measureIfNeeded(queued: queued, running: runs) { return }
-            picks = ParallelPlanner.pick(queued: candidates, running: runs, capacities: capacities, limit: Self.automaticLimit)
+            if tuner == nil { tuner = ConcurrencyTuner(start: 2, maximum: Self.automaticLimit) }
+            picks = ParallelPlanner.pick(queued: candidates, running: runs, capacities: capacities, limit: tuner?.target ?? Self.automaticLimit)
         } else {
             picks = ParallelPlanner.pickFixed(queued: candidates, running: runs, limit: limit)
         }
@@ -973,6 +976,12 @@ final class OffloadModel: ObservableObject {
                 await MainActor.run { self.finish(job, result: r) }
             } catch {
                 await MainActor.run {
+                    if let why = job.putBackBecause {
+                        self.engines[job.id] = nil
+                        self.meters[job.mode]?.finish(job: job.id)
+                        self.requeue(job, because: why)
+                        return
+                    }
                     job.state = .interrupted
                     job.append("\(error)", .error)
                     if case CopyError.sourceRead(let path, let detail) = error, detail.contains("attempts") {
@@ -984,6 +993,56 @@ final class OffloadModel: ObservableObject {
                     self.ended(job)
                 }
             }
+        }
+    }
+
+    /// A copy stopped on purpose goes back in the queue as it is: started again, the journal skips
+    /// what is already safe (as Resume does).
+    private func requeue(_ job: TransferJob, because why: String) {
+        let again = TransferJob(sourceID: job.sourceID, label: job.label, info: job.info, spec: job.spec,
+                                destinationIDs: job.destinationIDs, mode: job.mode, ruleID: job.ruleID)
+        again.cloud = job.cloud
+        again.project = job.project
+        again.preset = job.preset
+        again.dayFolders = job.dayFolders
+        again.cardIdentity = job.cardIdentity
+        again.log = job.log
+        again.append(why)
+        if let i = jobs.firstIndex(where: { $0.id == job.id }) { jobs[i] = again } else { jobs.insert(again, at: 0) }
+        if selectedJobID == job.id { selectedJobID = again.id }
+        runNext()
+    }
+
+    // MARK: Finding how many copies at once
+
+    /// Automatic: how many copies at once, adjusted from what they do (nil when nothing runs).
+    private var tuner: ConcurrencyTuner?
+    /// What the tuner measured, in words, for the strip above the transfers.
+    @Published var tuning: String?
+
+    private func tune() {
+        let copying = jobs.filter { $0.state == .running && !$0.spec.destinations.isEmpty }
+        guard settings.copiesAtOnce == 0, !copying.isEmpty else {
+            if copying.isEmpty && !jobs.contains(where: { $0.state == .queued }) { tuner = nil; tuning = nil }
+            return
+        }
+        if tuner == nil { tuner = ConcurrencyTuner(start: max(2, copying.count), maximum: Self.automaticLimit) }
+        let busy = Set(copying.map { $0.sourceDevice ?? $0.sourceID })
+        let canGrow = jobs.contains { $0.state == .queued && !busy.contains($0.sourceDevice ?? $0.sourceID) }
+        let bytes = meters.values.reduce(UInt64(0)) { $0 + $1.bytesDone }
+        let decision = tuner!.observe(running: copying.count, canGrow: canGrow, bytes: bytes)
+        let summary = tuner!.summary
+        tuning = summary.isEmpty ? nil : "measured: " + summary
+        switch decision {
+        case .hold: break
+        case .grow: runNext()
+        case .shrink:
+            // The copy started last that is still copying (never one reading back: that would be lost).
+            guard let last = copying.filter({ $0.phase == .copying || $0.phase == .scanning })
+                    .max(by: { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }) else { return }
+            let n = copying.count
+            last.putBackBecause = "Put back in the queue: the destinations took more with \(n - 1) copies at once than with \(n) (\(summary)). It goes on from where it stopped."
+            engines[last.id]?.cancel()
         }
     }
 
@@ -1025,6 +1084,7 @@ final class OffloadModel: ObservableObject {
             meters[mode]?.tick(running: jobs.filter { $0.mode == mode && $0.state == .running && !$0.spec.destinations.isEmpty }.count)
         }
         if throughput != meters { throughput = meters }
+        tune()
         // Every 15 s, with copies waiting: what runs may leave room the measure did not show.
         replanCountdown -= 1
         if replanCountdown <= 0 {
