@@ -187,6 +187,10 @@ struct Preferences: Codable, Equatable {
     var tape = TapeSettings()
     /// Cloud uploads running at the same time (each sends several files at once).
     var cloudUploadsAtOnce = 2
+    /// OFFLOAD and COPY: copies running at the same time. 0: automatic — the speed of the sources and
+    /// destinations is measured before a batch and as many run as the destinations take (Paul,
+    /// 2026-12-09); 1: one after the other, as before; more: that many, one per source drive.
+    var copiesAtOnce = 0
     var updates = UpdateSettings()
 
     init() {}
@@ -203,6 +207,7 @@ struct Preferences: Codable, Equatable {
         keepRunningInMenuBar = (try? c.decodeIfPresent(Bool.self, forKey: .keepRunningInMenuBar)) ?? true
         tape = (try? c.decodeIfPresent(TapeSettings.self, forKey: .tape)) ?? TapeSettings()
         cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
+        copiesAtOnce = min(max((try? c.decodeIfPresent(Int.self, forKey: .copiesAtOnce)) ?? 0, 0), 8)
         updates = (try? c.decodeIfPresent(UpdateSettings.self, forKey: .updates)) ?? UpdateSettings()
     }
 }
@@ -283,6 +288,7 @@ struct AppSettings: Equatable {
     var keepRunningInMenuBar: Bool { get { preferences.keepRunningInMenuBar } set { preferences.keepRunningInMenuBar = newValue } }
     var tape: TapeSettings { get { preferences.tape } set { preferences.tape = newValue } }
     var cloudUploadsAtOnce: Int { get { preferences.cloudUploadsAtOnce } set { preferences.cloudUploadsAtOnce = newValue } }
+    var copiesAtOnce: Int { get { preferences.copiesAtOnce } set { preferences.copiesAtOnce = newValue } }
     var updates: UpdateSettings { get { preferences.updates } set { preferences.updates = newValue } }
 
     /// Shares saved by an earlier version as smb://user:password@server/share: the password goes to the

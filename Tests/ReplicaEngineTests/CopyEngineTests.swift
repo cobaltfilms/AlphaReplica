@@ -56,6 +56,36 @@ final class CopyEngineTests: XCTestCase {
 
     // MARK: -
 
+    /// Several copies at once (Paul, 2026-12-09): four cards copied together into the same two
+    /// destinations, one engine each and one journal, as OFFLOAD and COPY now run them. Each seals,
+    /// each copy is the card's, and the journal knows each job's files.
+    func testSeveralCopiesAtOnceShareTheJournal() throws {
+        let j = try journal()
+        var specs: [CopyJobSpec] = []
+        for c in 0..<4 {
+            let src = root.appendingPathComponent("CARD_\(c)")
+            try fm.createDirectory(at: src.appendingPathComponent("CLIPS"), withIntermediateDirectories: true)
+            for f in 0..<6 {
+                try randomData(150_000 * (f + 1) + c, seed: UInt64(c * 100 + f + 1)).write(to: src.appendingPathComponent("CLIPS/C\(c)_\(f).MXF"))
+            }
+            specs.append(CopyJobSpec(source: src, destinations: [root.appendingPathComponent("RAID/CARD_\(c)"), root.appendingPathComponent("NAS/CARD_\(c)")],
+                                     options: options()))
+        }
+        let results = Locked([Int: CopyResult]()), errors = Locked([String]())
+        DispatchQueue.concurrentPerform(iterations: specs.count) { i in
+            do { let r = try CopyEngine(journal: j).run(specs[i]); results.with { $0[i] = r } }
+            catch { errors.with { $0.append("\(error)") } }
+        }
+        XCTAssertEqual(errors.get, [])
+        for (i, spec) in specs.enumerated() {
+            let r = try XCTUnwrap(results.get[i])
+            XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
+            XCTAssertEqual(r.fileCount, 6)
+            for d in spec.destinations { try assertIdentical(spec.source, d) }
+            XCTAssertEqual(try j.copiedFiles(job: spec.id).count, 6)
+        }
+    }
+
     func testCopiesToTwoDestinationsAndSeals() throws {
         let spec = CopyJobSpec(source: card, destinations: [dest("RAID"), dest("NAS")], options: options())
         var phases: [CopyPhase] = []

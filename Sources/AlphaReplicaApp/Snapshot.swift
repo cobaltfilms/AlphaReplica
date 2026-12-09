@@ -451,6 +451,13 @@ enum Snapshot {
                             spec: CopyJobSpec(source: URL(fileURLWithPath: "/Volumes/B_0007_1Q2X"), destinations: [raid, nas], options: o),
                             destinationIDs: Array(ids.prefix(2)))
         b.append("Queued: /Volumes/B_0007_1Q2X → RAID_A, NAS · rushes")
+        // Several copies at once: B started beside A once the sound card was sealed.
+        b.state = .running; b.phase = .copying; b.startedAt = Date().addingTimeInterval(-720)
+        b.progress = CopyProgress(phase: .copying, currentFile: "B_0007C003_261201_R1Q2X.mxf", totalBytes: 501_000_000_000,
+                                  totalFiles: 22, sourceBytesRead: 341_000_000_000, destinationBytes: [341_000_000_000, 338_000_000_000], filesDone: 14)
+        b.append("Started beside 1 other copy · the source reads 520 MB/s")
+        m.throughput[.offload] = demoThroughput()
+        m.speedCheck = "NAS takes 1050 MB/s with 4 copies (380 MB/s with one) · RAID_A takes 1400 MB/s with 4 copies (900 MB/s with one) · 3 sources 150–520 MB/s"
 
         m.jobs = [b, a, sealed]
         m.selectedJobID = a.id
@@ -484,6 +491,34 @@ enum Snapshot {
 
     /// A session `seconds` in: every item written at about `rate` MB/s (a dip at each new file, the
     /// first seconds spent mounting), the tape rewound, then read back.
+    /// Fifteen minutes of a batch: A012 and the sound card start together, the sound card is sealed in
+    /// half a minute, B starts beside A, A reads back at the end.
+    static func demoThroughput() -> ThroughputHistory {
+        var h = ThroughputHistory()
+        let t0 = Date().addingTimeInterval(-900)
+        let a = UUID(), snd = UUID(), b = UUID()
+        h.begin(job: a, label: "A012_SXS", othersRunning: 0, at: t0)
+        h.begin(job: snd, label: "F8N_DAY04", othersRunning: 1, at: t0)
+        var ca: UInt64 = 0, cs: UInt64 = 0, cb: UInt64 = 0, va: UInt64 = 0, vs: UInt64 = 0
+        func p(_ ph: CopyPhase, _ read: UInt64, _ dest: UInt64 = 0) -> CopyProgress {
+            CopyProgress(phase: ph, totalBytes: 1 << 40, totalFiles: 1, sourceBytesRead: read, destinationBytes: [dest], filesDone: 0)
+        }
+        h.update(job: a, p(.copying, 0)); h.update(job: snd, p(.copying, 0))
+        for step in 1...450 {
+            let t = Double(step) * 2, wobble = sin(t / 7) * 30e6 + cos(t / 3) * 15e6
+            if t <= 840 { ca += UInt64(2 * (420e6 + wobble)); h.update(job: a, p(.copying, ca)) }
+            else { if va == 0 { h.update(job: a, p(.verifying, 0)) }; va += UInt64(2 * 760e6); h.update(job: a, p(.verifying, 0, va)) }
+            if t <= 20 { cs += UInt64(2 * 150e6); h.update(job: snd, p(.copying, cs)) }
+            else if t <= 30 { if vs == 0 { h.update(job: snd, p(.verifying, 0)) }; vs += UInt64(2 * 300e6); h.update(job: snd, p(.verifying, 0, vs)) }
+            else if t == 32 { h.finish(job: snd) }
+            if t == 180 { h.begin(job: b, label: "B_0007_1Q2X", othersRunning: 1, at: t0.addingTimeInterval(t)); h.update(job: b, p(.copying, 0)) }
+            if t > 180 { cb += UInt64(2 * (500e6 - wobble)); h.update(job: b, p(.copying, cb)) }
+            h.tick(running: t <= 30 ? 2 : t < 180 ? 1 : 2, at: t0.addingTimeInterval(t))
+        }
+        h.capacity = 1050e6
+        return h
+    }
+
     static func demoProgress(tape: String, items: [TapeSessionProgress.Item], alreadyUsed: UInt64, rate: Double, seconds: Double) -> TapeSessionProgress {
         let t0 = Date().addingTimeInterval(-seconds)
         var s = TapeSessionProgress(tape: tape, items: items, alreadyUsed: alreadyUsed, startedAt: t0)

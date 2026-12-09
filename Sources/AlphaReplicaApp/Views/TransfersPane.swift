@@ -14,6 +14,7 @@ struct TransfersPane: View {
             let running = mine.filter { $0.state == .running }.count
             let finished = mine.filter { !$0.isActive }.count
             PaneHeader(tabs: ["Transfers"], selected: $tab, note: "\(running) running · \(finished) finished")
+            ThroughputStrip(mode: mode)
             if mine.isEmpty {
                 EmptyTransfers(mode: mode)
             } else {

@@ -118,6 +118,17 @@ struct GeneralSettings: View {
             Button("Show Reports Folder") { NSWorkspace.shared.open(model.reportsFolder) }
                 .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 6)
 
+            SectionLabel(title: "Copies at the same time", note: "OFFLOAD and COPY")
+            Picker("", selection: $model.settings.copiesAtOnce) {
+                Text("Automatic — measured before each batch").tag(0)
+                Text("One after the other").tag(1)
+                ForEach(2...8, id: \.self) { Text("\($0)").tag($0) }
+            }
+            .labelsHidden().pickerStyle(.menu).frame(maxWidth: 300).padding(.horizontal, 12)
+            note(model.settings.copiesAtOnce == 0
+                 ? "Before a batch, AlphaReplica reads each source for 2 s and writes to each destination for a few seconds, with one copy then four (hidden scratch files, removed at once), then runs as many copies as the destinations take: never two from one drive, and one at a time on a destination that is slower with two."
+                 : "Never two copies from one source drive.")
+
             SectionLabel(title: "In the background")
             Toggle("Keep watching from the menu bar when the window is closed", isOn: $model.settings.keepRunningInMenuBar)
                 .toggleStyle(.checkbox).padding(.horizontal, 12)

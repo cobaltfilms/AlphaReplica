@@ -82,6 +82,22 @@ Sources/
   the read stream, so the source is never read twice unless asked.
 - **Per-destination queues**, so a slow NAS never throttles the RAID. IO-aware scheduling
   avoids, for example, two jobs reading the same card at once.
+- **Several copies at once, measured** (Paul, 2026-12-09: seven old drives to a NAS over 10 GbE, one
+  at a time used a tenth of the link). Preferences › General › *Copies at the same time*: Automatic
+  (default), one after the other (the old rule), or 2–8. Automatic: before a batch, `SpeedProbe` writes to
+  each destination nobody is writing to (one stream, then four, ~2.5 s each, flushed, random bytes;
+  hidden `.replica-speedtest-*` files at the volume's root when writable, else in the folder, removed at
+  once and at the next probe; measured again after 30 min) and, when there is a choice, reads each
+  queued source for 2 s (uncached). `ParallelPlanner` then starts copies in queue order: never two
+  from one device (whole disk, or server for a share); a destination not faster with four writers
+  than with one (+15 %), or not measured, gets one copy at a time; one that is gets another while
+  the copies to it leave room for half of the new one's expected rate (min of its source and the
+  destination's one-stream speed; a copy reading back counts half); at most 8. Re-planned when a copy
+  ends, reaches read-back, or is queued. The speed check is shown above the transfers.
+- **One speed chart per tab** (OFFLOAD, COPY), for every copy running at once together — the TAPE
+  session chart: copied (violet) and read back (green), averages dashed, a tick per copy starting, the
+  destinations' measured capacity dotted; a batch starts when a copy starts with none running; hidden
+  or shown with one button (remembered).
 - **Journal** in SQLite, per job and per file, with byte offsets. Resume continues a
   partial file and appends to the *same* MHL generation, unlike OffShoot (new log) and
   ShotPut (partial MHL).

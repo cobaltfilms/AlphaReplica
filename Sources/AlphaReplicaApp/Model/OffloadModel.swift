@@ -67,6 +67,11 @@ final class TransferJob: ObservableObject, Identifiable {
     /// Uploads of this card to cloud destinations: they start from its sealed drive copy.
     @Published var cloud: [CloudJob] = []
     var startedAt: Date?
+    /// Several copies at once (`ParallelPlanner`): what this copy reads from and writes to, as devices
+    /// (a disk, a server), and what it was expected to send when it started.
+    var sourceDevice: String?
+    var destinationDevices: [String] = []
+    var plannedRate: Double = 0
     /// When the current phase started and where each lane stood then — rates and time left per phase.
     private(set) var phaseStartedAt: Date?
     private(set) var phaseBaseline: [UInt64] = []
@@ -187,8 +192,8 @@ final class OffloadModel: ObservableObject {
     private let unreadableMonitor = UnreadableCardMonitor()
     /// Cards in a reader that macOS could not mount (blank, foreign, or failing).
     @Published var unreadableCards: [UnreadableCard] = []
-    private var engine: CopyEngine?
-    private var running = false
+    /// The copies running, one engine each (several at once, see `runNext`).
+    private var engines: [UUID: CopyEngine] = [:]
     private let persist: Bool
     /// Where certificates go. Tests and the self-test point it at a temporary folder.
     var reportsFolder = AppSettings.reportsFolder
@@ -768,31 +773,163 @@ final class OffloadModel: ObservableObject {
         }
     }
 
-    /// One job at a time: cards usually share destination drives, and two
-    /// writers on one RAID are slower than one after the other.
+    /// Starts what can start now. Automatic (`copiesAtOnce` 0): the speed of the destinations, and of
+    /// the sources when there is a choice, is measured first (`SpeedProbe`, a few seconds, while nothing
+    /// else uses them), then `ParallelPlanner` runs as many copies as the destinations take — one per
+    /// source drive, one at a time on a drive that is slower with two writers. 1: one after the other.
     private func runNext() {
-        guard !running, let job = jobs.last(where: { $0.state == .queued }) else { return }
-        // Shares AlphaReplica mounted: make sure they are there before writing.
-        for id in job.destinationIDs {
-            if let d = destination(id), !isOnline(d), let r = d.remoteURL { _ = try? SMB.mount(r, user: d.remoteUser, password: nil) }
+        guard !measuring else { return }
+        let queued = Array(jobs.reversed().filter { $0.state == .queued })      // oldest first
+        guard !queued.isEmpty else { return }
+        let running = jobs.filter { $0.state == .running && !$0.spec.destinations.isEmpty }
+        // Shares AlphaReplica mounted: make sure they are there before measuring or writing.
+        for job in queued {
+            for id in job.destinationIDs {
+                if let d = destination(id), !isOnline(d), let r = d.remoteURL { _ = try? SMB.mount(r, user: d.remoteUser, password: nil) }
+            }
+            identifyDevices(job)
         }
-        running = true
+        let limit = settings.copiesAtOnce
+        if limit == 1 {
+            if running.isEmpty { start(queued[0], rate: 0, beside: 0) }
+            return
+        }
+        let runs = running.map { j in
+            ParallelPlanner.Running(sourceDevice: j.sourceDevice ?? j.sourceID, destinations: j.destinationDevices,
+                                    rate: j.phase == .copying || j.phase == .scanning ? j.plannedRate : j.plannedRate / 2)
+        }
+        let candidates = queued.map { j in
+            ParallelPlanner.Candidate(id: j.id, sourceDevice: j.sourceDevice ?? j.sourceID, destinations: j.destinationDevices,
+                                      sourceRate: readSpeeds[j.sourceID].flatMap { $0 > 0 ? $0 : nil })
+        }
+        let picks: [UUID]
+        let capacities = writeSpeeds.mapValues(\.speed)
+        if limit == 0 {
+            if measureIfNeeded(queued: queued, running: runs) { return }
+            picks = ParallelPlanner.pick(queued: candidates, running: runs, capacities: capacities, limit: Self.automaticLimit)
+        } else {
+            picks = ParallelPlanner.pickFixed(queued: candidates, running: runs, limit: limit)
+        }
+        var beside = running.count
+        for id in picks {
+            guard let job = queued.first(where: { $0.id == id }), let c = candidates.first(where: { $0.id == id }) else { continue }
+            start(job, rate: ParallelPlanner.expectedRate(c, capacities: capacities), beside: beside)
+            beside += 1
+        }
+    }
+
+    /// No more copies at once than this, measured or not.
+    static let automaticLimit = 8
+
+    /// Measured write speeds, per destination device, and when (measured again after half an hour,
+    /// when nothing is writing there).
+    private var writeSpeeds: [String: (speed: SpeedProbe.WriteSpeed, at: Date)] = [:]
+    /// Measured read speeds per source (0: could not be measured).
+    private var readSpeeds: [String: Double] = [:]
+    private var measuring = false
+    /// What the last speed check found, in words, shown above the transfers.
+    @Published var speedCheck: String?
+
+    private func identifyDevices(_ job: TransferJob) {
+        guard job.sourceDevice == nil else { return }
+        job.sourceDevice = SpeedProbe.deviceKey(job.spec.source)
+        job.destinationDevices = zip(job.destinationIDs, job.spec.destinations).map { id, url in
+            SpeedProbe.deviceKey(destination(id)?.url ?? Self.existingAncestor(url))
+        }
+    }
+
+    nonisolated static func existingAncestor(_ url: URL) -> URL {
+        var u = url
+        while !FileManager.default.fileExists(atPath: u.path) && u.pathComponents.count > 1 { u = u.deletingLastPathComponent() }
+        return u
+    }
+
+    /// Starts measuring what the planner needs and has not got: destinations nobody is writing to
+    /// (never measured, or more than half an hour ago), and sources not read by a running copy.
+    /// True while it measures: `runNext` is called again when it is done.
+    private func measureIfNeeded(queued: [TransferJob], running: [ParallelPlanner.Running]) -> Bool {
+        let busyDest = Set(running.flatMap(\.destinations)), busySource = Set(running.map(\.sourceDevice))
+        var dests: [String: (url: URL, name: String)] = [:]
+        for j in queued {
+            for (key, id) in zip(j.destinationDevices, j.destinationIDs) where dests[key] == nil && !busyDest.contains(key) {
+                if let w = writeSpeeds[key], Date().timeIntervalSince(w.at) < 1800 { continue }
+                if let d = destination(id), isOnline(d) { dests[key] = (d.url, d.name) }
+            }
+        }
+        // A source is worth measuring only when there is a choice to make.
+        var sources: [String: (url: URL, name: String)] = [:]
+        if queued.count > 1 || !running.isEmpty {
+            for j in queued where readSpeeds[j.sourceID] == nil && !busySource.contains(j.sourceDevice ?? j.sourceID) {
+                sources[j.sourceID] = (j.spec.source, j.label)
+            }
+        }
+        guard !dests.isEmpty || !sources.isEmpty else { return false }
+        measuring = true
+        let names = dests.values.map(\.name).sorted() + sources.values.map(\.name).sorted()
+        speedCheck = "Measuring the speed of \(names.joined(separator: ", "))…"
+        let destList = Array(dests), sourceList = Array(sources)
+        Task.detached(priority: .userInitiated) {
+            // All at once: each source is its own drive, and a destination is measured with its writers together.
+            let w = Locked<[String: SpeedProbe.WriteSpeed?]>([:]), r = Locked<[String: Double]>([:])
+            let work: [@Sendable () -> Void] = destList.map { key, d in { let s = SpeedProbe.writeSpeed(d.url); w.mutate { $0[key] = s } } }
+                + sourceList.map { id, s in { let v = SpeedProbe.readSpeed(s.url) ?? 0; r.mutate { $0[id] = v } } }
+            DispatchQueue.concurrentPerform(iterations: work.count) { work[$0]() }
+            let writes = w.get(), reads = r.get()
+            await MainActor.run {
+                let now = Date()
+                for (key, s) in writes { self.writeSpeeds[key] = (s ?? SpeedProbe.WriteSpeed(single: 0, parallel: 0, streams: 1), now) }
+                for (id, v) in reads { self.readSpeeds[id] = v }
+                self.speedCheck = self.describeSpeeds(destinations: destList.map { ($0.key, $0.value.name) }, sources: sourceList.map { ($0.key, $0.value.name) })
+                self.measuring = false
+                self.runNext()
+            }
+        }
+        return true
+    }
+
+    private func describeSpeeds(destinations: [(key: String, name: String)], sources: [(id: String, name: String)]) -> String {
+        func mb(_ v: Double) -> String { "\(Int((v / 1e6).rounded())) MB/s" }
+        var parts: [String] = []
+        for (key, name) in destinations.sorted(by: { $0.name < $1.name }) {
+            guard let s = writeSpeeds[key]?.speed, s.single > 0 else { parts.append("\(name): could not be measured, one copy at a time"); continue }
+            parts.append(s.takesSeveral ? "\(name) takes \(mb(s.parallel)) with \(s.streams) copies (\(mb(s.single)) with one)"
+                                        : "\(name) \(mb(s.single)), one copy at a time (\(mb(s.parallel)) with \(s.streams))")
+        }
+        let rates = sources.compactMap { readSpeeds[$0.id] }.filter { $0 > 0 }
+        if let lo = rates.min(), let hi = rates.max() {
+            parts.append(rates.count == 1 ? "source \(mb(lo))" : "\(rates.count) sources \(mb(lo))–\(mb(hi))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func start(_ job: TransferJob, rate: Double, beside: Int) {
         job.state = .running
         job.startedAt = Date()
-        selectedJobID = job.id
+        job.plannedRate = rate
+        if beside > 0 {
+            job.append("Started beside \(beside) other cop\(beside == 1 ? "y" : "ies")"
+                       + (readSpeeds[job.sourceID].map { $0 > 0 ? " · the source reads \(Int(($0 / 1e6).rounded())) MB/s" : "" } ?? ""))
+        }
+        if selectedJobID == nil || jobs.first(where: { $0.id == selectedJobID })?.state != .running { selectedJobID = job.id }
         let engine = CopyEngine(journal: journal)
-        self.engine = engine
+        engines[job.id] = engine
+        beginMeter(job, beside: beside)
         let spec = job.spec
         Task.detached(priority: .userInitiated) {
             let pending = Locked<CopyProgress?>(nil)
             let flush = { @Sendable in
-                DispatchQueue.main.async { if let p = pending.take() { job.update(p) } }
+                DispatchQueue.main.async { if let p = pending.take() { job.update(p); MainActor.assumeIsolated { self.meter(job, p) } } }
             }
             do {
                 let r = try engine.run(spec) { e in
                     switch e {
                     case .progress(let p): pending.set(p); flush()
-                    case .phase(let ph): DispatchQueue.main.async { job.phase = ph; if ph != .done { job.append(Self.phaseText(ph)) } }
+                    case .phase(let ph):
+                        DispatchQueue.main.async {
+                            job.phase = ph; if ph != .done { job.append(Self.phaseText(ph)) }
+                            // Reading back writes nothing: room for another copy, perhaps.
+                            if ph == .verifying { MainActor.assumeIsolated { self.runNext() } }
+                        }
                     case .warning(let w): DispatchQueue.main.async { job.append(w, .warning) }
                     case .fileFailed(let d, let f): DispatchQueue.main.async { job.append("Destination \(d + 1): \(f)", .error) }
                     }
@@ -808,12 +945,50 @@ final class OffloadModel: ObservableObject {
                         self.noteSourceHealth(job, h)
                     }
                     Notifier.post(title: "\(job.label) stopped", body: "\(error)", failure: true, settings: self.settings.notifications)
-                    self.running = false
-                    self.engine = nil
-                    self.runNext()
+                    self.ended(job)
                 }
             }
         }
+    }
+
+    /// A copy is over (sealed, failed or stopped): its engine goes, the next ones may start.
+    private func ended(_ job: TransferJob) {
+        engines[job.id] = nil
+        meters[job.mode]?.finish(job: job.id)
+        runNext()
+    }
+
+    // MARK: Speed chart
+
+    private var meters: [SourceMode: ThroughputHistory] = [:]
+    private var meterTicker: Timer?
+    /// The speed of every copy running at once, per tab, for the chart above the transfers.
+    @Published var throughput: [SourceMode: ThroughputHistory] = [:]
+
+    private func beginMeter(_ job: TransferJob, beside: Int) {
+        let others = jobs.filter { $0.id != job.id && $0.mode == job.mode && $0.state == .running && !$0.spec.destinations.isEmpty }
+        var m = meters[job.mode] ?? ThroughputHistory()
+        m.begin(job: job.id, label: job.label, othersRunning: others.count)
+        // What the batch's destinations were measured to take, all writers together.
+        let keys = Set((others + [job]).flatMap(\.destinationDevices))
+        let caps = keys.compactMap { writeSpeeds[$0]?.speed.capacity }.filter { $0 > 0 }
+        m.capacity = caps.isEmpty ? nil : caps.reduce(0, +)
+        meters[job.mode] = m
+        throughput = meters
+        guard meterTicker == nil else { return }
+        meterTicker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tickMeters() }
+        }
+    }
+
+    private func meter(_ job: TransferJob, _ p: CopyProgress) { meters[job.mode]?.update(job: job.id, p) }
+
+    private func tickMeters() {
+        for mode in SourceMode.allCases where meters[mode] != nil {
+            meters[mode]?.tick(running: jobs.filter { $0.mode == mode && $0.state == .running && !$0.spec.destinations.isEmpty }.count)
+        }
+        if throughput != meters { throughput = meters }
+        if !jobs.contains(where: { $0.state == .running }) { meterTicker?.invalidate(); meterTicker = nil }
     }
 
     nonisolated static func phaseText(_ p: CopyPhase) -> String {
@@ -879,14 +1054,14 @@ final class OffloadModel: ObservableObject {
                       failure: !ok, settings: settings.notifications)
 
         releaseCloudJobs(of: job, result: r)
+        engines[job.id] = nil
+        meters[job.mode]?.finish(job: job.id)
         let rule = job.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
         let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && job.preset.ejectWhenSealed)
         if ok, wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable,
            !jobs.contains(where: { $0.sourceID == s.id && $0.isActive }) {
             eject(s, force: true)
         }
-        running = false
-        engine = nil
         runNext()
     }
 
@@ -989,7 +1164,7 @@ final class OffloadModel: ObservableObject {
     }
 
     func stop() {
-        engine?.cancel()
+        for e in engines.values { e.cancel() }
         stopCloud()
         for j in jobs where j.state == .queued { j.state = .interrupted; j.append("Not started", .warning) }
     }
@@ -1161,6 +1336,8 @@ final class Locked<T>: @unchecked Sendable {
     func get() -> T { l.lock(); defer { l.unlock() }; return v }
     /// Replace the value and return the previous one, atomically.
     func exchange(_ n: T) -> T { l.lock(); defer { l.unlock() }; let old = v; v = n; return old }
+    /// Change the value in place, atomically.
+    func mutate(_ f: (inout T) -> Void) { l.lock(); defer { l.unlock() }; f(&v) }
 }
 
 extension Locked where T == CopyProgress? {
