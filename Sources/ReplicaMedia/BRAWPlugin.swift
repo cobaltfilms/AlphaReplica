@@ -84,12 +84,22 @@ public enum BRAWPlugin {
         defer { try? fm.removeItem(at: work) }
         let exe = out.appendingPathComponent("braw-replica")
         let include = sdk.appendingPathComponent("Include")
-        let (rc, log) = Tool.run(URL(fileURLWithPath: "/usr/bin/xcrun"),
-                                 ["clang++", "-std=c++17", "-fobjc-arc", "-O2", "-arch", "arm64", "-arch", "x86_64",
-                                  "-I", include.path, main.path, include.appendingPathComponent("BlackmagicRawAPIDispatch.cpp").path,
-                                  "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "CoreFoundation",
-                                  "-o", exe.path], timeout: 600)
-        guard rc == 0 else { throw Failure("The plugin did not build: \(compilerProblem(String(decoding: log, as: UTF8.self)))") }
+        func compile(_ extra: [String]) -> (Int32, String) {
+            let (rc, log) = Tool.run(URL(fileURLWithPath: "/usr/bin/xcrun"),
+                                     ["clang++", "-std=c++17", "-fobjc-arc", "-O2", "-arch", "arm64", "-arch", "x86_64"] + extra
+                                     + ["-I", include.path, main.path, include.appendingPathComponent("BlackmagicRawAPIDispatch.cpp").path,
+                                        "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "ImageIO", "-framework", "CoreFoundation",
+                                        "-o", exe.path], timeout: 600)
+            return (rc, String(decoding: log, as: UTF8.self))
+        }
+        var (rc, log) = compile([])
+        // Command line tools updated over an older install can keep a stale, nearly empty
+        // CommandLineTools/usr/include/c++/v1, which clang then takes for the C++ library: "'atomic'
+        // file not found" (Paul, 2026-12-09, with SDK 6.1). The macOS SDK has the real one.
+        if rc != 0, let headers = Self.standardLibraryHeaders(), Self.missesStandardHeader(log) {
+            (rc, log) = compile(["-nostdinc++", "-isystem", headers.path])
+        }
+        guard rc == 0 else { throw Failure("The plugin did not build: \(compilerProblem(log))") }
 
         try fm.copyItem(at: manifest, to: out.appendingPathComponent("plugin.json"))
         let licence = source.appendingPathComponent("LICENSE")
@@ -116,6 +126,24 @@ public enum BRAWPlugin {
         return installed
     }
 
+    /// The C++ standard library headers of the macOS SDK in use (`xcrun --show-sdk-path`).
+    static func standardLibraryHeaders() -> URL? {
+        let (rc, out) = Tool.run(URL(fileURLWithPath: "/usr/bin/xcrun"), ["--show-sdk-path"], timeout: 30)
+        let path = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard rc == 0, !path.isEmpty else { return nil }
+        let v1 = URL(fileURLWithPath: path).appendingPathComponent("usr/include/c++/v1", isDirectory: true)
+        return FileManager.default.fileExists(atPath: v1.appendingPathComponent("atomic").path) ? v1 : nil
+    }
+
+    /// A standard C++ header (`<atomic>`, `<vector>`…: no extension) that the compiler could not find.
+    static func missesStandardHeader(_ log: String) -> Bool {
+        log.split(whereSeparator: \.isNewline).contains { line in
+            guard line.contains("file not found"), let open = line.firstIndex(of: "'") else { return false }
+            let name = line[line.index(after: open)...].prefix { $0 != "'" }
+            return !name.isEmpty && !name.contains(".") && !name.contains("/")
+        }
+    }
+
     /// The compiler's first error, in words a user can act on.
     static func compilerProblem(_ log: String) -> String {
         if log.contains("agree to the Xcode") || log.contains("Xcode license") || log.contains("xcodebuild -license") {
@@ -123,6 +151,9 @@ public enum BRAWPlugin {
         }
         if log.contains("invalid active developer path") || log.contains("xcrun: error") {
             return "Apple's command line tools are missing or broken. Install them again, then build again."
+        }
+        if missesStandardHeader(log) {
+            return "Apple's command line tools are incomplete (the C++ library cannot be found). Install them again (xcode-select --install), or install Xcode, then build again."
         }
         let lines = log.split(whereSeparator: \.isNewline).map(String.init)
         if let e = lines.first(where: { $0.contains("error:") }) {

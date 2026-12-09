@@ -36,6 +36,14 @@ final class BRAWPluginTests: XCTestCase {
         let e = BRAWPlugin.compilerProblem("main.mm:174:22: error: variable type 'Callback' is an abstract class\n  174 | Callback cb;\n1 error generated.")
         XCTAssertTrue(e.hasPrefix("variable type 'Callback' is an abstract class"), e)
         XCTAssertTrue(e.contains("SDK may be newer"), e)
+        // Paul, 2026-12-09: a stale C++ folder in the command line tools hides the SDK's.
+        let stale = "BlackmagicRawAPIDispatch.cpp:3:10: fatal error: 'atomic' file not found\n    3 | #include <atomic>\n1 error generated."
+        XCTAssertTrue(BRAWPlugin.missesStandardHeader(stale))
+        XCTAssertTrue(BRAWPlugin.compilerProblem(stale).contains("command line tools are incomplete"))
+        XCTAssertFalse(BRAWPlugin.missesStandardHeader("main.mm:1:10: fatal error: 'BlackmagicRawAPI.h' file not found"))
+        XCTAssertFalse(BRAWPlugin.missesStandardHeader("main.mm:1:10: fatal error: 'CoreFoundation/CoreFoundation.h' file not found"))
+        // This Mac's SDK has the real headers (Xcode or healthy command line tools).
+        XCTAssertNotNil(BRAWPlugin.standardLibraryHeaders())
     }
 
     func testNoSDKNoBuild() {
