@@ -171,7 +171,9 @@ public enum CertificatePDF {
                                     : c.verification.hasPrefix("Provider") ? "Provider checksum (\(c.upload?.checkedWith ?? "?"))"
                                     : "Read-back") + (c.rereadSource ? " + source re-read" : "")),
                 ("Operator", c.operatorName.isEmpty ? "—" : c.operatorName), ("Duration", String(format: "%.0f s · %@", c.seconds, rate)),
-            ]
+            ] + (c.transcode.map { t in
+                [("Encoded", "ARRIRAW → HDE · \(ByteCount.format(t.sourceBytes)) → \(ByteCount.format(c.byteCount))"), ("Transcoder", t.transcoder)]
+            } ?? [])
             let cols = 4
             let cw = width / CGFloat(cols)
             let rowH: CGFloat = 30
@@ -193,7 +195,10 @@ public enum CertificatePDF {
             let sealedDests = c.destinations.filter { $0.state == "sealed" }
             let body: String
             let providerOK = c.providerVerified
-            if c.sealed {
+            if c.sealed, let t = c.transcode {
+                body = "The card's \(t.clips) ARRIRAW clip\(t.clips == 1 ? " was" : "s were") encoded once to HDE (lossless) by \(t.transcoder), which wrote \(c.destinations.count == 1 ? "the destination" : "all \(c.destinations.count) destinations") at the same time. All \(c.fileCount) files were read back and matched the checksums the transcoder computed as it wrote them (the card's other files: the checksums read from the card). Each destination carries an ASC MHL generation recording them. The ARRIRAW exists only on the card: keep it until the HDE has passed QC."
+                    + (c.upload.map { $0.files > 0 ? " \($0.files) files (\(ByteCount.format($0.bytes))) were sent to the cloud and downloaded again to check them." : "" } ?? "")
+            } else if c.sealed {
                 body = "All \(c.fileCount) files were read back from \(c.destinations.count == 1 ? "the destination" : "all \(c.destinations.count) destinations") and matched the source checksums. Each destination carries an ASC MHL generation recording them."
                     + (c.upload.map { $0.files > 0 ? " \($0.files) files (\(ByteCount.format($0.bytes))) were sent to the cloud and downloaded again to check them." : "" } ?? "")
             } else if providerOK {
@@ -335,9 +340,10 @@ public enum CertificatePDF {
             need(40)
             headerRow()
             for f in c.files {
-                let h = max(10, measure(f.path, font: mono(6.5), width: pathW - 6, wrap: .chars) + 2)
+                let shown = f.encodedFrom.map { f.path + "  ← " + ($0 as NSString).lastPathComponent } ?? f.path
+                let h = max(10, measure(shown, font: mono(6.5), width: pathW - 6, wrap: .chars) + 2)
                 if y + h > bottom { newPage(); headerRow() }
-                text(f.path, at: CGPoint(x: margin, y: y), font: mono(6.5), width: pathW - 6, wrap: .chars)
+                text(shown, at: CGPoint(x: margin, y: y), font: mono(6.5), width: pathW - 6, wrap: .chars)
                 text(ByteCount.format(f.size), at: CGPoint(x: margin + pathW, y: y), font: mono(6.5), width: sizeW - 6, align: .right)
                 for (i, a) in algos.enumerated() {
                     text(f.hashes[a] ?? "—", at: CGPoint(x: margin + pathW + sizeW + 8 + CGFloat(i) * hashW, y: y), font: mono(6.5), color: ink2, width: hashW, wrap: .chars)

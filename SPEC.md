@@ -278,21 +278,38 @@ Source: ARRI's *ARRIRAW HDE Transcoder Quick Guide 1.6.4*.
   - Accepted input is only "new style" MXF/ARRIRAW (RDD 54/55). The codec identifier
     `a` in the clip name becomes `h` (`…_a12NR.mxf` → `…_h12NR.mxf`).
   - The transcoder also patches the ALE file.
-- **Pipeline:**
-  1. Offload the ARRIRAW card as usual and seal it on the primary RAID. The original is
-     safe before anything is transcoded.
-  2. Run HDE **once** from the sealed RAID copy:
-     `arrirawhde -c m2-xxh128 -r <report.json> -i <RAID/A_0001_12NR> -o <staging>`.
-  3. AlphaReplica copies `<staging>` to the HDE destinations (NAS, LTO session, shuttle)
-     with its normal engine: read-back, seal, certificate.
+- **Offload as HDE** (project option "Offload ARRIRAW as HDE", Paul 2026-12-09: the point of
+  HDE is the space it saves, so the destinations get the HDE *instead of* the ARRIRAW,
+  every destination, clouds included). `HDEOffloadEngine`:
+  1. `arrirawhde -c m2-<first checksum> -r <report> -i <card folder> -o <dest 1> -o <dest 2> …`
+     for each folder of the card that holds clips: the card is read once and every
+     destination is written in the same pass, with identical bytes (measured with 1.6.4:
+     same checksums on every output). The card's other files are copied by AlphaReplica.
+  2. Each destination is written as `<card>.replica-partial` and takes the card's name only
+     once sealed; a stopped encode starts again (no resume: a new encode, new checksums).
+  3. Read-back: HDE files against the checksums `arrirawhde` wrote as it wrote them (its
+     ASC MHL, one per folder it writes), the other files against the card, every
+     destination against the first; then our ASC MHL generation at the destination's root.
+  4. The certificate lists the HDE files, each with the ARRIRAW clip it came from, the
+     transcoder and its version, and the card size → HDE size.
+  - Measured on 3 real ALEXA 35 clips (2026-12-09): 4.52 GB → 2.71 GB (−40 %), about
+    1.5 GB/s from an SSD. The transcoder copies hidden files (`._*`, `.fseventsd`) of a
+    folder: they are removed before the read-back.
+  - Checked by Paul (2026-12-09): the HDE clips of a test card, graded in DaVinci Resolve 21
+    (ACES), match their ARRIRAW originals.
+  - `art-cmd verify <clip>` passes on HDE (frame CRCs). Comparing an ARRIRAW clip with its
+    HDE (`verify` with two inputs) does not prove the picture identical: HDE stores the
+    checksums of its compressed frames. Losslessness is ARRI's guarantee.
+- **Create HDE** (kept, for a card already offloaded as ARRIRAW): encodes once from the sealed
+  RAID copy into `<card>_HDE` beside it and copies that to the other drives. It adds the
+  HDE beside the ARRIRAW; it never deletes the ARRIRAW.
 - **Why encode once:** every encode writes a new MXF Instance UID, so two runs give two
-  different checksums for the same clip. Encoding once and fanning out with our engine
-  keeps one hash per clip everywhere.
+  different checksums for the same clip.
 - **The ASC MHL chain breaks by design:** the HDE files are new files. The certificate
-  records the link instead: ARRIRAW clip and hash → HDE clip and hash, plus the
-  transcoder's JSON report.
-- **QC gate:** ARRI recommends keeping the ARRIRAW until the HDE has passed QC. The UI
-  never offers to delete the ARRIRAW originals until a human ticks "HDE QC passed".
+  records the link instead (ARRIRAW clip → HDE clip and hash).
+- **QC gate:** ARRI recommends keeping the ARRIRAW until the HDE has passed QC. With the
+  HDE offload the ARRIRAW is only on the card: the log and the certificate say so. The UI
+  never offers to delete ARRIRAW originals until a human ticks "HDE QC passed" (to do).
   HDE files also carry an image CRC; validate it when ARRI's tools expose it.
 - **The Codex Device Manager path also works:**
   - CDM presents ARRIRAW media as a virtual HDE volume, so AlphaReplica can offload from
@@ -1328,7 +1345,8 @@ Not every use needs a project: only OFFLOAD has one.
 - **Two uploads to one OAuth account at once** (Drive, OneDrive, Box): each rclone process may refresh the
   token and rewrite the accounts file. Check that rclone keeps it consistent (Box refresh tokens are
   single-use); if not, run uploads to the same OAuth account one after the other.
-- **HDE folders** (Create HDE) are copied to the other drives but not yet to the cloud destinations.
+- **HDE folders** (Create HDE) are copied to the other drives but not yet to the cloud destinations
+  (an HDE offload sends its HDE to the clouds like any sealed card).
 - **Automatic updates** ✅ 2026-12-02 (Paul): AlphaShared's reviewed updater (public GitHub feed, no token,
   Developer ID + team + notarization + version gate) with AlphaNote's install-location fix, kept in
   `Sources/ReplicaUpdate` until AlphaShared is public (then: depend on the package, same appcast format).

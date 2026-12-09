@@ -19,6 +19,9 @@ public struct Preset: Codable, Equatable, Sendable {
     public var dayRolloverHour: Int
     /// Shoot cards: add stills and clip metadata to the certificate.
     public var pictureReport: Bool = true
+    /// Cards of ARRIRAW clips are offloaded as HDE: every destination gets the HDE only, encoded once
+    /// from the card by ARRI's `arrirawhde` (`HDEOffloadEngine`). Off by default.
+    public var hdeOffload: Bool = false
 
     public init(name: String = "Default",
                 folderTemplate: FolderTemplate = FolderTemplate("{project}/{shootday}_{date:yyMMdd}/{media}/{card}"),
@@ -44,6 +47,7 @@ public struct Preset: Codable, Equatable, Sendable {
         ejectWhenSealed = try c.decodeIfPresent(Bool.self, forKey: .ejectWhenSealed) ?? base.ejectWhenSealed
         dayRolloverHour = try c.decodeIfPresent(Int.self, forKey: .dayRolloverHour) ?? base.dayRolloverHour
         pictureReport = try c.decodeIfPresent(Bool.self, forKey: .pictureReport) ?? true
+        hdeOffload = try c.decodeIfPresent(Bool.self, forKey: .hdeOffload) ?? false
     }
 
     public func copyOptions(authors: [String]) -> CopyOptions {

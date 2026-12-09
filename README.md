@@ -49,8 +49,11 @@ copy certificate and a picture report. GPL-3.0.
   by the same Developer ID team, notarized and newer, never while copies run
   ([docs/releasing.md](docs/releasing.md)). The update window shows the notes of every version since
   the running one; *Help › Release Notes…* lists them all.
-- **ARRIRAW → HDE** — "Create HDE" on a sealed ALEXA 35/265 card, via ARRI's `arrirawhde`
-  (installed by the user): encoded once from the RAID copy, then copied and sealed elsewhere.
+- **ARRIRAW → HDE** — with "Offload ARRIRAW as HDE" (project), an ALEXA 35/265 card is offloaded as
+  HDE: ARRI's `arrirawhde` (installed by the user) reads the card once and writes the HDE to every
+  destination at the same time; each is read back against the transcoder's checksums and sealed.
+  The destinations never hold the ARRIRAW (about 40 % less space). "Create HDE" on a card already
+  sealed as ARRIRAW adds its HDE beside it.
 
 ## Build & test
 

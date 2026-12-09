@@ -188,7 +188,7 @@ struct SourceCard: View {
 
     var subtitle: String {
         if source.isFolder { return source.url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~") }
-        let what = source.info.formatDescription
+        let what = source.info.formatDescription + (model.offloadsAsHDE(source) ? " → HDE" : "")
         return source.name == source.label ? what : "\(source.name) · \(what)"
     }
 
@@ -605,6 +605,19 @@ struct SettingsPanel: View {
                     }
                 }
                 .toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+            }
+
+            if mode == .offload {
+                SectionLabel(title: "ARRIRAW", note: "ALEXA 35, 265")
+                Toggle("Offload ARRIRAW as HDE", isOn: preset.hdeOffload).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.vertical, 2)
+                    .help("HDE is lossless and about 40 % smaller. ARRI's transcoder reads each card once and writes the HDE to every destination at the same time.")
+                Text(ARRIHDE.tool == nil
+                     ? "ARRI's arrirawhde is not installed: copy it to /usr/local/bin (ARRIRAW HDE Transcoder, free from arri.com)."
+                     : preset.wrappedValue.hdeOffload
+                        ? "Every destination gets the HDE only, read back and sealed. The ARRIRAW stays on the card: keep it until the HDE has passed QC."
+                        : "Lossless, about 40 % smaller. Every destination would get the HDE only, encoded once from the card.")
+                    .font(Theme.ui(10.5)).foregroundStyle(ARRIHDE.tool == nil && preset.wrappedValue.hdeOffload ? Theme.warn : Theme.t3)
+                    .padding(.leading, 32).padding(.trailing, 12).padding(.vertical, 2).fixedSize(horizontal: false, vertical: true)
             }
 
             SectionLabel(title: "After seal")

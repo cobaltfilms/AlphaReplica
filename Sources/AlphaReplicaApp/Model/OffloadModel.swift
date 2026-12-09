@@ -56,6 +56,8 @@ final class TransferJob: ObservableObject, Identifiable {
     /// The card's identity, to record it if it turns out to be failing.
     var cardIdentity: CardIdentity?
     var preset = Preset()
+    /// ARRIRAW offloaded as HDE (`HDEOffloadEngine`): the destinations get the HDE only.
+    var hdeOffload = false
     @Published var state: State = .queued
     @Published var phase: CopyPhase = .scanning
     @Published var progress: CopyProgress?
@@ -195,7 +197,7 @@ final class OffloadModel: ObservableObject {
     /// Cards in a reader that macOS could not mount (blank, foreign, or failing).
     @Published var unreadableCards: [UnreadableCard] = []
     /// The copies running, one engine each (several at once, see `runNext`).
-    private var engines: [UUID: CopyEngine] = [:]
+    private var engines: [UUID: CopyRunner] = [:]
     private let persist: Bool
     /// Where certificates go. Tests and the self-test point it at a temporary folder.
     var reportsFolder = AppSettings.reportsFolder
@@ -739,6 +741,11 @@ final class OffloadModel: ObservableObject {
         guard !all.isEmpty else { return }
         let dests = all.filter { !$0.isCloud }
         let clouds = all.filter(\.isCloud)
+        // Clouds get the first sealed drive copy; with no drive they would get the card itself, as ARRIRAW.
+        if offloadsAsHDE(s) && dests.isEmpty {
+            lastError = "\(s.label): the project offloads ARRIRAW as HDE, and the HDE is encoded onto a drive before it goes to the cloud. Link the card to a drive or folder too."
+            return
+        }
         let rel = relativePath(for: s)
         let preset = settings.preset(for: s.mode)
         var opts = preset.copyOptions(authors: author(for: s.mode).map { [$0] } ?? [])
@@ -754,12 +761,16 @@ final class OffloadModel: ObservableObject {
         job.project = s.mode == .offload ? settings.project : nil
         job.preset = preset
         job.cardIdentity = s.identity
+        job.hdeOffload = offloadsAsHDE(s)
         if s.mode == .offload, let day = template(for: s.mode).dayFolder(context(for: s)), rel.hasPrefix(day + "/") {
             job.dayFolders = dests.map { $0.url.appendingPathComponent(day, isDirectory: true) }
         }
         job.cloud = makeCloudJobs(for: s, destinations: clouds, options: opts, relativePath: rel)
         job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(all.map(\.name).joined(separator: ", "))/\(rel)")
         if opts.incremental { job.append("Incremental: files already sealed on the destinations are kept as they are") }
+        if job.hdeOffload {
+            job.append("ARRIRAW → HDE: encoded once from the card by ARRI's arrirawhde, to every destination at the same time; the destinations get the HDE only")
+        }
         if !clouds.isEmpty && !dests.isEmpty {
             job.append("☁ \(clouds.map(\.name).joined(separator: ", ")): sent from the first sealed drive copy, beside the next cards")
         }
@@ -950,7 +961,18 @@ final class OffloadModel: ObservableObject {
                        + (readSpeeds[job.sourceID].map { $0 > 0 ? " · the source reads \(Int(($0 / 1e6).rounded())) MB/s" : "" } ?? ""))
         }
         if selectedJobID == nil || jobs.first(where: { $0.id == selectedJobID })?.state != .running { selectedJobID = job.id }
-        let engine = CopyEngine(journal: journal)
+        let engine: CopyRunner
+        if job.hdeOffload {
+            guard let tool = ARRIHDE.tool else {
+                job.state = .interrupted
+                job.append("ARRI's arrirawhde is not installed: copy it to /usr/local/bin (ARRIRAW HDE Transcoder, free from arri.com), then press Resume. Or turn off “Offload ARRIRAW as HDE” in the project.", .error)
+                ended(job)
+                return
+            }
+            engine = HDEOffloadEngine(tool: tool, isARRIRAW: ARRIHDE.isNewStyleARRIRAW)
+        } else {
+            engine = CopyEngine(journal: journal)
+        }
         engines[job.id] = engine
         beginMeter(job, beside: beside)
         let spec = job.spec
@@ -1006,6 +1028,7 @@ final class OffloadModel: ObservableObject {
         again.preset = job.preset
         again.dayFolders = job.dayFolders
         again.cardIdentity = job.cardIdentity
+        again.hdeOffload = job.hdeOffload
         again.log = job.log
         again.append(why)
         if let i = jobs.firstIndex(where: { $0.id == job.id }) { jobs[i] = again } else { jobs.insert(again, at: 0) }
@@ -1038,7 +1061,8 @@ final class OffloadModel: ObservableObject {
         case .grow: runNext()
         case .shrink:
             // The copy started last that is still copying (never one reading back: that would be lost).
-            guard let last = copying.filter({ $0.phase == .copying || $0.phase == .scanning })
+            // Never an HDE encode: it cannot go on from where it stopped, it would start again.
+            guard let last = copying.filter({ !$0.hdeOffload && ($0.phase == .copying || $0.phase == .scanning) })
                     .max(by: { ($0.startedAt ?? .distantPast) < ($1.startedAt ?? .distantPast) }) else { return }
             let n = copying.count
             last.putBackBecause = "Put back in the queue: the destinations took more with \(n - 1) copies at once than with \(n) (\(summary)). It goes on from where it stopped."
@@ -1113,6 +1137,11 @@ final class OffloadModel: ObservableObject {
         job.state = r.isSealed ? .sealed : r.destinations.allSatisfy({ $0.state != .failed }) ? .copied : .failed
         let secs = r.finished.timeIntervalSince(r.started)
         let unchanged = r.destinations.first?.unchanged ?? 0
+        if let t = r.transcoder, let card = r.sourceByteCount, card > 0 {
+            let saved = 100 - Int((Double(r.byteCount) / Double(card) * 100).rounded())
+            job.append("HDE (\(t)): \(r.transcoded.count) ARRIRAW clip\(r.transcoded.count == 1 ? "" : "s") encoded once · card \(ByteCount.format(card)) → \(ByteCount.format(r.byteCount)) on each destination (−\(saved) %)")
+            if r.isSealed { job.append("The ARRIRAW now exists only on the card: keep it until the HDE has passed QC.", .warning) }
+        }
         job.append("\(job.state == .sealed ? "Sealed" : job.state == .copied ? "Copied (size only)" : "Not sealed") · \(r.fileCount) files"
                    + (unchanged > 0 ? " (\(unchanged) already sealed)" : "") + " · \(ByteCount.format(r.byteCount)) · \(String(format: "%.0f", secs)) s",
                    job.state == .failed ? .error : .info)
@@ -1206,9 +1235,14 @@ final class OffloadModel: ObservableObject {
 
     // MARK: ARRIRAW → HDE
 
+    /// The project offloads ARRIRAW as HDE and this source is a card of ARRIRAW clips (new style, the only ones the transcoder takes).
+    func offloadsAsHDE(_ s: SourceItem) -> Bool {
+        s.mode == .offload && settings.preset.hdeOffload && s.info.kind == .arri && s.info.formatDescription == "ARRI · MXF ARRIRAW"
+    }
+
     /// A sealed ARRIRAW card (new-style MXF) can be encoded to HDE with ARRI's transcoder.
     func canCreateHDE(_ job: TransferJob) -> Bool {
-        job.mode == .offload && job.state == .sealed && job.hde == nil &&
+        job.mode == .offload && job.state == .sealed && job.hde == nil && !job.hdeOffload &&
         (job.result?.sourceHashes.keys.contains { ARRIHDE.isNewStyleARRIRAW(($0 as NSString).lastPathComponent) } ?? false)
     }
 
@@ -1289,7 +1323,9 @@ final class OffloadModel: ObservableObject {
         again.cloud = job.cloud
         again.project = job.project
         again.preset = job.preset
-        again.append("Resuming job \(job.spec.id.uuidString)")
+        again.hdeOffload = job.hdeOffload
+        again.append(job.hdeOffload ? "Starting the HDE encode again (an encode cannot resume: each one gives new checksums)"
+                                    : "Resuming job \(job.spec.id.uuidString)")
         jobs.removeAll { $0.id == job.id }
         jobs.insert(again, at: 0)
         runNext()

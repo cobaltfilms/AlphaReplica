@@ -98,6 +98,7 @@ enum SelfTest {
         ok = automation(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok
+        ok = hdeOffloadFlow(tmp: tmp, check: check) && ok
         ok = cloudFlow(tmp: tmp, check: check) && ok
         print(ok ? "selftest passed" : "selftest FAILED")
         return ok ? 0 : 1
@@ -773,6 +774,74 @@ enum SelfTest {
         ok = check(FileManager.default.fileExists(atPath: raid.appendingPathComponent("HDE/DAY01_\(FolderTemplate.format(ShootDate.date(for: Date(), rolloverHour: 4), "yyMMdd"))/CAMERA/A_0007_1Q2X/A_0007C001_261201_101500_a1Q2X.mxf").path),
                    "ARRIRAW originals kept") && ok
         ok = check(!m.canCreateHDE(job), "HDE is never encoded twice") && ok
+        return ok
+    }
+
+    /// A project that offloads ARRIRAW as HDE: the card goes to RAID + NAS as HDE only, encoded once
+    /// (a stand-in transcoder that writes every -o and its own MHL, md5), read back, sealed, certified.
+    static func hdeOffloadFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fm = FileManager.default
+        let fake = tmp.appendingPathComponent("arrirawhde-offload")
+        try? #"""
+        #!/bin/bash
+        outs=()
+        while [ $# -gt 0 ]; do case "$1" in -r) rep="$2"; shift 2;; -i) in="$2"; shift 2;; -o) outs+=("$2"); shift 2;; *) shift;; esac; done
+        items=""
+        for f in "$in"/*_a????.mxf; do
+          b=$(basename "$f"); h=$(echo "$b" | sed -E 's/_a(....)\.mxf$/_h\1.mxf/')
+          echo "Transcoding file (1/1) $f to ${outs[0]}/$h"
+          for o in "${outs[@]}"; do mkdir -p "$o"; head -c 600 "$f" > "$o/$h"; done
+          [ -n "$items" ] && items="$items,"; items="$items{\"input\":\"$f\",\"output\":\"${outs[0]}/$h\",\"status\":\"done\"}"
+        done
+        for o in "${outs[@]}"; do
+          for f in "$in"/*.ale; do [ -f "$f" ] && sed -E 's/_a([0-9A-Za-z]{4})/_h\1/g' "$f" > "$o/$(basename "$f")"; done
+          mkdir -p "$o/ascmhl"
+          { echo '<?xml version="1.0" encoding="UTF-8"?><hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0"><creatorinfo><creationdate>2026-12-09T17:31:06+00:00</creationdate><hostname>t</hostname><tool version="9.9">arrirawhde</tool></creatorinfo><processinfo><process>in-place</process></processinfo><hashes>'
+            for f in "$o"/*; do [ -f "$f" ] && echo "<hash><path size=\"$(stat -f %z "$f")\">$(basename "$f")</path><md5 action=\"original\" hashdate=\"2026-12-09T17:31:06+00:00\">$(md5 -q "$f")</md5></hash>"; done
+            echo '</hashes></hashlist>'; } > "$o/ascmhl/0001_x.mhl"
+          printf '<?xml version="1.0" encoding="UTF-8"?><ascmhldirectory xmlns="urn:ASC:MHL:DIRECTORY:v2.0"><hashlist sequencenr="1"><path>0001_x.mhl</path></hashlist></ascmhldirectory>' > "$o/ascmhl/ascmhl_chain.xml"
+        done
+        echo "{\"items\":[$items]}" > "$rep"
+        echo "Job done, files total/processed/errors: 2/2/0"
+        """#.write(to: fake, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fake.path)
+        ARRIHDE.override = fake
+        defer { ARRIHDE.override = nil }
+
+        // As on a real card: the clips in the reel folder (the stand-in writes no C4 in its chain, so its
+        // MHL must not share the destination's root history; ARRI's real one does: HDEOffloadTests).
+        let card = tmp.appendingPathComponent("DW0002_1I7H")
+        let reel = card.appendingPathComponent("DW0002_1I7H")
+        try? fm.createDirectory(at: reel, withIntermediateDirectories: true)
+        for i in 1...2 { try? Data(repeating: UInt8(i), count: 1500).write(to: reel.appendingPathComponent("DW0002C00\(i)_251020_111956_a1I7H.mxf")) }
+        try? Data("DW0002C001_251020_111956_a1I7H.mxf\n".utf8).write(to: reel.appendingPathComponent("DW0002_1I7H_AVID.ale"))
+        let raid = tmp.appendingPathComponent("RAID5"), nas = tmp.appendingPathComponent("NAS5")
+        for d in [raid, nas] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        var s = AppSettings(); s.project.name = "HDEOFF"; s.preset.pictureReport = false
+        s.preset.algorithms = [.md5]            // the stand-in hashes with md5 -q
+        s.preset.hdeOffload = true
+        let m = OffloadModel(settings: s, persist: false, journal: nil)
+        m.reportsFolder = tmp.appendingPathComponent("Reports5")
+        m.addDestination(raid, kind: .raid); m.addDestination(nas, kind: .nas)
+        m.addSourceFolder(card, mode: .offload)
+        ok = check(m.sources.contains { m.offloadsAsHDE($0) }, "an ARRIRAW card (two-letter camera index) is marked → HDE") && ok
+        m.startPending(.offload)
+        wait(m, seconds: 30) { !m.jobs.contains(where: \.isActive) }
+        guard let job = m.jobs.first else { return check(false, "HDE offload job") }
+        ok = check(job.hdeOffload && job.state == .sealed, "ARRIRAW card offloaded as HDE, sealed on RAID and NAS (\(job.state))") && ok
+        let day = "HDEOFF/DAY01_\(FolderTemplate.format(ShootDate.date(for: Date(), rolloverHour: 4), "yyMMdd"))/CAMERA/DW0002_1I7H"
+        for d in [raid, nas] {
+            let folder = d.appendingPathComponent(day)
+            let names = (try? fm.contentsOfDirectory(atPath: folder.appendingPathComponent("DW0002_1I7H").path)) ?? []
+            ok = check(names.contains("DW0002C001_251020_111956_h1I7H.mxf") && !names.contains { $0.contains("_a1I7H.mxf") },
+                       "\(d.lastPathComponent) holds the HDE only (\(names.sorted()))") && ok
+            ok = check((try? MHLVerifier.verify(root: folder).isClean) == true, "\(d.lastPathComponent) checks out against its seal") && ok
+        }
+        let json = job.certificate.map { $0.deletingPathExtension().appendingPathExtension("json") }
+        let cert = json.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+        ok = check(cert.contains("\"transcode\"") && cert.contains("encodedFrom"), "the certificate records ARRIRAW → HDE") && ok
+        ok = check(!m.canCreateHDE(job), "no Create HDE on a card offloaded as HDE") && ok
         return ok
     }
 }

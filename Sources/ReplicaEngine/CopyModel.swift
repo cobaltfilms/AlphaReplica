@@ -206,6 +206,13 @@ public struct CopyResult: Sendable {
     public var sourceHealth = SourceHealth()
     /// Every folder read, `source` first: more than one for a merged tape item (`CopyJobSpec.mergedSources`).
     public var sources: [URL] = []
+    /// HDE offload (`HDEOffloadEngine`): each HDE clip the destinations hold → the card's ARRIRAW clip
+    /// it was encoded from. Empty for every other job.
+    public var transcoded: [String: String] = [:]
+    /// The transcoder and its version ("arrirawhde 1.6.4.47"), for an HDE offload.
+    public var transcoder: String?
+    /// What the card held, for an HDE offload (`byteCount` is what the destinations hold).
+    public var sourceByteCount: UInt64?
     /// The folders read, for a report: `source`'s path for every job but a merged one.
     public var sourceDescription: String { sources.count > 1 ? sources.map(\.path).joined(separator: " + ") : source.path }
 

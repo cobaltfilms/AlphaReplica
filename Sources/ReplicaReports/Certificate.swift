@@ -24,6 +24,16 @@ public struct Certificate: Codable, Sendable {
         public var path: String
         public var size: UInt64
         public var hashes: [String: String]
+        /// HDE offload: the card's ARRIRAW clip this HDE clip was encoded from.
+        public var encodedFrom: String?
+    }
+    /// HDE offload: the card's ARRIRAW clips were encoded to HDE on the way to the destinations.
+    public struct Transcode: Codable, Sendable {
+        /// "arrirawhde 1.6.4.47".
+        public var transcoder: String
+        public var clips: Int
+        /// What the card held; `byteCount` is what each destination holds.
+        public var sourceBytes: UInt64
     }
 
     public var reportNumber: String
@@ -54,6 +64,8 @@ public struct Certificate: Codable, Sendable {
     public var clips: [ClipInfo] = []
     /// A cloud copy: what was sent, at what rate. Nil for drives, shares and tape.
     public var upload: Upload?
+    /// HDE offload: what was encoded, and with what. Nil for every other copy.
+    public var transcode: Transcode?
 
     public struct Upload: Codable, Sendable {
         public var files: Int
@@ -102,7 +114,11 @@ public struct Certificate: Codable, Sendable {
         }
         files = result.sourceHashes.keys.sorted().map { p in
             let h = result.sourceHashes[p] ?? [:]
-            return File(path: p, size: 0, hashes: Dictionary(uniqueKeysWithValues: h.map { ($0.key.name, $0.value) }))
+            return File(path: p, size: 0, hashes: Dictionary(uniqueKeysWithValues: h.map { ($0.key.name, $0.value) }), encodedFrom: result.transcoded[p])
+        }
+        if let t = result.transcoder {
+            transcode = Transcode(transcoder: t, clips: result.transcoded.count, sourceBytes: result.sourceByteCount ?? 0)
+            if options.verification == .readBack { verification = "Read-back of every destination, against the transcoder's checksums" }
         }
         // Sizes come from the first destination's copy (identical by construction when verified).
         if let first = result.destinations.first?.url {
@@ -173,6 +189,8 @@ public struct Certificate: Codable, Sendable {
         let q = TextSafety.csvCell
         var header = ["path", "size"] + algorithms.map(q)
         header += destinations.indices.map { "destination_\($0 + 1)" }
+        // Only an HDE offload has this column (at the end, so that other readers are not moved).
+        if transcode != nil { header.append("encoded_from") }
         var lines = [header.joined(separator: ",")]
         for f in files {
             var row = [q(f.path), String(f.size)] + algorithms.map { q(f.hashes[$0] ?? "") }
@@ -180,6 +198,7 @@ public struct Certificate: Codable, Sendable {
                 let failed = d.failures.contains { $0.hasPrefix(f.path + ":") }
                 row.append(failed ? "failed" : d.state == "sealed" ? "verified" : d.state == "verified" ? "provider checksum" : d.state)
             }
+            if transcode != nil { row.append(q(f.encodedFrom ?? "")) }
             lines.append(row.joined(separator: ","))
         }
         return lines.joined(separator: "\n") + "\n"
