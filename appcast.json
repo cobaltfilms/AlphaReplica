@@ -1,7 +1,7 @@
 {
-  "version": "0.3.2",
-  "build": "0.3.2",
-  "notes": "**Several copies at once now really start, and the Blackmagic RAW plugin builds again.**\n\n### Fixed\n\n- **Several copies at once.** 0.3.1 kept one copy at a time on a destination that was not faster with four copies than with one, even when each copy sent only a third of what it takes: several drives to a NAS still ran one after the other. Now only a destination that gets slower with several copies (a single hard drive) keeps one at a time. AlphaReplica also watches the copies running: when they all go as fast as their sources allow, it starts more. Changing *Copies at the same time* in Settings starts the waiting copies at once.\n- **Blackmagic RAW plugin.** On a Mac whose command line tools kept old files from an earlier install, the plugin did not build (\"'atomic' file not found\"). AlphaReplica now builds it with the macOS SDK's own C++ library, and says so plainly if the command line tools need installing again. Tested with Blackmagic RAW SDK 6.1.",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.3.2/AlphaReplica-0.3.2.zip",
+  "version": "0.3.3",
+  "build": "0.3.3",
+  "notes": "**Copies at once, adjusted while they run.** A few seconds of writing measure a server's memory, not its disks: AlphaReplica now finds the best number of copies at once by watching what they do.\n\n### Improved\n\n- **Automatic copies at the same time.** Copies start two at a time. AlphaReplica measures the total speed for each number of copies, adds one more while that makes things faster, and goes back to fewer when fewer were faster. A copy taken out goes back in the queue and later continues from where it stopped, like Resume. If the destination slows down (another machine writing to it), AlphaReplica measures again and comes down while that helps.\n- **What it measured** shows above the transfers, for example \"2 → 150 MB/s · 3 → 182 MB/s\".",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.3.3/AlphaReplica-0.3.3.zip",
   "minimumSystemVersion": "14.0"
 }
