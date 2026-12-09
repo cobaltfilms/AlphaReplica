@@ -1,7 +1,7 @@
 {
-  "version": "0.3.3",
-  "build": "0.3.3",
-  "notes": "**Copies at once, adjusted while they run.** A few seconds of writing measure a server's memory, not its disks: AlphaReplica now finds the best number of copies at once by watching what they do.\n\n### Improved\n\n- **Automatic copies at the same time.** Copies start two at a time. AlphaReplica measures the total speed for each number of copies, adds one more while that makes things faster, and goes back to fewer when fewer were faster. A copy taken out goes back in the queue and later continues from where it stopped, like Resume. If the destination slows down (another machine writing to it), AlphaReplica measures again and comes down while that helps.\n- **What it measured** shows above the transfers, for example \"2 → 150 MB/s · 3 → 182 MB/s\".",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.3.3/AlphaReplica-0.3.3.zip",
+  "version": "0.4.0",
+  "build": "0.4.0",
+  "notes": "**ARRIRAW offloaded as HDE.** ALEXA 35 and 265 cards can now be offloaded straight to HDE, ARRI's lossless compressed format: about 40 % less space on every destination, and the ARRIRAW is never copied.\n\n### New\n\n- **Offload ARRIRAW as HDE** (project option, in OFFLOAD › Project). A card of ARRIRAW clips is read once and encoded to HDE on every destination at the same time; its other files are copied as they are. The card shows \"→ HDE\" before you start. This needs ARRI's `arrirawhde` tool, installed separately.\n- **Verified like any offload.** Each HDE file is read back and checked against the checksum ARRI's tool computed while encoding, the other files against the card, and every destination against the first. Only then is the destination sealed with its ASC MHL and given the card's name; a destination that fails keeps a `.replica-partial` name.\n- **The certificate** lists each HDE clip with the ARRIRAW clip it came from, the encoder's version and the card's size against the HDE size.\n- After an HDE offload the ARRIRAW exists only on the card: check the HDE before you format it.\n\n### Fixed\n\n- Cards whose clips use a two-letter camera index (`DW0001C001_…`) are now recognised as ARRI cards, instead of plain drives.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.4.0/AlphaReplica-0.4.0.zip",
   "minimumSystemVersion": "14.0"
 }
