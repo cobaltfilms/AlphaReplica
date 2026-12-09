@@ -24,6 +24,20 @@ final class CardDetectorTests: XCTestCase {
         XCTAssertEqual(hde.formatDescription, "ARRI · MXF HDE")
     }
 
+    /// ALEXA 35/265 camera index has two characters: "A_" or, set by the camera team, "DW".
+    func testArriTwoLetterCameraIndex() {
+        let i = CardDetector.classify(volumeName: "Untitled", entries: [
+            "DW0001_1I7H/", "DW0001_1I7H/DW0001C001_251020_111956_c1I7H.mxf", "DW0001_1I7H/DW0001C006_251020_113547_c1I7H.mxf",
+            "DW0001_1I7H/DW0001_1I7H_AVID.ale"])
+        XCTAssertEqual(i.kind, .arri)
+        XCTAssertEqual(i.formatDescription, "ARRI · ARRICORE")
+        XCTAssertEqual(i.reelName, "DW0001_1I7H")
+        XCTAssertEqual(i.clipCount, 2)
+        // Old-style names keep one letter and three digits; they are not mistaken for new-style ones.
+        let old = CardDetector.classify(volumeName: "x", entries: ["A001C001_160101_R1AB.mxf"])
+        XCTAssertEqual(old.formatDescription, "ARRI · MXF")
+    }
+
     func testRedMagazine() {
         let i = CardDetector.classify(volumeName: "RED_MAG", entries: [
             "A001_0512XY.RDM/", "A001_0512XY.RDM/A001_C001_0512AB.RDC/", "A001_0512XY.RDM/A001_C002_0512AB.RDC/"])

@@ -128,6 +128,7 @@ final class ProviderTests: XCTestCase {
         // Without duration (fake file, no ffprobe answer) there are no stills, but the metadata is there.
         XCTAssertTrue(ARRIReferenceToolProvider.isARRIClip(URL(fileURLWithPath: "A_0001C001_240504_104800_h12NR.mxf")))
         XCTAssertTrue(ARRIReferenceToolProvider.isARRIClip(URL(fileURLWithPath: "A001C001_160101_R1AB.mxf")))
+        XCTAssertTrue(ARRIReferenceToolProvider.isARRIClip(URL(fileURLWithPath: "DW0001C001_251020_111956_c1I7H.mxf")), "two-letter camera index")
         XCTAssertFalse(ARRIReferenceToolProvider.isARRIClip(URL(fileURLWithPath: "53f66c85-7cd2-4d36-a4ae-ccf43982f00c_audio.mxf")))
         // A still request goes through art-cmd's process mode.
         var withRate = i; withRate.fps = 25
@@ -156,6 +157,8 @@ final class ARRIHDETests: XCTestCase {
         XCTAssertTrue(ARRIHDE.isNewStyleARRIRAW("A_0001C001_240504_104800_a12NR.mxf"))
         XCTAssertFalse(ARRIHDE.isNewStyleARRIRAW("A_0001C001_240504_104800_h12NR.mxf"), "already HDE")
         XCTAssertFalse(ARRIHDE.isNewStyleARRIRAW("A001C001_160101_R1AB.mxf"), "old style is not supported by the transcoder")
+        XCTAssertTrue(ARRIHDE.isNewStyleARRIRAW("DW0001C001_251020_111956_a1I7H.mxf"), "two-letter camera index")
+        XCTAssertFalse(ARRIHDE.isNewStyleARRIRAW("DW0001C001_251020_111956_c1I7H.mxf"), "ARRICORE cannot become HDE")
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("replica-hde-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }

@@ -17,8 +17,9 @@ public enum ARRIHDE {
     public static var tool: URL? { override ?? Tool.locate(["arrirawhde"]) }
 
     /// New-style ARRIRAW clip names carry the codec letter `a`: A_0001C001_240504_104800_a12NR.mxf
+    /// (two-character camera index: `A_` or `DW`).
     public static func isNewStyleARRIRAW(_ name: String) -> Bool {
-        name.lowercased().range(of: #"^[a-z]_\d{4}c\d{3}_\d{6}_\d{6}_a[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil
+        name.lowercased().range(of: #"^[a-z][a-z_]\d{4}c\d{3}_\d{6}_\d{6}_a[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil
     }
 
     public struct Result: Sendable {

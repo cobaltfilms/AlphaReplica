@@ -334,7 +334,7 @@ public struct ARRIReferenceToolProvider: MediaProvider {
     public static func isARRIClip(_ url: URL) -> Bool {
         let n = url.lastPathComponent.lowercased()
         if ["ari", "arx"].contains(url.pathExtension.lowercased()) { return true }
-        return n.range(of: #"^[a-z]_\d{4}c\d{3}_\d{6}_\d{6}_[ahc][0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil
+        return n.range(of: #"^[a-z][a-z_]\d{4}c\d{3}_\d{6}_\d{6}_[ahc][0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil
             || n.range(of: #"^[a-z]\d{3}c\d{3}_\d{6}_[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil
     }
 

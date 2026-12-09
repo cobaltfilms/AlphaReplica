@@ -88,8 +88,9 @@ public enum CardDetector {
             return CardInfo(kind: .red, media: .camera, formatDescription: "RED · R3D", clipCount: max(rdc.count, 1), reelName: reel)
         }
 
-        // ARRI: A_0001C001_240504_104800_a12NR.mxf (ALEXA 35/265) or A001C001_160101_R1AB.mxf, .ari sequences.
-        let arriNew = names.filter { $0.range(of: #"^[a-z]_\d{4}c\d{3}_\d{6}_\d{6}_[a-z][0-9a-z]{4}\.(mxf|mov)$"#, options: .regularExpression) != nil }
+        // ARRI: A_0001C001_240504_104800_a12NR.mxf (ALEXA 35/265; the camera index has two characters,
+        // "A_" or "DW") or A001C001_160101_R1AB.mxf, .ari sequences.
+        let arriNew = names.filter { $0.range(of: #"^[a-z][a-z_]\d{4}c\d{3}_\d{6}_\d{6}_[a-z][0-9a-z]{4}\.(mxf|mov)$"#, options: .regularExpression) != nil }
         let arriOld = names.filter { $0.range(of: #"^[a-z]\d{3}c\d{3}_\d{6}_[0-9a-z]{4}\.(mxf|mov|ari)$"#, options: .regularExpression) != nil }
         if !arriNew.isEmpty || (!arriOld.isEmpty && !has("xdroot")) || files.contains(where: { ext($0) == "ari" }) {
             let codec: String
@@ -98,7 +99,7 @@ public enum CardDetector {
                 let id = f.split(separator: "_").last?.first
                 codec = id == "a" ? "MXF ARRIRAW" : id == "h" ? "MXF HDE" : id == "c" ? "ARRICORE" : "MXF"
             } else { codec = files.contains(where: { ext($0) == "ari" }) ? "ARRIRAW .ari" : ext(arriOld.first ?? "mxf").uppercased() }
-            if reel == nil, let dir = entries.first(where: { $0.range(of: #"^[A-Z]_\d{4}_[0-9A-Z]{4}/$"#, options: .regularExpression) != nil }) {
+            if reel == nil, let dir = entries.first(where: { $0.range(of: #"^[A-Z][A-Z_]\d{4}_[0-9A-Z]{4}/$"#, options: .regularExpression) != nil }) {
                 reel = String(dir.dropLast())
             }
             let clips = arriNew.count + arriOld.filter { !$0.hasSuffix(".ari") }.count
