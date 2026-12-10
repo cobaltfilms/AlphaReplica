@@ -15,6 +15,8 @@ public struct ClipInfo: Sendable, Codable, Equatable {
     public var duration: Double?
     public var timecode: String?
     public var audioChannels: Int?
+    /// An image sequence: how many frames it has (its `path` names the range, `size` is their sum).
+    public var frameCount: Int?
     /// JPEG stills (not encoded in JSON).
     public var thumbnails: [Data] = []
     /// Why there is no picture: a RAW format that needs a vendor plugin, an unreadable file.
@@ -24,7 +26,7 @@ public struct ClipInfo: Sendable, Codable, Equatable {
     /// Which provider supplied the pictures/metadata (ffmpeg, AVFoundation, REDline, art-cmd, a plugin id).
     public var source: String?
 
-    enum CodingKeys: String, CodingKey { case path, size, codec, width, height, fps, duration, timecode, audioChannels, note, camera, source }
+    enum CodingKeys: String, CodingKey { case path, size, codec, width, height, fps, duration, timecode, audioChannels, frameCount, note, camera, source }
 
     /// "ALEXA 35 · EI 800 · 5600K · Signature Prime 35 · 172.8°"
     public var cameraLine: String? {
@@ -34,7 +36,7 @@ public struct ClipInfo: Sendable, Codable, Equatable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    public var frames: Int? { duration.flatMap { d in fps.map { Int((d * $0).rounded()) } } }
+    public var frames: Int? { frameCount ?? duration.flatMap { d in fps.map { Int((d * $0).rounded()) } } }
     public var resolution: String? { width.flatMap { w in height.map { "\(w)×\($0)" } } }
     public var durationTC: String? {
         guard let d = duration else { return nil }
@@ -61,9 +63,81 @@ public enum ClipAnalyzer {
         return nil
     }
 
-    /// Video files under `root`, relative paths, sorted. A RED clip is its .R3D files; spanned segments are listed as found.
-    public static func clips(in root: URL, paths: [String]) -> [String] {
-        paths.filter { videoExtensions.contains(($0 as NSString).pathExtension.lowercased()) && !($0 as NSString).lastPathComponent.hasPrefix(".") }.sorted()
+    /// A clip of a copy: a video file, or an image sequence (one clip, however many frames).
+    public enum Clip: Sendable, Equatable {
+        case file(String)
+        case sequence(ImageSequences.Sequence)
+        /// Where it is listed: the file's path, or the sequence's first frame.
+        public var sortPath: String {
+            switch self { case .file(let p): return p; case .sequence(let s): return s.paths[0] }
+        }
+    }
+
+    /// The clips among `paths` (relative), sorted: video files, and image sequences (DPX, OpenEXR,
+    /// TIFF, CinemaDNG, ARRIRAW… see `ImageSequences`), each sequence as one clip. A RED clip is its
+    /// .R3D files; spanned segments are listed as found. A RAW frame alone (one .dng) stays a clip.
+    public static func clipList(paths: [String]) -> [Clip] {
+        let visible = paths.filter { !($0 as NSString).lastPathComponent.hasPrefix(".") }
+        let sequences = ImageSequences.group(visible).sequences
+        var frames = Set<String>()
+        for s in sequences { frames.formUnion(s.paths) }
+        let files = visible.filter { videoExtensions.contains(($0 as NSString).pathExtension.lowercased()) && !frames.contains($0) }
+        return (files.map(Clip.file) + sequences.map(Clip.sequence)).sorted { $0.sortPath < $1.sortPath }
+    }
+
+    /// Video files under `root`, relative paths, sorted; an image sequence by its first frame.
+    public static func clips(in root: URL, paths: [String]) -> [String] { clipList(paths: paths).map(\.sortPath) }
+
+    public static func analyze(_ clip: Clip, in root: URL, stills: Int = 3, maxEdge: Int = 480) -> ClipInfo {
+        switch clip {
+        case .file(let p): return analyze(root.appendingPathComponent(p), relativePath: p, stills: stills, maxEdge: maxEdge)
+        case .sequence(let s): return analyze(sequence: s, in: root, stills: stills, maxEdge: maxEdge)
+        }
+    }
+
+    /// An image sequence as one clip: what its first frame says (format, size of the picture, camera),
+    /// its frames counted and their sizes added, and stills from its first, middle and last frames.
+    /// The rate is not read from the frames: there is a rate and a duration only when a camera maker's
+    /// tool gave one (ffprobe gives every still picture 25 frames a second).
+    public static func analyze(sequence s: ImageSequences.Sequence, in root: URL, stills: Int = 3, maxEdge: Int = 480) -> ClipInfo {
+        let first = root.appendingPathComponent(s.paths[0])
+        var info = analyze(first, relativePath: s.path, stills: 0, maxEdge: maxEdge)
+        // One listing of the folder gives every frame's size (a question per frame is slow on a share).
+        let folder = s.folder.isEmpty ? root : root.appendingPathComponent(s.folder)
+        var sizes: [String: UInt64] = [:]
+        for u in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? [] {
+            sizes[u.lastPathComponent.precomposedStringWithCanonicalMapping] = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize).flatMap { $0 }.map(UInt64.init) ?? 0
+        }
+        info.size = s.paths.reduce(UInt64(0)) { $0 + (sizes[($1 as NSString).lastPathComponent.precomposedStringWithCanonicalMapping] ?? 0) }
+        info.frameCount = s.count
+        info.codec = s.format.name
+        info.audioChannels = nil
+        if info.width == nil, let src = CGImageSourceCreateWithURL(first as CFURL, nil),
+           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] {
+            info.width = props[kCGImagePropertyPixelWidth] as? Int
+            info.height = props[kCGImagePropertyPixelHeight] as? Int
+        }
+        let fromMakersTool = info.source != nil && info.source != "ffprobe" && info.source != "AVFoundation"
+        if !fromMakersTool { info.fps = nil }
+        info.duration = info.fps.map { Double(s.count) / $0 }
+        var notes: [String] = []
+        if s.missing > 0 { notes.append("\(s.missing) frame\(s.missing == 1 ? "" : "s") missing in the range") }
+        if stills > 0 {
+            let picks = stills == 1 || s.count == 1 ? [s.count / 2] : (0..<stills).map { $0 * (s.count - 1) / (stills - 1) }
+            let ext = first.pathExtension.lowercased()
+            let provider = fromMakersTool ? MediaProviders.providers(for: ext).first { $0.name == info.source } : nil
+            var seen = Set<Int>()
+            info.thumbnails = picks.filter { seen.insert($0).inserted }.compactMap { i in
+                let frame = root.appendingPathComponent(s.paths[i])
+                if let p = provider, let d = p.still(frame, at: 0, info: info, maxEdge: maxEdge) { return d }
+                if let d = Tool.jpeg(fromImageAt: frame, maxEdge: maxEdge) { return d }
+                if let ff = ffmpeg, let d = run(ff, stillArguments(frame, at: 0, maxEdge: maxEdge), timeout: 30), !d.isEmpty { return d }
+                return nil
+            }
+            if info.thumbnails.isEmpty { notes.append(MediaProviders.hint(for: ext) ?? "no picture could be decoded") }
+        }
+        info.note = notes.isEmpty ? nil : notes.joined(separator: " · ")
+        return info
     }
 
     public static func analyze(_ url: URL, relativePath: String, stills: Int = 3, maxEdge: Int = 480) -> ClipInfo {

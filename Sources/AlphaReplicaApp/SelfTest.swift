@@ -96,12 +96,83 @@ enum SelfTest {
             m.sources[0].identity = nil
         }
         ok = automation(tmp: tmp, check: check) && ok
+        ok = tryAgainFlow(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok
         ok = hdeOffloadFlow(tmp: tmp, check: check) && ok
         ok = cloudFlow(tmp: tmp, check: check) && ok
         print(ok ? "selftest passed" : "selftest FAILED")
         return ok ? 0 : 1
+    }
+
+    /// A copy that ends not sealed because one file could not be written (here: something in the way
+    /// of that file on the destination) offers Try again: the file is copied, only it is read back, the
+    /// destination is sealed. And after the app was quit, Start on the same source goes on from that
+    /// copy instead of reading everything again.
+    static func tryAgainFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fm = FileManager.default
+        let drive = tmp.appendingPathComponent("DRIVE_07"), nas = tmp.appendingPathComponent("NAS3")
+        try? fm.createDirectory(at: drive.appendingPathComponent("FILM"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: nas, withIntermediateDirectories: true)
+        for i in 1...4 { try? Data(repeating: UInt8(i), count: 400_000 + i).write(to: drive.appendingPathComponent("FILM/reel\(i).mov")) }
+        let journalURL = tmp.appendingPathComponent("journal3.sqlite")
+        func model() -> OffloadModel {
+            var s = AppSettings()
+            s.project.name = "Selftest"
+            let m = OffloadModel(settings: s, persist: false, journal: try? Journal(url: journalURL))
+            m.reportsFolder = tmp.appendingPathComponent("Reports3")
+            m.addDestination(nas, kind: .nas)
+            m.addSourceFolder(drive, mode: .copy)
+            return m
+        }
+        // Something in the way of one file: it cannot be created there, and waiting does not help.
+        func block(_ name: String) -> URL {
+            let u = nas.appendingPathComponent("DRIVE_07/FILM/\(name).replica-partial", isDirectory: true)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return u
+        }
+
+        let m = model()
+        var inTheWay = block("reel3.mov")
+        m.startPending(.copy)
+        wait(m, seconds: 30) { !m.jobs.contains(where: \.isActive) }
+        guard let failed = m.jobs.first else { return check(false, "a copy with one file that cannot be written ran") }
+        ok = check(failed.state == .failed && failed.result?.destinations.first?.failures.map(\.path) == ["FILM/reel3.mov"],
+                   "one file that cannot be written: the copy is not sealed (\(failed.state.rawValue))") && ok
+        ok = check(m.canTryAgain(failed) && failed.log.contains { $0.text.hasPrefix("Try again copies the file that failed") },
+                   "a copy that is not sealed offers Try again") && ok
+        try? fm.removeItem(at: inTheWay)
+        m.resume(failed)
+        wait(m, seconds: 30) { !m.jobs.contains(where: \.isActive) }
+        let again = m.jobs.first
+        ok = check(again?.state == .sealed && again?.spec.id == failed.spec.id && again?.result?.destinations.first?.verifiedEarlier == 3,
+                   "Try again copies the file that failed, reads back only that one and seals (\(again?.state.rawValue ?? "none"), \(again?.result?.destinations.first?.verifiedEarlier ?? -1) not read again)") && ok
+        let v = try? MHLVerifier.verify(root: nas.appendingPathComponent("DRIVE_07"))
+        ok = check(v?.isClean == true && v?.verified.count == 4, "the copy verifies against its MHL (4 files)") && ok
+
+        // The app quit after a failed copy: Start on the same drive goes on from it.
+        try? Data(repeating: 9, count: 300_000).write(to: drive.appendingPathComponent("FILM/reel5.mov"))
+        try? Data(repeating: 8, count: 300_000).write(to: drive.appendingPathComponent("FILM/reel6.mov"))
+        let m2 = model()
+        inTheWay = block("reel6.mov")
+        m2.startPending(.copy)
+        wait(m2, seconds: 30) { !m2.jobs.contains(where: \.isActive) }
+        let before = m2.jobs.first
+        ok = check(before?.state == .failed, "after a restart, a second copy fails on one new file (\(before?.state.rawValue ?? "none"))") && ok
+        try? fm.removeItem(at: inTheWay)
+        let m3 = model()
+        m3.startPending(.copy)
+        wait(m3, seconds: 30) { !m3.jobs.contains(where: \.isActive) }
+        let after = m3.jobs.first
+        ok = check(after?.spec.id == before?.spec.id && after?.log.contains { $0.text.hasPrefix("Goes on from the copy that failed") } == true,
+                   "after the app was quit, Start goes on from the copy that failed") && ok
+        ok = check(after?.state == .sealed && after?.result?.destinations.first?.verifiedEarlier == 1
+                   && after?.result?.destinations.first?.unchanged == 4,
+                   "it copies what failed and reads back only that (\(after?.state.rawValue ?? "none"), \(after?.result?.destinations.first?.verifiedEarlier ?? -1) not read again, \(after?.result?.destinations.first?.unchanged ?? -1) sealed before)") && ok
+        let v2 = try? MHLVerifier.verify(root: nas.appendingPathComponent("DRIVE_07"))
+        ok = check(v2?.isClean == true && v2?.verified.count == 6, "the copy verifies against its MHL (6 files)") && ok
+        return ok
     }
 
     /// Cloud destinations through rclone's local backend (a folder stands in for the cloud; the

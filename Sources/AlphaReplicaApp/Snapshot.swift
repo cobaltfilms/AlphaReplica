@@ -351,6 +351,9 @@ enum Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
+    /// `--failed` (with --snapshot): the demo's copy ends not sealed on one destination.
+    static var failed = false
+
     static func demoModel() -> OffloadModel {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo", isDirectory: true)
         try? FileManager.default.removeItem(at: tmp)
@@ -413,6 +416,12 @@ enum Snapshot {
         let rel = "Projet Exemple/DAY04_261201/SOUND/F8N_DAY04"
         let spec = CopyJobSpec(source: card, destinations: [raid, nas].map { $0.appendingPathComponent(rel) }, options: o)
         let sealed = TransferJob(sourceID: card.path, label: "F8N_DAY04", info: soundInfo, spec: spec, destinationIDs: Array(ids.prefix(2)))
+        // `--failed`: something is in the way of one file on the NAS, so the transfer ends NOT SEALED
+        // and offers Try again.
+        if failed {
+            try? FileManager.default.createDirectory(at: nas.appendingPathComponent(rel).appendingPathComponent("FOLDER01/261201_007.WAV.replica-partial"),
+                                                     withIntermediateDirectories: true)
+        }
         if let r = try? CopyEngine(journal: nil).run(spec) {
             sealed.result = r
             sealed.state = r.isSealed ? .sealed : .failed

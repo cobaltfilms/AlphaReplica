@@ -62,11 +62,13 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
 }
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
 // `--writing` (with --tape): a session part-way through, for the progress bar.
+// `--failed`: the demo's sealed copy ends NOT SEALED on one destination instead (the Try again button).
 // `--tape-demo spread|duplicate|restore|browse|search` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let pane = args.firstIndex(of: "--pane").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
     MainActor.assumeIsolated {
         Snapshot.writing = args.contains("--writing")
+        Snapshot.failed = args.contains("--failed")
         Snapshot.tapeDemo = args.firstIndex(of: "--tape-demo").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         Snapshot.tapeLeft = args.firstIndex(of: "--left").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 0
         Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,

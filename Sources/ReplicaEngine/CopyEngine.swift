@@ -8,7 +8,8 @@ import ReplicaMHL
 /// buffers (two, or as many as `readAheadBytes` allows); while earlier chunks are
 /// hashed (each algorithm on its own thread) and written to every destination in
 /// parallel, in order, the next ones are read.
-/// A destination that fails drops out for that file without stopping the others.
+/// A destination that fails drops out for that file without stopping the others; a step that fails
+/// there (a share whose server drops the session) is tried again first (`DestinationRetry`).
 ///
 /// After the copy: every destination is read back from the medium (in
 /// parallel, one thread per destination) and compared to the source hash; a
@@ -283,7 +284,12 @@ public final class CopyEngine {
         // Files flushed one by one are flushed behind, on their own thread per destination, while the next
         // ones are written, those waiting together in one flush (`FileFinisher`); a file that could not be
         // finished there fails here.
-        let finisher = opt.flushEachFile ? FileFinisher(destinations: nDest) : nil
+        // A destination step that fails is tried again (a share that reconnects), then reported.
+        let retry = DestinationRetry(attempts: opt.writeAttempts, pause: hooks.destinationRetryPause, cancelled: { [weak self] in self?.isCancelled ?? true })
+        let finisher = opt.flushEachFile
+            ? FileFinisher(destinations: nDest, retry: retry, slowSeconds: hooks.slowFinishSeconds, slowFiles: hooks.slowFinishFiles,
+                           attempt: hooks.destinationAttempt.map { hook in { step, path, d, n in try hook(step, path, d, 0, n) } })
+            : nil
         defer { finisher?.wait() }
         func applyFinished() {
             for f in finisher?.takeFailures() ?? [] {
@@ -291,7 +297,18 @@ public final class CopyEngine {
                 fresh[f.destination].remove(f.path)
                 fail(f.destination, FileFailure(path: f.path, kind: .io, detail: f.detail))
             }
+            for n in retry.takeNotes() { warn("Destination \(n.destination + 1): \(n.text)") }
+            for s in finisher?.takeSlow() ?? [] {
+                let share = CopyOptions.sourceKind(Self.existingAncestor(spec.destinations[s.destination])) == .share
+                warn("Destination \(s.destination + 1): giving each file its name and dates takes \(String(format: "%.1f", s.seconds)) s "
+                     + "(a few milliseconds is usual), and the copy cannot go faster than that. "
+                     + (share ? "On a share, a Finder window that shows the folder being filled does this: close it, or show another folder."
+                              : "The drive is very slow at this; another program may be reading the folder being filled."))
+            }
         }
+        // What an earlier run of this job read back and found right on each destination: not read again
+        // while the copy there has the size and date it had then (see the read-back).
+        let verifiedBefore = (try? journal?.verifiedFiles(job: spec.id)) ?? [:]
         // A merged job: files whose copy in another folder is not the same file (see `checkOthers`).
         var mergeDiffers = Set<String>()
         /// The verdict on a merged file's other copies, hashed (`got`, by index in `file.others`)
@@ -369,7 +386,7 @@ public final class CopyEngine {
                         if size == file.size && mtimeMatches { continue }
                         // Written by this very job (an earlier pass or run), at full size, its hashes in the
                         // journal: read-back judges it too, even where the medium kept a coarser date.
-                        if size == file.size && written[d].contains(file.path) && already[file.path]?.size == file.size { continue }
+                        if size == file.size && written[d].contains(file.path) && Self.asRecorded(already[file.path], file) { continue }
                         if !written[d].contains(file.path) {
                             fail(d, FileFailure(path: file.path, kind: .conflict,
                                                 detail: "a different file with this name is already on the destination; it was left untouched"))
@@ -391,7 +408,7 @@ public final class CopyEngine {
                     write.append(d)
                 }
 
-                if write.isEmpty, let known = already[file.path], known.size == file.size,
+                if write.isEmpty, let known = already[file.path], Self.asRecorded(known, file),
                    Set(opt.algorithms).isSubset(of: Set(known.hashes.keys)) {
                     if !file.others.isEmpty { try checkOthers(file, known.hashes) }
                     sourceHashes[file.path] = known.hashes                             // resumed: nothing to read
@@ -406,9 +423,12 @@ public final class CopyEngine {
                     let preloaded = prefetch?.take(file.path)
                     if preloaded == nil { prefetch?.copyReading(true) }
                     defer { prefetch?.copyReading(false) }
+                    // Written again, a copy has the size and date of the one read back before: that no longer counts.
+                    if !write.isEmpty, !verifiedBefore.isEmpty { try journal?.forgetVerified(job: spec.id, path: file.path, destinations: write) }
                     let hashes = try copyFile(file, from: root(file), to: spec.destinations, writeTo: write,
                                               options: opt, buffers: ring, flush: opt.flushEachFile, finisher: finisher,
                                               onFinished: { [journal, id = spec.id] d in try journal?.recordWritten(job: id, path: file.path, destinations: [d]) },
+                                              retry: retry,
                                               reads: reads,
                                               preloaded: preloaded,
                                               spot: (plan, window, { firstReads[$0] = $1 }),
@@ -602,6 +622,7 @@ public final class CopyEngine {
 
         // MARK: verification
         var verifiedCount = Array(repeating: 0, count: nDest)
+        var verifiedEarlier = Array(repeating: 0, count: nDest)
         applyGate()
         if opt.verification == .readBack {
             onEvent(.phase(.verifying))
@@ -620,6 +641,7 @@ public final class CopyEngine {
             }
             let bytesBox = Locked(skipped)
             let filesBox = Locked(0)
+            let earlier = Locked([Int: Int]())
             // Read-back runs on one thread per destination; progress is published from them, throttled.
             let base = progress
             let verifyThrottle = Throttle(interval: 0.1)
@@ -642,11 +664,38 @@ public final class CopyEngine {
                     if alreadyFailed[d].contains(file.path) { continue }
                     if carried.contains(file.path) { counts.with { $0[d, default: 0] += 1 }; continue }
                     let url = spec.destinations[d].appendingPathComponent(file.path)
-                    do {
-                        let h = try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize,
-                                                    progress: { n in bytesBox.with { $0[d] += UInt64(n) }; emitVerify(file.path) })[a]
+                    // Read back and found right by an earlier run of this job, not written since, the same
+                    // size and date as then, and the source hash the same: not read again.
+                    if let v = verifiedBefore[d]?[file.path], !fresh[d].contains(file.path), v.hash == sourceHashes[file.path]?[a],
+                       FileIO.fileSize(url) == v.size, let m = self.modDate(url), abs(m.timeIntervalSince1970 - v.mtime) < 0.001 {
+                        counts.with { $0[d, default: 0] += 1 }
+                        earlier.with { $0[d, default: 0] += 1 }
                         filesBox.with { $0 += 1 }
-                        if h == sourceHashes[file.path]?[a] { counts.with { $0[d, default: 0] += 1 } }
+                        bytesBox.with { $0[d] += file.size }
+                        emitVerify(file.path)
+                        continue
+                    }
+                    do {
+                        // A read that fails (a share that reconnects) is tried again, the file from its start.
+                        let h = try retry.run(d, "reading \(file.path) back") { n -> String? in
+                            var counted: UInt64 = 0
+                            do {
+                                try self.hooks.destinationAttempt?(.readBack, file.path, d, 0, n)
+                                return try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize,
+                                                           progress: { n in counted += UInt64(n); bytesBox.with { $0[d] += UInt64(n) }; emitVerify(file.path) })[a]
+                            } catch {
+                                bytesBox.with { $0[d] -= min(counted, $0[d]) }
+                                throw error
+                            }
+                        }
+                        filesBox.with { $0 += 1 }
+                        if let h, h == sourceHashes[file.path]?[a] {
+                            counts.with { $0[d, default: 0] += 1 }
+                            if let j = self.journal, let size = FileIO.fileSize(url), let m = self.modDate(url) {
+                                try? j.recordVerified(job: spec.id, path: file.path, destination: d,
+                                                      .init(size: size, mtime: m.timeIntervalSince1970, hash: h))
+                            }
+                        }
                         else { mismatches.with { $0[d, default: []].append((file.path, h)) } }
                     } catch {
                         readErrors.with { $0[d, default: []].append(FileFailure(path: file.path, kind: FileIO.fileSize(url) == nil ? .missing : .io,
@@ -659,7 +708,9 @@ public final class CopyEngine {
             progress.currentFile = nil
             emit(force: true)
             for (d, n) in counts.get { verifiedCount[d] = n }
+            for (d, n) in earlier.get { verifiedEarlier[d] = n }
             for (d, list) in readErrors.get { for f in list { fail(d, f) } }
+            for n in retry.takeNotes() { warn("Destination \(n.destination + 1): \(n.text)") }
 
             applyGate()
             // MARK: heal
@@ -680,12 +731,13 @@ public final class CopyEngine {
                     }
                     var ok = false
                     var attempts = 0
+                    try? journal?.forgetVerified(job: spec.id, path: path, destinations: [d])
                     while !ok && attempts < opt.healAttempts {
                         attempts += 1
                         do {
                             var notWritten = false
                             let again = try copyFile(file, from: root(file), to: spec.destinations, writeTo: [d], options: opt,
-                                                     buffers: ring, flush: true, reads: reads, spot: ([], window, { _, _ in }),
+                                                     buffers: ring, flush: true, retry: retry, reads: reads, spot: ([], window, { _, _ in }),
                                                      onBytes: { _, _ in }, veto: { _, _ in nil },
                                                      onDestFailure: { _, _, _ in notWritten = true })
                             // From here the copy under this name is this job's own (a repaired one included).
@@ -694,9 +746,15 @@ public final class CopyEngine {
                                 written[d].insert(path)
                                 try? journal?.recordWritten(job: spec.id, path: path, destinations: [d])
                             }
-                            let back = try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize)[a]
+                            let back = try retry.run(d, "reading \(path) back") { n -> String? in
+                                try self.hooks.destinationAttempt?(.readBack, path, d, 0, n)
+                                return try FileHasher.hash(url: url, algorithms: [a], bufferSize: opt.bufferSize)[a]
+                            }
                             ok = again[a] == sourceHashes[path]?[a] && back == sourceHashes[path]?[a]
                         } catch { ok = false }
+                    }
+                    if ok, let j = journal, let h = sourceHashes[path]?[a], let size = FileIO.fileSize(url), let m = modDate(url) {
+                        try? j.recordVerified(job: spec.id, path: path, destination: d, .init(size: size, mtime: m.timeIntervalSince1970, hash: h))
                     }
                     if ok { healed[d].append(path); verifiedCount[d] += 1 }
                     else {
@@ -706,6 +764,7 @@ public final class CopyEngine {
                 }
             }
         } else {
+            for n in retry.takeNotes() { warn("Destination \(n.destination + 1): \(n.text)") }
             for d in 0..<nDest where !deadDest[d] {
                 for file in scan.files where !failures[d].contains(where: { $0.path == file.path }) {
                     if FileIO.fileSize(spec.destinations[d].appendingPathComponent(file.path)) == file.size { verifiedCount[d] += 1 }
@@ -759,6 +818,8 @@ public final class CopyEngine {
                                                files: scan.files.map { SealFile(path: $0.path, size: $0.size, modified: $0.modified, created: $0.created) },
                                                directories: scan.directories, hashes: sourceHashes, options: opt, skip: carried)
                         state = .sealed
+                        // The MHL carries the proof from now on.
+                        try? journal?.forgetVerified(job: spec.id, destination: d)
                     } catch let c as MHLSealConflict {
                         for f in c.failures { fail(d, f) }
                         verifiedCount[d] = max(0, verifiedCount[d] - c.failures.count)
@@ -770,10 +831,13 @@ public final class CopyEngine {
                 }
             }
             results.append(DestinationResult(url: dest, state: state, filesVerified: verifiedCount[d], failures: failures[d],
-                                             healed: healed[d], mhlURL: mhl, unchanged: carried.count))
+                                             healed: healed[d], mhlURL: mhl, unchanged: carried.count, verifiedEarlier: verifiedEarlier[d]))
         }
+        for n in retry.takeNotes() { warn("Destination \(n.destination + 1): \(n.text)") }
 
-        try? journal?.setState(spec.id, .finished)
+        // Not sealed everywhere: the job is kept as failed, so that run again it copies what failed and
+        // reads back only what no run has verified yet.
+        try? journal?.setState(spec.id, results.contains { $0.state == .failed } ? .failed : .finished)
         progress.phase = .done
         onEvent(.progress(progress))
         onEvent(.phase(.done))
@@ -791,6 +855,7 @@ public final class CopyEngine {
     private func copyFile(_ file: SourceFile, from source: URL, to destinations: [URL], writeTo: [Int],
                           options opt: CopyOptions, buffers bufs: [UnsafeMutableRawPointer], flush: Bool,
                           finisher: FileFinisher? = nil, onFinished: @escaping (Int) throws -> Void = { _ in },
+                          retry: DestinationRetry,
                           reads: SourceReads, preloaded: FilePrefetcher.Loaded? = nil,
                           spot: (plan: [UInt64], window: Int, record: (UInt64, String) -> Void),
                           onBytes: (Int, [Int]) -> Void,
@@ -828,14 +893,23 @@ public final class CopyEngine {
             }
         }
 
-        var fds: [Int: Int32] = [:]
+        /// A destination's open file. Its descriptor changes when a failed write opens the file afresh:
+        /// on that destination's queue only while chunks are written, here once they are drained.
+        final class Handle { var fd: Int32; init(_ fd: Int32) { self.fd = fd } }
+        var fds: [Int: Handle] = [:]
         let destError = Locked([Int: String]())
+        let hooks = hooks
         for d in writeTo {
             if let why = hooks.destinationGate?(d) { onDestFailure(d, .io, why); continue }
-            do { fds[d] = try FileIO.openWrite(partial[d]!.path, truncateTo: resumeAt) }
+            do {
+                fds[d] = Handle(try retry.run(d, "creating \(file.path)") { n in
+                    try hooks.destinationAttempt?(.create, file.path, d, resumeAt, n)
+                    return try FileIO.openWrite(partial[d]!.path, truncateTo: resumeAt)
+                })
+            }
             catch { onDestFailure(d, .io, "cannot create the file: \(error)") }
         }
-        defer { for (_, fd) in fds { close(fd) } }
+        defer { for (_, h) in fds { close(h.fd) } }
 
         let hasher = MultiHasher(opt.algorithms)
         // One serial queue per destination: its chunks are written in order, while the source reads ahead.
@@ -895,10 +969,23 @@ public final class CopyEngine {
                 for d in fds.keys where destError.get[d] == nil { if let why = gate(d) { destError.with { $0[d] = why } } }
             }
             let live = fds.filter { destError.get[$0.key] == nil }
-            for (d, fd) in live {
+            for (d, handle) in live {
+                let path = partial[d]!.path
                 ioQ[d]!.async(group: g) {
                     guard destError.get[d] == nil else { return }
-                    do { try FileIO.writeFully(fd, chunk.baseAddress!, n, at) }
+                    do {
+                        // Tried again, the same bytes go to the same place: the file is opened afresh by its
+                        // name first, for the handle a reconnection left behind may be dead.
+                        try retry.run(d, "writing \(file.path) at byte \(at)") { attempt in
+                            if attempt > 1 {
+                                let fresh = try FileIO.reopenWrite(path)
+                                close(handle.fd)
+                                handle.fd = fresh
+                            }
+                            try hooks.destinationAttempt?(.write, file.path, d, at, attempt)
+                            try FileIO.writeFully(handle.fd, chunk.baseAddress!, n, at)
+                        }
+                    }
                     catch { destError.with { $0[d] = "write failed at byte \(at): \(error)" } }
                 }
             }
@@ -912,12 +999,12 @@ public final class CopyEngine {
 
         if offset != file.size {
             for d in writeTo { onDestFailure(d, .io, "the file changed size during the copy (\(file.size) → \(offset) bytes)") }
-            for (_, fd) in fds { close(fd) }
+            for (_, h) in fds { close(h.fd) }
             fds.removeAll()
             return hashes
         }
 
-        for (d, fd) in fds {
+        for (d, handle) in fds {
             if let e = destError.get[d] { onDestFailure(d, .io, e); continue }
             if let why = veto(d, hashes) {
                 unlink(partial[d]!.path)
@@ -925,28 +1012,75 @@ public final class CopyEngine {
                 continue
             }
             // Flushed to the medium first, then under its final name: a file there by its name is on the medium.
-            let from = partial[d]!, final = destinations[d].appendingPathComponent(file.path), hooks = hooks
+            let from = partial[d]!, final = destinations[d].appendingPathComponent(file.path)
+            // May run again after it failed (a share that dropped the session): each step is done once.
+            var renamed = false, told = false
             let complete = {
                 // A destination dropped meanwhile (a tape that left its drive) is not touched any more.
                 if let why = hooks.destinationGate?(d) { throw IOError(why) }
-                if rename(from.path, final.path) != 0 { throw IOError(FileIO.errnoString()) }
-                FileIO.setTimes(final, modified: file.modified, created: file.created)
-                hooks.afterFileWritten?(file.path, d, final)
+                if !renamed {
+                    if rename(from.path, final.path) != 0 {
+                        let e = errno
+                        // The rename went through but its answer was lost: the file is under its name already.
+                        guard e == ENOENT, FileIO.fileSize(from) == nil, FileIO.fileSize(final) == file.size else {
+                            throw IOError(FileIO.errnoString(e), code: e)
+                        }
+                    }
+                    renamed = true
+                }
+                // A later run tells this job's copy from another file by its dates: when the share was away
+                // just then, they are set again with the rest. A volume that cannot keep them (no creation
+                // date, no right to set dates) is as it always was: the file is copied without.
+                if FileIO.setTimesFailure(final, modified: file.modified, created: file.created) != nil,
+                   let e = FileIO.setTimesFailure(final, modified: file.modified, created: nil), DestinationRetry.passing.contains(e) {
+                    throw IOError("the file's dates could not be set: \(FileIO.errnoString(e))", code: e)
+                }
+                if !told { told = true; hooks.afterFileWritten?(file.path, d, final) }
             }
             if let finisher {
                 // Finished behind, while the next file is written (flushed with the others waiting): the descriptor goes with it.
                 fds[d] = nil
-                finisher.submit(d, path: file.path, fd: fd) { try complete(); try onFinished(d) }
+                var recorded = false
+                finisher.submit(d, path: file.path, partial: from.path, fd: handle.fd) {
+                    try complete()
+                    if !recorded { try onFinished(d); recorded = true }
+                }
                 continue
             }
             do {
-                if flush { try FileIO.fullSync(fd) }
-                try complete()
+                try retry.run(d, "finishing \(file.path)") { attempt in
+                    if flush && !renamed {
+                        if attempt > 1 {
+                            let fresh = try FileIO.reopenWrite(from.path)
+                            close(handle.fd)
+                            handle.fd = fresh
+                        }
+                        try hooks.destinationAttempt?(.flush, file.path, d, 0, attempt)
+                        try FileIO.fullSync(handle.fd)
+                    }
+                    try hooks.destinationAttempt?(.finish, file.path, d, 0, attempt)
+                    try complete()
+                }
             } catch {
                 onDestFailure(d, .io, "could not finish the file: \(error)")
             }
         }
         return hashes
+    }
+
+    /// Whether what an earlier run of the job recorded for a file is of the file now on the source: the
+    /// same size and the same date. Only then are its checksums taken from the journal instead of read
+    /// again (a file changed since, or another card under the same name, is read).
+    static func asRecorded(_ known: Journal.FileRecord?, _ file: SourceFile) -> Bool {
+        guard let known else { return false }
+        return known.size == file.size && abs(known.mtime - (file.modified?.timeIntervalSince1970 ?? 0)) < 0.001
+    }
+
+    /// The nearest folder of `url` that exists (a destination's folder may not be there yet).
+    static func existingAncestor(_ url: URL) -> URL {
+        var u = url
+        while !FileManager.default.fileExists(atPath: u.path) && u.pathComponents.count > 1 { u = u.deletingLastPathComponent() }
+        return u
     }
 
     /// The whole file read again and hashed, through the same retried, timed reads.

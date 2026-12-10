@@ -29,7 +29,7 @@ let package = Package(
         .target(name: "ReplicaMHL", dependencies: ["ReplicaHash"]),
         .target(name: "ReplicaEngine", dependencies: ["ReplicaHash", "ReplicaMHL"],
                 linkerSettings: [.linkedLibrary("sqlite3")]),
-        .target(name: "ReplicaKit", dependencies: ["ReplicaHash", "ReplicaEngine"]),
+        .target(name: "ReplicaKit", dependencies: ["ReplicaHash", "ReplicaEngine", "ReplicaMedia"]),
         // TEST UNIT READY through IOKit: whether a drive holds a cartridge, without loading it.
         .target(name: "CTapeProbe", path: "Sources/CTapeProbe",
                 linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),

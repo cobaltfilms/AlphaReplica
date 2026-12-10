@@ -142,6 +142,47 @@ Sources/
     rule (flushed together before read-back).
   The same copy: 8.7–13 s instead of 15–20 s (12–16.5 s instead of 18–23.6 s with read-back). Reviewed
   independently (Fable, 2026-12-08: no deadlock, leak or data loss; its findings fixed before release).
+  Both are decided by the files' size, never by their extension. Which formats are image sequences,
+  and how a sequence is recognised and shown as one clip, is in docs/image-sequences.md
+  (`ImageSequences`, 2026-12-10).
+- **A destination that fails for a moment** (Paul, 2026-12-10). Seven drives copied to a share in one
+  night: the server closed the SMB session 56 times in 26 hours (up to 28 times an hour with seven
+  copies at once, none with one), the client reconnected each time, and the write under way at that
+  moment failed with `EAGAIN` (35) or `EIO` (5). Until 0.4.0 one such error failed the file: 7 big
+  files failed that night and three of the drives ended not sealed. Since then:
+  - **every step on a destination is tried again** (`DestinationRetry`: create, write, flush, rename
+    and dates, read-back): `CopyOptions.writeAttempts` = 6 tries, after 2, 4, 6, 8, 10 s (30 s in all).
+    A write goes on from the byte it had reached, the file opened afresh by its name
+    (`FileIO.reopenWrite`); the source is not read again. What waiting cannot mend fails at once
+    (`DestinationRetry.hopeless`: no space, quota, read-only, permission, name too long, no such
+    file…). A destination that used up its tries is tried once a step from then on, until a step
+    works again: an unplugged drive does not cost 30 s a file. Each recovery is a line of the log
+    (« Destination 1: writing … at byte … worked at attempt 2, after: … »); the error of a file that
+    still fails says how many tries were made and gives the first error;
+  - **a copy with a file that failed is `failed` in the journal**, not `finished`, and the read-back
+    of each file is remembered (`verified`: job, path, destination, size, date, checksum; forgotten
+    once the destination is sealed, or when the file is written again);
+  - **Try again** on a copy that is not sealed (button on the transfer; `replica resume <job-id>`)
+    runs the same job: what is sealed or written is not read from the source again, only the files
+    that failed are copied, and only what was not read back, or changed since, is read back. The log
+    says how many files were not read back again. After the app was quit, **Start on the same source
+    and destinations goes on from the unfinished or failed copy** in the journal
+    (`Journal.unfinishedJob`) instead of starting a new one, and says so in the log. Only when that
+    copy is the last one between them (a copy done again since is not gone back on) and the source
+    still holds what it copied: 64 of the recorded files, spread over the list, each with the size
+    and date it had (another card under the same name starts a new copy). And a job run again takes
+    a file's checksums from the journal only while the source file has the size and the date recorded
+    with them (`CopyEngine.asRecorded`; size alone until 0.4.0): a file changed since is read and
+    copied again;
+  - **slow finishing is said** (`FileFinisher.takeSlow`): when giving each file its name and dates
+    takes 0.75 s on average over 12 files, the log says so once per destination. Met on a share: a
+    Finder window showing the folder being filled listed its 20,000 entries again at every file, 1.9 s
+    a file, 6 MB/s on 10 GbE; 61 MB/s with the window closed.
+  Limits: a copy run by 0.4.0 or earlier has no read-back records and is `finished` in the journal even
+  when files failed, so Start on it again reads the source and reads back everything once (the files
+  already there are kept, the failed ones copied); with two destinations of which one sealed, Try
+  again still reads that one back and adds a generation to its history, as Resume always did. Not
+  reproduced on a real share yet: the tests make each step fail through `CopyTestHooks`.
 
 ### 3.2 Verification modes
 The source is always hashed while it is read for copying (one pass).
@@ -195,7 +236,9 @@ that: they hold exactly what the card returned. Only reading the source again ca
 - **SMB:**
   - mount via NetFS with credentials in the Keychain;
   - shows link speed and free space;
-  - reconnects and resumes after a drop;
+  - reconnects and resumes after a drop: a step that fails while the session comes back is tried
+    again for 30 s (§ 3.1, *A destination that fails for a moment*); a share that stays away fails
+    the copy, which Try again resumes;
   - SMB-friendly write sizes, and `.DS_Store`/AppleDouble suppression.
 - **Folders** and **collections** (several folders as one source).
 - **Watch rules:**

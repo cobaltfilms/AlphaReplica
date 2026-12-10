@@ -12,7 +12,10 @@ copy certificate and a picture report. GPL-3.0.
 
 ## Status
 
-- **M1 engine** — done: hashing, ASC MHL v2, copy engine, journal/resume, CLI.
+- **M1 engine** — done: hashing, ASC MHL v2, copy engine, journal/resume, CLI. Since 2026-12-10 a
+  destination step that fails for a moment (a share dropping its session) is tried again, a copy that
+  is not sealed offers **Try again** (only what failed is copied and read back), and image sequences
+  are recognised as one clip ([docs/image-sequences.md](docs/image-sequences.md)).
 - **M2 offload app** — done: OFFLOAD (shoot cards), card detection, folder templates,
   copy certificate (PDF/CSV/JSON), eject guard, HISTORY.
 - **M3 automation** — done: COPY (drives and folders as they are), watch rules for drives
@@ -69,7 +72,7 @@ NOTARIZE=1 scripts/make-app.sh  # notarize, staple, zip + SHA-256
 scripts/release.sh 0.2.0 --notes notes.md   # a release the updater offers (local; --publish to publish)
 scripts/announce-discord.sh 0.2.0 [--dry-run]   # post build/discord-0.2.0.md (release.sh writes it), after asking
 .build/debug/AlphaReplica --selftest              # drives the real app model end to end
-.build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data (--pane 1: project settings)
+.build/debug/AlphaReplica --snapshot out.png      # renders the window with demo data (--pane 1: project settings; --failed: a copy not sealed, with Try again)
 .build/debug/AlphaReplica --snapshot-settings out.png --tab tape [--height 760]   # one tab of Settings (⌘,)
 .build/debug/AlphaReplica --snapshot out.png --tape [--tape-demo spread|duplicate|restore|browse|search] [--writing] [--pane 1] [--left 1]
                                                   # TAPE: two drives at work (or browse/search: FIND & RESTORE); --pane 1 CATALOGUE, --left 1 FIND & RESTORE
@@ -91,7 +94,7 @@ silicon only for now; tapes need macFUSE installed.
 
 ```bash
 replica copy /Volumes/A012_SXS /Volumes/RAID/PEX/DAY04 /Volumes/NAS/PEX/DAY04 --hash xxh128,md5
-replica resume <job-id>          # after a cable pull, ^C or crash
+replica resume <job-id>          # after a cable pull, ^C or crash; or to try a failed copy again
 replica jobs
 replica verify /Volumes/RAID/PEX/DAY04/A012_SXS
 replica hash clip.mov --hash xxh64,xxh128

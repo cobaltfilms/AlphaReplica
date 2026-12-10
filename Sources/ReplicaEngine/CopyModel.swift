@@ -21,6 +21,10 @@ public struct CopyOptions: Codable, Sendable, Equatable {
     public var spotCheckSource = true
     /// A source read that fails is tried this many times in all before the job stops.
     public var readAttempts = 5
+    /// A destination step (create, write, flush, rename, read-back) that fails is tried this many times
+    /// in all before the file fails there: a share whose server drops the session for a second
+    /// (`DestinationRetry`). 1: never tried again.
+    public var writeAttempts = 6
     /// A source read slower than this (seconds) counts against the card. nil: not judged
     /// (network shares and busy drives are slow for other reasons).
     public var slowReadSeconds: Double?
@@ -67,6 +71,7 @@ public struct CopyOptions: Codable, Sendable, Equatable {
         rereadSource = try c.decodeIfPresent(Bool.self, forKey: .rereadSource) ?? b.rereadSource
         spotCheckSource = try c.decodeIfPresent(Bool.self, forKey: .spotCheckSource) ?? b.spotCheckSource
         readAttempts = try c.decodeIfPresent(Int.self, forKey: .readAttempts) ?? b.readAttempts
+        writeAttempts = try c.decodeIfPresent(Int.self, forKey: .writeAttempts) ?? b.writeAttempts
         slowReadSeconds = try c.decodeIfPresent(Double.self, forKey: .slowReadSeconds)
         bufferSize = try c.decodeIfPresent(Int.self, forKey: .bufferSize) ?? b.bufferSize
         readAheadBytes = try c.decodeIfPresent(Int.self, forKey: .readAheadBytes) ?? b.readAheadBytes
@@ -189,6 +194,9 @@ public struct DestinationResult: Sendable {
     public var mhlURL: URL?
     /// Incremental mode: files already sealed earlier, not touched this time.
     public var unchanged: Int = 0
+    /// Files an earlier run of this job read back and found right, untouched since: not read again
+    /// this time (a job tried again after a failure, or resumed). Counted in `filesVerified`.
+    public var verifiedEarlier: Int = 0
 }
 
 public struct CopyResult: Sendable {
@@ -301,6 +309,9 @@ public enum CopyError: Error, CustomStringConvertible {
     }
 }
 
+/// The steps a copy takes on a destination, for `CopyTestHooks.destinationAttempt`.
+enum DestinationStep: String, Sendable { case create, write, flush, finish, readBack }
+
 /// Hooks for tests: simulate a cable pull or a corrupted write. Never set in the app.
 public struct CopyTestHooks {
     /// Called before each chunk is written; throwing simulates the source failing at `offset`.
@@ -316,6 +327,16 @@ public struct CopyTestHooks {
     public var sourceReadData: ((_ path: String, _ offset: UInt64, _ bytes: UnsafeMutableRawBufferPointer) -> Void)?
     /// Pause between attempts at a failed source read, in seconds (0 in tests).
     public var retryPause: Double = 0.5
+    /// Called for every attempt at a destination step; throwing makes that attempt fail, so a test can
+    /// play a share whose server drops the session. `offset`: the byte a write starts at, else 0.
+    var destinationAttempt: ((_ step: DestinationStep, _ path: String, _ destination: Int, _ offset: UInt64, _ attempt: Int) throws -> Void)?
+    /// Pause before the second attempt at a failed destination step, in seconds; n times that before
+    /// attempt n+1 (0 in tests). Six attempts: 2 + 4 + 6 + 8 + 10 = 30 s for a server to come back.
+    public var destinationRetryPause: Double = 2
+    /// A file that takes this long (seconds) to finish on a destination (flushed, renamed, dated), on
+    /// average over `slowFinishFiles` files in a row, is reported once per destination.
+    public var slowFinishSeconds: Double = 0.75
+    public var slowFinishFiles = 12
     /// A destination that must not be touched any more (a tape that left its drive while another is
     /// written in step): the reason, else nil. Asked before each file is opened there, before each
     /// chunk is written there, before it is read back, healed or sealed. Once it answers a reason the

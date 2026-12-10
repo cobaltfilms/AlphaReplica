@@ -1,4 +1,5 @@
 import Foundation
+import ReplicaMedia
 
 /// What a mounted card or folder most likely is, from its structure alone.
 /// Used to suggest a label, a media folder (CAMERA / SOUND / DATA) and the
@@ -73,9 +74,14 @@ public enum CardDetector {
         let names = files.map { ($0 as NSString).lastPathComponent }
         func ext(_ s: String) -> String { (s as NSString).pathExtension }
         func has(_ dir: String) -> Bool { lower.contains { $0 == dir + "/" || $0.hasPrefix(dir + "/") || $0.contains("/" + dir + "/") } }
-        let video = files.filter { videoExtensions.contains(ext($0)) }
+        // An image sequence is one clip, however many frames it has (docs/image-sequences.md): its frames
+        // are not counted one by one as clips or photos.
+        let sequences = ImageSequences.group(files).sequences
+        var frames = Set<String>()
+        for s in sequences { frames.formUnion(s.paths) }
+        let video = files.filter { videoExtensions.contains(ext($0)) && !frames.contains($0) }
         let sound = files.filter { soundExtensions.contains(ext($0)) }
-        let photo = files.filter { photoExtensions.contains(ext($0)) }
+        let photo = files.filter { photoExtensions.contains(ext($0)) && !frames.contains($0) }
 
         var reel: String? = isReelLike(volumeName) ? volumeName : nil
 
@@ -103,6 +109,7 @@ public enum CardDetector {
                 reel = String(dir.dropLast())
             }
             let clips = arriNew.count + arriOld.filter { !$0.hasSuffix(".ari") }.count
+                + sequences.filter { $0.format.name.hasPrefix("ARRIRAW") }.count
             return CardInfo(kind: .arri, media: .camera, formatDescription: "ARRI · \(codec)", clipCount: max(clips, 1), reelName: reel)
         }
 
@@ -131,15 +138,19 @@ public enum CardDetector {
         // A sound recorder card holds audio and almost nothing else. A working drive that
         // happens to contain many WAVs next to video, scripts and documents is a drive.
         let visibleFiles = files.filter { !($0 as NSString).lastPathComponent.hasPrefix(".") }
-        if !sound.isEmpty && video.isEmpty && Double(sound.count) >= 0.8 * Double(visibleFiles.count) {
+        if !sound.isEmpty && video.isEmpty && sequences.isEmpty && Double(sound.count) >= 0.8 * Double(visibleFiles.count) {
             return CardInfo(kind: .sound, media: .sound, formatDescription: "Sound · \(sound.count) WAV", clipCount: sound.count, reelName: reel)
         }
-        if !video.isEmpty || !sound.isEmpty {
+        if !video.isEmpty || !sound.isEmpty || !sequences.isEmpty {
             var parts: [String] = []
             if !video.isEmpty { parts.append("\(video.count) clips") }
+            if !sequences.isEmpty {
+                let kinds = Set(sequences.map(\.format.name)).sorted()
+                parts.append("\(sequences.count) image sequence\(sequences.count == 1 ? "" : "s") (\(kinds.prefix(3).joined(separator: ", "))\(kinds.count > 3 ? "…" : ""))")
+            }
             if !sound.isEmpty { parts.append("\(sound.count) WAV") }
             return CardInfo(kind: .generic, media: .data, formatDescription: "Drive · " + parts.joined(separator: ", "),
-                            clipCount: video.count, reelName: reel)
+                            clipCount: video.count + sequences.count, reelName: reel)
         }
         if !photo.isEmpty && has("dcim") {
             return CardInfo(kind: .photo, media: .data, formatDescription: "Photos · DCIM", clipCount: photo.count, reelName: reel)

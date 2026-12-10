@@ -15,15 +15,30 @@ import Foundation
 /// there by its name is on the medium. At most `batch` files wait per destination besides the
 /// `batch` being finished (each holds its descriptor open); the copy waits for a free place.
 /// `wait` finishes everything left, before anything is read back.
+///
+/// A step that fails (flush, rename) is tried again as `DestinationRetry` says, the file opened afresh
+/// by `partial`, its name while it is written: a share whose server dropped the session a moment.
+///
+/// What giving a file its name and dates costs is measured: it should take milliseconds whatever the
+/// file's size. When it takes most of a second, file after file, the whole copy is held to that pace
+/// (measured 2026-12-10: 1.9 s per DPX frame into a folder of 20 000 on a share, because a Finder
+/// window showed that folder and listed it again at every file). `takeSlow` reports it, once per
+/// destination.
 final class FileFinisher: @unchecked Sendable {
     struct Failure { let destination: Int; let path: String; let detail: String }
+    struct Slow { let destination: Int; let seconds: Double; let files: Int }
 
-    private struct Item {
+    private final class Item {
         let path: String
-        let fd: Int32
+        /// The file as it is named while it is written, to open it again after a failed flush.
+        let partial: String?
+        var fd: Int32
         let since: TimeInterval
-        /// Renames and dates the file, once it is on the medium.
+        /// Renames and dates the file, once it is on the medium. May run again after it failed.
         let complete: () throws -> Void
+        init(path: String, partial: String?, fd: Int32, since: TimeInterval, complete: @escaping () throws -> Void) {
+            self.path = path; self.partial = partial; self.fd = fd; self.since = since; self.complete = complete
+        }
     }
 
     /// One destination's files and its thread.
@@ -32,6 +47,9 @@ final class FileFinisher: @unchecked Sendable {
         var items: [Item] = []
         var closing = false
         var running = false
+        /// Touched by the lane's thread only: what the last files took to be named and dated.
+        var recent: [Double] = []
+        var slowReported = false
     }
 
     private let lanes: [Lane]
@@ -39,13 +57,26 @@ final class FileFinisher: @unchecked Sendable {
     private let batch: Int
     private let delay: TimeInterval
     private let failures = Locked([Failure]())
+    private let slow = Locked([Slow]())
+    private let retry: DestinationRetry
+    private let attempt: ((_ step: DestinationStep, _ path: String, _ destination: Int, _ attempt: Int) throws -> Void)?
+    private let slowSeconds: Double
+    private let slowFiles: Int
 
     /// `flush`: put each file on the medium before its final name (else only rename it, in order).
-    init(destinations: Int, flush: Bool = true, batch: Int = 16, delay: TimeInterval = 0.5) {
+    /// `attempt`: called before every attempt at a step (tests make one fail).
+    init(destinations: Int, flush: Bool = true, batch: Int = 16, delay: TimeInterval = 0.5,
+         retry: DestinationRetry = DestinationRetry(attempts: 1, pause: 0),
+         slowSeconds: Double = 0.75, slowFiles: Int = 12,
+         attempt: ((_ step: DestinationStep, _ path: String, _ destination: Int, _ attempt: Int) throws -> Void)? = nil) {
         lanes = (0..<destinations).map { _ in Lane() }
         self.flush = flush
         self.batch = max(batch, 1)
         self.delay = delay
+        self.retry = retry
+        self.attempt = attempt
+        self.slowSeconds = slowSeconds
+        self.slowFiles = max(slowFiles, 1)
         FileIO.raiseOpenFileLimit()
     }
 
@@ -53,11 +84,11 @@ final class FileFinisher: @unchecked Sendable {
 
     /// Hands over `fd` (closed here once the file is finished). `complete` runs once the file is on the
     /// medium, after every file submitted before it for `destination`; what it throws fails `path` there.
-    func submit(_ destination: Int, path: String, fd: Int32, complete: @escaping () throws -> Void) {
+    func submit(_ destination: Int, path: String, partial: String? = nil, fd: Int32, complete: @escaping () throws -> Void) {
         let lane = lanes[destination]
         lane.cond.lock()
         while lane.items.count >= batch { lane.cond.wait() }
-        lane.items.append(Item(path: path, fd: fd, since: Self.now(), complete: complete))
+        lane.items.append(Item(path: path, partial: partial, fd: fd, since: Self.now(), complete: complete))
         if !lane.running {
             lane.running = true
             lane.closing = false
@@ -97,38 +128,72 @@ final class FileFinisher: @unchecked Sendable {
         }
     }
 
+    /// One step on `item`'s descriptor, tried again with the file opened afresh when it fails.
+    private func onDescriptor(_ d: Int, _ item: Item, _ what: String, _ body: (Int32) throws -> Void) throws {
+        try retry.run(d, "\(what) \(item.path)") { n in
+            if n > 1, let partial = item.partial {
+                let fresh = try FileIO.reopenWrite(partial)
+                close(item.fd)
+                item.fd = fresh
+            }
+            try attempt?(.flush, item.path, d, n)
+            try body(item.fd)
+        }
+    }
+
     private func finish(_ group: [Item], on d: Int) {
         var onMedium: [Item] = []
         for item in group {
-            if !flush || fsync(item.fd) == 0 { onMedium.append(item) }
-            else { fail(d, item, IOError(FileIO.errnoString())) }
+            guard flush else { onMedium.append(item); continue }
+            do {
+                try onDescriptor(d, item, "flushing") { fd in
+                    if fsync(fd) != 0 { let e = errno; throw IOError(FileIO.errnoString(e), code: e) }
+                }
+                onMedium.append(item)
+            } catch { fail(d, item, error) }
         }
         // One flush to the medium per device, through its last file: it covers what was handed to that
         // drive before (a destination's subfolder can be another volume).
         if flush {
-            var lastOn: [dev_t: Int32] = [:]
-            var devOf: [Int32: dev_t] = [:]
+            var lastOn: [dev_t: Item] = [:]
+            var devOf: [ObjectIdentifier: dev_t] = [:]
             for item in onMedium {
                 var st = stat()
                 let dev = fstat(item.fd, &st) == 0 ? st.st_dev : 0
-                lastOn[dev] = item.fd
-                devOf[item.fd] = dev
+                lastOn[dev] = item
+                devOf[ObjectIdentifier(item)] = dev
             }
             var failed: [dev_t: Error] = [:]
-            for (dev, fd) in lastOn {
-                do { try FileIO.fullSync(fd) } catch { failed[dev] = error }
+            for (dev, item) in lastOn {
+                do { try onDescriptor(d, item, "flushing to the medium through") { try FileIO.fullSync($0) } } catch { failed[dev] = error }
             }
             onMedium = onMedium.filter { item in
-                guard let e = failed[devOf[item.fd] ?? 0] else { return true }
+                guard let e = failed[devOf[ObjectIdentifier(item)] ?? 0] else { return true }
                 fail(d, item, e)
                 return false
             }
         }
-        let done = Set(onMedium.map(\.fd))
+        let done = Set(onMedium.map { ObjectIdentifier($0) })
+        let lane = lanes[d]
         for item in group {
             defer { close(item.fd) }
-            guard done.contains(item.fd) else { continue }
-            do { try item.complete() } catch { fail(d, item, error) }
+            guard done.contains(ObjectIdentifier(item)) else { continue }
+            let started = Self.now()
+            do {
+                try retry.run(d, "finishing \(item.path)") { n in
+                    try attempt?(.finish, item.path, d, n)
+                    try item.complete()
+                }
+                lane.recent.append(Self.now() - started)
+                if lane.recent.count > slowFiles { lane.recent.removeFirst(lane.recent.count - slowFiles) }
+            } catch { fail(d, item, error) }
+        }
+        if !lane.slowReported, lane.recent.count >= slowFiles {
+            let mean = lane.recent.reduce(0, +) / Double(lane.recent.count)
+            if mean >= slowSeconds {
+                lane.slowReported = true
+                slow.with { $0.append(Slow(destination: d, seconds: mean, files: lane.recent.count)) }
+            }
         }
     }
 
@@ -138,6 +203,9 @@ final class FileFinisher: @unchecked Sendable {
 
     /// The failures since the last call.
     func takeFailures() -> [Failure] { failures.with { f in defer { f = [] }; return f } }
+
+    /// The destinations found slow at naming and dating files since the last call (each once).
+    func takeSlow() -> [Slow] { slow.with { f in defer { f = [] }; return f } }
 
     /// Finishes every file submitted, then returns (the threads end; a later `submit` starts them again).
     func wait() {

@@ -206,6 +206,10 @@ struct SealRow: View {
                 } else if job.hde == "failed" {
                     Pill(text: "HDE failed", style: .error)
                 }
+                if model.canTryAgain(job) {
+                    Button("Try again") { model.resume(job) }.buttonStyle(ConsoleButtonStyle(small: true))
+                        .help("Copies the files that failed again (a file cut short goes on from where it stopped) and reads back only what was not verified yet. The files already verified are not read again.")
+                }
                 if let c = job.certificate {
                     Button("Certificate") { NSWorkspace.shared.open(c) }.buttonStyle(ConsoleButtonStyle(small: true))
                 }
@@ -217,6 +221,10 @@ struct SealRow: View {
                 if !d.failures.isEmpty {
                     ForEach(Array(d.failures.prefix(3).enumerated()), id: \.offset) { _, f in
                         Text("✗ \(d.url.lastPathComponent): \(f.description)").font(Theme.mono(10.5)).foregroundStyle(Theme.error).lineLimit(1)
+                            .help(f.description)
+                    }
+                    if d.failures.count > 3 {
+                        Text("and \(d.failures.count - 3) more (see the log and the certificate)").font(Theme.mono(10.5)).foregroundStyle(Theme.error)
                     }
                 }
             }

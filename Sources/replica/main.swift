@@ -65,7 +65,8 @@ USAGE
   replica cloud resume <stage-id>       continue an interrupted upload
 
   replica resume <job-id> [--journal PATH] [--json]
-      Continue an interrupted job. Files already copied are not read again.
+      Continue an interrupted job, or try a failed one again. Files already copied are not read
+      again; files already read back and untouched since are not read back again.
 
   replica jobs [--journal PATH]
       List jobs in the journal.
@@ -347,9 +348,9 @@ func runCopyResult(_ spec: CopyJobSpec, journal j: Journal, json: Bool, certific
                                card: label.isEmpty ? spec.source.lastPathComponent : label, info: info,
                                reportNumber: String(spec.id.uuidString.prefix(8)))
         if pictures, let copy = r.destinations.first(where: { $0.state == .sealed })?.url {
-            let clips = ClipAnalyzer.clips(in: copy, paths: Array(r.sourceHashes.keys))
+            let clips = ClipAnalyzer.clipList(paths: Array(r.sourceHashes.keys))
             if !json { stderr("picture report: \(clips.count) clips") }
-            cert.clips = clips.map { ClipAnalyzer.analyze(copy.appendingPathComponent($0), relativePath: $0) }
+            cert.clips = clips.map { ClipAnalyzer.analyze($0, in: copy) }
         }
         let w = try cert.write(to: dir)
         if !json { stderr("certificate: \(t(w.pdf?.path ?? w.json.path))") }

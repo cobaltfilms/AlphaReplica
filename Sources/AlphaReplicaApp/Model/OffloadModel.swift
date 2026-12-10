@@ -756,7 +756,18 @@ final class OffloadModel: ObservableObject {
         if s.mode == .offload && !s.isFolder { opts.slowReadSeconds = 5 }
         // The next files read while one is written: an image sequence no longer waits at every frame.
         opts.readAhead(from: s.url)
-        let spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
+        var spec = CopyJobSpec(source: s.url, destinations: dests.map { $0.url.appendingPathComponent(rel, isDirectory: true) }, options: opts)
+        // The same source to the same folders, left unfinished (stopped, failed, or cut short by a crash
+        // or a power cut, in this session or an earlier one): the copy goes on from it. What it copied is
+        // not read again, and what it read back is not read back again, as Resume and Try again do.
+        var goesOn: String?
+        if !offloadsAsHDE(s), !dests.isEmpty, let before = try? journal?.unfinishedJob(source: spec.source, destinations: spec.destinations),
+           !jobs.contains(where: { $0.spec.id == before.spec.id && $0.isActive }) {
+            spec.id = before.spec.id
+            let df = DateFormatter(); df.dateFormat = "d MMM HH:mm"
+            goesOn = "Goes on from the copy \(before.state == .failed ? "that failed" : "left unfinished") on \(df.string(from: before.updated)): "
+                + "files already copied are not read again, files already read back are not read back again"
+        }
         let job = TransferJob(sourceID: s.id, label: s.label, info: s.info, spec: spec, destinationIDs: dests.map(\.id), mode: s.mode, ruleID: s.ruleID)
         job.project = s.mode == .offload ? settings.project : nil
         job.preset = preset
@@ -768,6 +779,7 @@ final class OffloadModel: ObservableObject {
         job.cloud = makeCloudJobs(for: s, destinations: clouds, options: opts, relativePath: rel)
         job.append((rule.map { "Rule “\($0.name)”: " } ?? "") + "\(s.url.path) → \(all.map(\.name).joined(separator: ", "))/\(rel)")
         if opts.incremental { job.append("Incremental: files already sealed on the destinations are kept as they are") }
+        if let goesOn { job.append(goesOn) }
         if job.hdeOffload {
             job.append("ARRIRAW → HDE: encoded once from the card by ARRI's arrirawhde, to every destination at the same time; the destinations get the HDE only")
         }
@@ -1142,9 +1154,17 @@ final class OffloadModel: ObservableObject {
             job.append("HDE (\(t)): \(r.transcoded.count) ARRIRAW clip\(r.transcoded.count == 1 ? "" : "s") encoded once · card \(ByteCount.format(card)) → \(ByteCount.format(r.byteCount)) on each destination (−\(saved) %)")
             if r.isSealed { job.append("The ARRIRAW now exists only on the card: keep it until the HDE has passed QC.", .warning) }
         }
+        let earlier = r.destinations.map(\.verifiedEarlier).max() ?? 0
+        if earlier > 0 {
+            job.append("\(earlier) file\(earlier == 1 ? "" : "s") read back by the run before and untouched since \(earlier == 1 ? "was" : "were") not read back again")
+        }
         job.append("\(job.state == .sealed ? "Sealed" : job.state == .copied ? "Copied (size only)" : "Not sealed") · \(r.fileCount) files"
                    + (unchanged > 0 ? " (\(unchanged) already sealed)" : "") + " · \(ByteCount.format(r.byteCount)) · \(String(format: "%.0f", secs)) s",
                    job.state == .failed ? .error : .info)
+        if job.state == .failed {
+            let failed = Set(r.destinations.flatMap { $0.failures.map(\.path) }).count
+            job.append("Try again copies the \(failed == 1 ? "file" : "\(failed) files") that failed and reads back only what was not verified; the other files are not read again.", .warning)
+        }
 
         var certPath: String?
         if job.preset.writeCertificate {
@@ -1157,13 +1177,14 @@ final class OffloadModel: ObservableObject {
             let folder = reportsFolder.appendingPathComponent(df.string(from: Date()))
             // Shoot cards get a picture report, read from the sealed copy (never the card).
             let sealedCopy = r.destinations.first { $0.state == .sealed }?.url
-            let clipPaths = sealedCopy.map { ClipAnalyzer.clips(in: $0, paths: Array(r.sourceHashes.keys)) } ?? []
-            if job.mode == .offload && job.preset.pictureReport && !clipPaths.isEmpty, let copy = sealedCopy {
+            let clipPaths = job.mode == .offload && job.preset.pictureReport && sealedCopy != nil
+                ? ClipAnalyzer.clipList(paths: Array(r.sourceHashes.keys)) : []
+            if !clipPaths.isEmpty, let copy = sealedCopy {
                 job.append("Building the picture report (\(clipPaths.count) clip\(clipPaths.count == 1 ? "" : "s"))")
                 let historyID = job.id
                 Task.detached(priority: .utility) {
                     var c = cert
-                    c.clips = clipPaths.map { ClipAnalyzer.analyze(copy.appendingPathComponent($0), relativePath: $0) }
+                    c.clips = clipPaths.map { ClipAnalyzer.analyze($0, in: copy) }
                     let written = Result { try c.write(to: folder) }
                     await MainActor.run { self.certificateWritten(job, written, historyID: historyID) }
                 }
@@ -1311,7 +1332,13 @@ final class OffloadModel: ObservableObject {
         job.project ?? ProjectInfo(name: "", shootDay: "", operatorName: settings.preferences.operatorName, cameraLetter: "", nextCounter: 0)
     }
 
-    /// Run an interrupted job again: the journal skips what is already safe.
+    /// A copy that ended not sealed can be run again: what failed is copied again (a file cut short goes
+    /// on from where it stopped), only what no run verified is read back, then the destination is sealed.
+    func canTryAgain(_ job: TransferJob) -> Bool {
+        job.state == .failed && !job.spec.destinations.isEmpty && !jobs.contains { $0.spec.id == job.spec.id && $0.isActive }
+    }
+
+    /// Run an interrupted or failed job again: the journal skips what is already safe.
     func resume(_ job: TransferJob) {
         // Sent only to clouds: its uploads resume (what they sent is read back, not sent again).
         if job.spec.destinations.isEmpty {
@@ -1324,8 +1351,11 @@ final class OffloadModel: ObservableObject {
         again.project = job.project
         again.preset = job.preset
         again.hdeOffload = job.hdeOffload
+        again.dayFolders = job.dayFolders
+        again.cardIdentity = job.cardIdentity
         again.append(job.hdeOffload ? "Starting the HDE encode again (an encode cannot resume: each one gives new checksums)"
-                                    : "Resuming job \(job.spec.id.uuidString)")
+                     : job.state == .failed ? "Trying again job \(job.spec.id.uuidString): what failed is copied again, what was verified is not read again"
+                     : "Resuming job \(job.spec.id.uuidString)")
         jobs.removeAll { $0.id == job.id }
         jobs.insert(again, at: 0)
         runNext()

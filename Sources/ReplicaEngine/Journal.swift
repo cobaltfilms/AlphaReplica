@@ -6,7 +6,18 @@ import ReplicaHash
 /// which source hashes. It is what lets a job resume after a cable pull, a
 /// crash or a quit without re-reading what is already safe.
 public final class Journal {
-    public enum JobState: String { case running, interrupted, finished }
+    /// `failed`: the job ran to its end but a destination is not sealed (files failed there). Run again
+    /// under the same id, it copies what failed and reads back only what no earlier run verified.
+    public enum JobState: String { case running, interrupted, finished, failed }
+
+    /// A copy read back and found right by a run of a job: its size and date then, and the hash it
+    /// matched. A later run of the same job does not read it again while all three still hold.
+    public struct Verified: Equatable {
+        public var size: UInt64
+        public var mtime: Double
+        public var hash: String
+        public init(size: UInt64, mtime: Double, hash: String) { self.size = size; self.mtime = mtime; self.hash = hash }
+    }
 
     public struct FileRecord {
         public var path: String
@@ -40,6 +51,8 @@ public final class Journal {
                                          hashes TEXT NOT NULL, PRIMARY KEY(job, path));
         CREATE TABLE IF NOT EXISTS written(job TEXT NOT NULL, path TEXT NOT NULL, dest INTEGER NOT NULL, PRIMARY KEY(job, path, dest));
         CREATE TABLE IF NOT EXISTS write_tracking(job TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS verified(job TEXT NOT NULL, path TEXT NOT NULL, dest INTEGER NOT NULL, size INTEGER NOT NULL,
+                                            mtime REAL NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(job, path, dest));
         CREATE TABLE IF NOT EXISTS stages(id TEXT PRIMARY KEY, kind TEXT NOT NULL, spec BLOB NOT NULL, state TEXT NOT NULL,
                                           created REAL NOT NULL, updated REAL NOT NULL);
         """)
@@ -171,6 +184,76 @@ public final class Journal {
 
     public func forgetFile(job: UUID, path: String) throws {
         try run("DELETE FROM files WHERE job=? AND path=?", [.text(job.uuidString), .text(path)])
+    }
+
+    // MARK: read back
+
+    /// `path` on destination `destination` was read back from the medium and matched `v.hash`.
+    public func recordVerified(job: UUID, path: String, destination: Int, _ v: Verified) throws {
+        try run("INSERT OR REPLACE INTO verified(job, path, dest, size, mtime, hash) VALUES(?,?,?,?,?,?)",
+                [.text(job.uuidString), .text(path), .int(Int64(destination)), .int(Int64(v.size)), .real(v.mtime), .text(v.hash)])
+    }
+
+    /// destination index → path → what an earlier run of this job read back there.
+    public func verifiedFiles(job: UUID) throws -> [Int: [String: Verified]] {
+        var out: [Int: [String: Verified]] = [:]
+        try query("SELECT path, dest, size, mtime, hash FROM verified WHERE job=?", [.text(job.uuidString)]) { st in
+            out[Int(sqlite3_column_int64(st, 1)), default: [:]][String(cString: sqlite3_column_text(st, 0))] =
+                Verified(size: UInt64(sqlite3_column_int64(st, 2)), mtime: sqlite3_column_double(st, 3), hash: String(cString: sqlite3_column_text(st, 4)))
+        }
+        return out
+    }
+
+    /// The copy of `path` on these destinations is about to be written again: what was read back there
+    /// no longer counts (a copy written again has the size and date of the one before).
+    public func forgetVerified(job: UUID, path: String, destinations: [Int]) throws {
+        for d in destinations {
+            try run("DELETE FROM verified WHERE job=? AND path=? AND dest=?", [.text(job.uuidString), .text(path), .int(Int64(d))])
+        }
+    }
+
+    /// A destination was sealed: its MHL carries the proof from now on.
+    public func forgetVerified(job: UUID, destination: Int) throws {
+        try run("DELETE FROM verified WHERE job=? AND dest=?", [.text(job.uuidString), .int(Int64(destination))])
+    }
+
+    /// The job a new copy from `source` to exactly `destinations` can go on from: the last job between
+    /// them, when it did not end sealed (stopped, failed, or cut short by a crash or a power cut: still
+    /// `running` in the journal) and `source` still holds what it copied (`sourceIsAsRecorded`). Run
+    /// again under its id, a copy goes on from it instead of starting over. nil when the last job
+    /// between them finished: a copy done again since is not gone back on.
+    public func unfinishedJob(source: URL, destinations: [URL], sample: Int = 64) throws -> (spec: CopyJobSpec, state: JobState, updated: Date)? {
+        let want = destinations.map(\.standardizedFileURL.path)
+        let last = try jobs().first { j in
+            j.spec.mergedSources.isEmpty && j.spec.include == nil
+                && j.spec.source.standardizedFileURL.path == source.standardizedFileURL.path
+                && j.spec.destinations.map(\.standardizedFileURL.path) == want
+        }
+        guard let last, last.state != .finished, try sourceIsAsRecorded(job: last.spec.id, source: source, sample: sample) else { return nil }
+        return last
+    }
+
+    /// Whether `source` still holds the files `job` recorded as copied, each with the size and date it
+    /// had then: up to `sample` of them, spread over the whole list. Another card mounted under the same
+    /// name, or a source changed since, is not the copy that job began. False when it recorded nothing
+    /// (nothing to go on from).
+    public func sourceIsAsRecorded(job: UUID, source: URL, sample: Int = 64) throws -> Bool {
+        var count = 0
+        try query("SELECT count(*) FROM files WHERE job=?", [.text(job.uuidString)]) { count = Int(sqlite3_column_int64($0, 0)) }
+        guard count > 0 else { return false }
+        let step = max(1, count / max(sample, 1))
+        var same = true
+        try query("""
+            SELECT path, size, mtime FROM (SELECT path, size, mtime, row_number() OVER (ORDER BY path) AS n FROM files WHERE job=?)
+            WHERE (n - 1) % ? = 0
+            """, [.text(job.uuidString), .int(Int64(step))]) { st in
+            guard same else { return }
+            let url = source.appendingPathComponent(String(cString: sqlite3_column_text(st, 0)))
+            let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
+            guard v?.isRegularFile == true, let size = v?.fileSize, Int64(size) == sqlite3_column_int64(st, 1),
+                  abs((v?.contentModificationDate?.timeIntervalSince1970 ?? 0) - sqlite3_column_double(st, 2)) < 0.001 else { same = false; return }
+        }
+        return same
     }
 
     // MARK: SQLite plumbing
