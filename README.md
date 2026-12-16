@@ -114,6 +114,7 @@ replica tape load --drive 1 [--tape TAPE_003]                   # load again a c
 replica tape index --drive 1 [--hash]                           # a tape written elsewhere, into the catalogue (read-only) so it can be restored
 replica catalog import-canister "<Canister data folder>" --pad 3
 REPLICA_COCKPIT_TOKEN=… replica catalog import-cockpit --url https://cockpit.example   # Cockpit's LTO catalogue (docs/bridge.md § 1b)
+replica catalog index                                           # the search index beside the catalogue (the app keeps it up to date)
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export
 replica cloud add wasabi-cobalt wasabi endpoint=s3.eu-central-2.wasabisys.com   # keys asked without echo

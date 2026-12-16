@@ -544,6 +544,15 @@ enum SelfTest {
                    && !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("CockpitExport").path)
                    && !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("tapes.sqlite").path),
                    "simulated tapes exported to the library's own folder, not the real export or catalogue") && ok
+        // The search index beside the catalogue follows it in the background: the tape just written is
+        // read into it, and a search then goes through it.
+        wait(m, seconds: 20) { t.indexing == nil && ((try? TapeSearchIndex(url: TapeSearchIndex.url(beside: t.catalogURL)).indexed()["ARCLTO8_001"]) == t.revisions["ARCLTO8_001"]) }
+        let indexed = (try? TapeSearchIndex(url: TapeSearchIndex.url(beside: t.catalogURL)).indexed()) ?? [:]
+        let viaIndex = CatalogueSearch.run("reel1", tapes: t.tapes.map(\.name), revisions: t.revisions, catalog: t.catalog!,
+                                           index: try? TapeSearchIndex(url: TapeSearchIndex.url(beside: t.catalogURL)), limit: 100)
+        ok = check(indexed["ARCLTO8_001"]?.files == 3 && indexed["ARCLTO8_001"] == t.revisions["ARCLTO8_001"] && viaIndex.slow.isEmpty
+                   && viaIndex.rows.map(\.path) == ["ProjetExemple/MASTER/reel1.mov"],
+                   "the search index follows the catalogue in the background, and a search goes through it") && ok
         t.query = "reel1"
         t.search()
         t.restoreSelection.set(t.results.map { .init(tape: $0.tape, path: $0.path, isFolder: false) })

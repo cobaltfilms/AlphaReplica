@@ -35,6 +35,38 @@ final class TapeModel: ObservableObject {
     }
     /// The catalogue being opened in the background (nil when none is).
     private var openingCatalogue: URL?
+
+    /// What searches use beside the catalogue: its search index (`TapeSearchIndex`, nil when it
+    /// cannot be opened: searches then read the catalogue), and a connection of its own to the
+    /// catalogue for the tapes the index does not have yet, so a long search neither holds the
+    /// connection the pane uses nor outlives the next keystroke (`interrupt`).
+    struct SearchStore {
+        var url: URL
+        var index: TapeSearchIndex?
+        var catalog: TapeCatalog?
+        nonisolated static func open(beside url: URL) -> SearchStore {
+            SearchStore(url: url, index: try? TapeSearchIndex(url: TapeSearchIndex.url(beside: url)), catalog: try? TapeCatalog(url: url))
+        }
+    }
+    private var openedSearch: SearchStore?
+    private var searchStore: SearchStore? { openedSearch?.url == catalogURL ? openedSearch : nil }
+    /// Each tape's revision when the tapes were last read (`reloadTapes`): which the index has.
+    private(set) var revisions: [String: TapeCatalog.Revision] = [:]
+    /// The search index being brought up to date: tapes read, tapes to read. Nil when it is.
+    @Published var indexing: (done: Int, total: Int)?
+    private var indexStop: StopFlag?
+    private var indexAgain = false
+    /// Searches as typed: only the last one runs to the end.
+    private let searchTicket = SearchTicket()
+    /// The last search needed a longer name: across every tape of a big catalogue, a name of one or
+    /// two characters is not searched (it would read every path).
+    @Published var searchTooShort = false
+
+    final class SearchTicket: @unchecked Sendable {
+        private let lock = NSLock(); private var current = 0
+        func next() -> Int { lock.lock(); defer { lock.unlock() }; current += 1; return current }
+        func isCurrent(_ n: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return n == current }
+    }
     /// What the catalogue is doing, shown in the TAPE pane: opening, or updating its paths.
     @Published var catalogueStatus: String?
     /// Why the catalogue could not be opened, or its paths could not be updated: shown in the TAPE
@@ -62,7 +94,6 @@ final class TapeModel: ObservableObject {
     @Published var browsePath = ""
     /// Each tape opened, its folders (dropped when the catalogue says the tape changed).
     @Published var trees: [String: TapeTree] = [:]
-    private var searchGeneration = 0
     nonisolated static let searchLimit = 20_000
     nonisolated static let perTapeLimit = 5_000
     /// The items to archive. An item of a composition leaving the list (removed by hand, or the list
@@ -144,6 +175,7 @@ final class TapeModel: ObservableObject {
         if let f = driver as? FolderTapeDriver { setDriveList((try? f.drives()) ?? []) }
         if openCatalogueNow {
             do { openedCatalog = try TapeCatalog(url: self.catalogURL) } catch { catalogueProblem = "\(error)" }
+            if openedCatalog != nil { openedSearch = .open(beside: self.catalogURL) }
             reloadTapes()
         } else {
             openCatalogue()
@@ -168,11 +200,12 @@ final class TapeModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let r = Result { try TapeCatalog(url: url) }
             let merge = (try? r.get().hasPathsToMerge()) ?? false
-            await MainActor.run { self.catalogueOpened(r, url: url, merge: merge) }
+            let search: SearchStore? = (try? r.get()) == nil ? nil : .open(beside: url)
+            await MainActor.run { self.catalogueOpened(r, url: url, merge: merge, search: search) }
         }
     }
 
-    private func catalogueOpened(_ r: Result<TapeCatalog, Error>, url: URL, merge: Bool) {
+    private func catalogueOpened(_ r: Result<TapeCatalog, Error>, url: URL, merge: Bool, search: SearchStore?) {
         guard openingCatalogue == url else { return }   // the driver changed meanwhile
         openingCatalogue = nil
         switch r {
@@ -183,6 +216,7 @@ final class TapeModel: ObservableObject {
             reloadTapes()
         case .success(let c):
             openedCatalog = c
+            openedSearch = search
             catalogueProblem = nil
             catalogueStatus = nil
             reloadTapes()
@@ -247,6 +281,7 @@ final class TapeModel: ObservableObject {
             say("The tape drives are in use: the change applies once they are idle (quit and reopen AlphaReplica).", .warning)
             return
         }
+        indexStop?.set(); indexStop = nil; indexing = nil
         driver = Self.makeDriver(settings)
         drives = []
         driveStates = [:]
@@ -282,6 +317,7 @@ final class TapeModel: ObservableObject {
 
     func reloadTapes() {
         tapes = (try? catalog?.tapes()) ?? []
+        revisions = (try? catalog?.revisions()) ?? [:]
         // A tape written, erased or imported since it was opened is read again when opened next.
         for (name, tree) in trees {
             let now = tapes.first { $0.name == name }
@@ -293,28 +329,82 @@ final class TapeModel: ObservableObject {
         for t in restoreSelection.tapes where !names.contains(t) { restoreSelection.removeAll(onTape: t) }
         for i in restoreSelection.items { itemTotals[i] = totals(of: i) }
         erasedNames = ((try? catalog?.erasedTapes()) ?? []).map(\.name)
+        refreshSearchIndex()
     }
 
-    /// Searches at once (the self-test, Return in the field). Within the open tape, else every tape.
+    /// Brings the search index up to date in the background: each tape new or changed since it was
+    /// read is read again (a few seconds for a million files), a tape gone is dropped. One run at a
+    /// time; a change meanwhile runs it again after. Searches go on meanwhile: a tape not read yet
+    /// is searched in the catalogue (slower).
+    func refreshSearchIndex() {
+        guard let store = searchStore, let indexURL = store.index?.url else { return }
+        if indexStop != nil { indexAgain = true; return }
+        let stop = StopFlag()
+        indexStop = stop
+        let url = store.url
+        Task.detached(priority: .utility) {
+            var problem: String?
+            do {
+                let cat = try TapeCatalog(url: url)
+                let ix = try TapeSearchIndex(url: indexURL)
+                let work = try ix.work(against: try cat.revisions())
+                for t in work.drop { try ix.drop(t) }
+                let total = work.build.count
+                if total > 0 { await MainActor.run { if self.indexStop === stop { self.indexing = (0, total) } } }
+                for (i, t) in work.build.enumerated() {
+                    if stop.isSet { break }
+                    try ix.build(t, from: cat, shouldStop: { stop.isSet })
+                    await MainActor.run { if self.indexStop === stop { self.indexing = (i + 1, total) } }
+                }
+            } catch is TapeSearchIndex.Stopped {
+            } catch { problem = "\(error)" }
+            let failed = problem
+            await MainActor.run {
+                guard self.indexStop === stop else { return }
+                self.indexStop = nil
+                self.indexing = nil
+                if let failed { self.say("The search index could not be brought up to date (\(failed)): searches read the catalogue instead, slower.", .warning) }
+                if self.indexAgain {
+                    self.indexAgain = false
+                    if failed == nil { self.refreshSearchIndex() }
+                }
+            }
+        }
+    }
+
+    /// Searches at once, on the main thread (the self-test, snapshots). Within the open tape, else every tape.
     func search() {
-        searchGeneration += 1
+        _ = searchTicket.next()
+        stopSearches()
         guard let c = catalog else { return }
-        let found = Self.runSearch(c, query: query, tape: browseTape, tapes: tapes.map(\.name))
+        let found = Self.runSearch(searchStore?.catalog ?? c, index: searchStore?.index, revisions: revisions,
+                                   query: query, tape: browseTape, tapes: tapes.map(\.name))
+        searching = false
         showSearch(found, query: query)
     }
 
-    /// Searches in the background (as the operator types); an older search never replaces a newer one.
-    func searchSoon() {
-        searchGeneration += 1
-        let gen = searchGeneration, q = query, tape = browseTape, names = tapes.map(\.name)
+    /// Searches in the background (as the operator types, after `delay`; Return: at once). The search
+    /// under way is stopped: an older search never replaces a newer one, nor makes it wait.
+    func searchSoon(delay: Double = 0.2) {
+        let ticket = searchTicket.next()
+        stopSearches()
+        let q = query, tape = browseTape, names = tapes.map(\.name), revs = revisions, store = searchStore
         guard let c = catalog, !q.trimmingCharacters(in: .whitespaces).isEmpty else { searching = false; showSearch(.init(), query: q); return }
         searching = true
+        let current = searchTicket
         Task.detached(priority: .userInitiated) {
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            guard await MainActor.run(body: { gen == self.searchGeneration }) else { return }
-            let found = Self.runSearch(c, query: q, tape: tape, tapes: names)
-            await MainActor.run { if gen == self.searchGeneration { self.searching = false; self.showSearch(found, query: q) } }
+            if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
+            guard current.isCurrent(ticket) else { return }
+            let found = Self.runSearch(store?.catalog ?? c, index: store?.index, revisions: revs, query: q, tape: tape, tapes: names,
+                                       isCancelled: { !current.isCurrent(ticket) })
+            await MainActor.run { if current.isCurrent(ticket) { self.searching = false; self.showSearch(found, query: q) } }
         }
+    }
+
+    /// Stops the statement a search runs now (it is no longer wanted).
+    private func stopSearches() {
+        searchStore?.index?.interrupt()
+        searchStore?.catalog?.interrupt()
     }
 
     struct Found: Sendable {
@@ -323,30 +413,54 @@ final class TapeModel: ObservableObject {
         /// Tapes with more matching files than read: only their first are grouped.
         var cut: [String] = []
         var totals: [RestoreSelection.Item: TotalPair] = [:]
+        var tooShort = false
     }
     typealias TotalPair = (bytes: UInt64, files: Int)
 
     /// Tape by tape (Fable's review, 2026-12-08: one limit over all tapes hid every tape after a big
     /// one), grouped into folders, with each folder's size: off the main thread when it can be.
-    nonisolated static func runSearch(_ c: TapeCatalog, query q: String, tape: String?, tapes: [String]) -> Found {
+    /// Through the search index for the tapes it has at `revisions` (Paul, 2026-12-16: 19 million
+    /// files, 17 s a search without it), else in the catalogue. `isCancelled`: a newer search came.
+    nonisolated static func runSearch(_ c: TapeCatalog, index: TapeSearchIndex?, revisions: [String: TapeCatalog.Revision],
+                                      query q: String, tape: String?, tapes: [String], isCancelled: () -> Bool = { false }) -> Found {
         var f = Found()
-        for t in tape.map({ [$0] }) ?? tapes {
-            let limit = tape == nil ? perTapeLimit : searchLimit
-            let rows = (try? c.search(q, tape: t, limit: limit)) ?? []
-            if rows.count >= limit { f.cut.append(t) }
-            f.rows += rows
+        let names = tape.map { [$0] } ?? tapes
+        // One or two characters cannot use the index: across every tape of a big catalogue they would
+        // read every path, so the third is waited for (tapes whose name matches are still shown).
+        if tape == nil, q.trimmingCharacters(in: .whitespaces).count < 3,
+           names.reduce(0, { $0 + (revisions[$1]?.files ?? 0) }) > shortQueryFiles {
+            f.tooShort = true
+            return f
         }
+        let r = CatalogueSearch.run(q, tapes: names, revisions: revisions, catalog: c, index: index,
+                                    limit: tape == nil ? perTapeLimit : searchLimit, isCancelled: isCancelled)
+        f.rows = r.rows
+        f.cut = r.cut
+        if r.cancelled { return f }
         f.hits = TapeSearch.group(f.rows, query: q)
         for h in f.hits.folders.prefix(500) {
-            f.totals[.init(tape: h.tape, path: h.path, isFolder: true)] = (try? c.totals(onTape: h.tape, under: h.path)) ?? (0, 0)
+            if isCancelled() { return f }
+            f.totals[.init(tape: h.tape, path: h.path, isFolder: true)] = folderTotals(h.tape, h.path, catalog: c, index: index, revisions: revisions)
         }
         return f
+    }
+
+    /// Above this many files, a name of one or two characters is not searched across every tape.
+    nonisolated static let shortQueryFiles = 1_000_000
+
+    /// A folder's size and file count: from the index when it has the tape as it is now (a lookup),
+    /// else counted in the catalogue (every file of the folder read).
+    nonisolated static func folderTotals(_ tape: String, _ path: String, catalog: TapeCatalog?, index: TapeSearchIndex?,
+                                         revisions: [String: TapeCatalog.Revision]) -> TotalPair {
+        if let index, let rev = revisions[tape], let t = try? index.totals(tape: tape, path: path, revision: rev) { return t }
+        return (try? catalog?.totals(onTape: tape, under: path)) ?? (0, 0)
     }
 
     private func showSearch(_ found: Found, query q: String) {
         results = found.rows
         searchCut = found.cut
         searchHits = found.hits
+        searchTooShort = found.tooShort
         for (k, v) in found.totals { itemTotals[k] = v }
     }
 
@@ -389,12 +503,16 @@ final class TapeModel: ObservableObject {
             if item.isFolder, let f = t.folder(item.path) { return (f.bytes, f.files) }
             if !item.isFolder, let f = t.file(item.path) { return (f.size, 1) }
         }
+        if item.isFolder { return Self.folderTotals(item.tape, item.path, catalog: catalog, index: searchStore?.index, revisions: revisions) }
         return (try? catalog?.totals(onTape: item.tape, under: item.path)) ?? (0, 0)
     }
 
     func toggle(_ item: RestoreSelection.Item) {
         restoreSelection.toggle(tape: item.tape, path: item.path, isFolder: item.isFolder)
         if restoreSelection.items.contains(item), itemTotals[item] == nil { itemTotals[item] = totals(of: item) }
+        // Its files are read now, in the background, rather than when Restore is clicked (on the
+        // main thread, seconds for a tape of a million files).
+        if restoreSelection.items.contains(item) { loadTree(item.tape) }
     }
 
     /// What is ticked: files, size, tapes.

@@ -205,7 +205,7 @@ extension TapeFinalReviewTests {
             let cat = try TapeCatalog(url: url)
             XCTAssertTrue(scalar(url, "SELECT sql FROM sqlite_master WHERE name = 'nfc_pending'").contains("AUTOINCREMENT"))
             XCTAssertEqual(scalar(url, "SELECT group_concat(id || ':' || tape, ',') FROM nfc_pending"), notes ? "5:,7:T1" : "NULL")
-            XCTAssertEqual(scalar(url, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"), "2")
+            XCTAssertEqual(scalar(url, "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'files_nfc%'"), "2")
             XCTAssertEqual(scalar(url, "SELECT count(*) FROM files"), "6", "no row changed")
             XCTAssertEqual(try cat.hasPathsToMerge(), notes)
             olderAppWrites(url, tape: "T2", path: "E\u{0301}te\u{0301}/a.mov")

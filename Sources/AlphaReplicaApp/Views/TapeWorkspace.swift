@@ -287,7 +287,7 @@ struct FindAndRestore: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.t3)
                 TextField(tape.browseTape.map { "Search \($0)" } ?? "Search every tape: film, folder, clip", text: $tape.query)
-                    .textFieldStyle(.plain).onSubmit { tape.search() }
+                    .textFieldStyle(.plain).onSubmit { tape.searchSoon(delay: 0) }
                 if !tape.query.isEmpty {
                     Button { tape.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.t3) }.buttonStyle(.plain)
                 }
@@ -296,6 +296,15 @@ struct FindAndRestore: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Theme.rgb(0x121212)).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.rgb(0x2A2A2A))))
             .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, tape.browseTape == nil ? 6 : 4)
             .onChange(of: tape.query) { _, _ in tape.searchSoon() }
+            if let i = tape.indexing {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Preparing the search: \(i.done) of \(i.total) tape\(i.total == 1 ? "" : "s"). Tapes not ready yet are searched more slowly.")
+                        .lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                }
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.bottom, 4)
+            }
             if let t = tape.browseTape { RestorePathBar(tapeName: t) }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -357,7 +366,10 @@ struct FindAndRestore: View {
             Text("So many files match on \(tape.searchCut.joined(separator: ", ")) that only the first \((tape.browseTape == nil ? TapeModel.perTapeLimit : TapeModel.searchLimit).formatted()) of \(tape.searchCut.count == 1 ? "it" : "each") are shown. Open the tape, or search a longer name.")
                 .font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
         }
-        if tape.searching && hits.folders.isEmpty && hits.files.isEmpty {
+        if tape.searchTooShort {
+            Text("Type at least 3 characters to search the files of every tape.")
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+        } else if tape.searching && hits.folders.isEmpty && hits.files.isEmpty {
             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Searching…") }
                 .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
         } else if tapes.isEmpty && hits.folders.isEmpty && hits.files.isEmpty {

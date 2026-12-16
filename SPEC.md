@@ -1438,3 +1438,24 @@ Not every use needs a project: only OFFLOAD has one.
   end-to-end check is done once by hand and its issue closed at once.
   Besides the update check (which can be turned off) and a report the operator sends, AlphaReplica makes no
   network call of its own beyond the ones the operator configures (Cockpit, ntfy, webhook, SMB, clouds).
+- **Catalogues of tens of millions of files** ✅ 2026-12-16 (Paul: Cockpit's catalogue imported on the
+  archive Mac, 19.4 million files on 124 tapes, 8.4 GB: 19 s of spinning wheel at launch, 17 s a search).
+  Schema 4: each tape's size and file count live in `tape_totals`, kept by plain SQL triggers (an earlier
+  AlphaReplica writing runs them too), counted once when an older catalogue is opened (about 20 s for
+  20 million files, in the background in the app); listing the tapes reads 124 rows (15 ms). A `revision`
+  per tape grows at every change of a file's tape, path or size. Search: `TapeSearchIndex`, a file beside
+  the catalogue (`tapes-search.sqlite`, derived, deleted and rebuilt at will), per tape an FTS5 trigram
+  index of its paths in path order and its folders' totals; the app keeps it up to date in the background
+  (a tape new or changed since is read again: 4 min for the 19 million files, 4.4 GB), and searches
+  through it every tape it has at the catalogue's revision, the others in the catalogue as before
+  (`CatalogueSearch`). 0.06–0.3 s across the 124 tapes instead of 13–17 s. Across every tape of a
+  catalogue over a million files, one or two characters are not searched (the index needs three). The
+  search under way is stopped at the next keystroke (`sqlite3_interrupt`), on connections of its own.
+  CLI: `replica catalog index`; `replica catalog search` uses the index when there is one.
+- **Cockpit is the reference** (Paul, 2026-12-16): FIND & RESTORE should ask Cockpit for its tapes live
+  (a search and a folder listing on the bridge, the hashes fetched for a restore) instead of importing a
+  copy of its catalogue, and the imported tapes then leave the local catalogue. Needs two routes on
+  Cockpit's side first. The local catalogue stays (AlphaReplica without Cockpit) and must keep scaling.
+- **Import from other software** (Paul, 2026-12-16, planned): a compatibility layer to import the
+  catalogues of other archiving tools and formats (Canister's is the first), to ease the move to
+  AlphaReplica for those who have no Cockpit.

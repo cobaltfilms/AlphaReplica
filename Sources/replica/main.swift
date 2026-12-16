@@ -174,6 +174,7 @@ USAGE
       can be restored. The bridge token comes from --token-file or $REPLICA_COCKPIT_TOKEN; it is never printed.
       Only tapes whose catalogue changed in Cockpit are read again.
   replica catalog search <text> [--json]
+  replica catalog index                       (the search index the app keeps beside the catalogue)
   replica catalog list [--json]
   replica catalog export <folder>
       Write tapes.json and tapes/<TAPE>.jsonl (the format Cockpit and other tools read).
@@ -1127,11 +1128,33 @@ func main() -> Int32 {
                 for f in s.failed { print("  \(t(f.tape)): \(f.why)") }
                 if !s.failed.isEmpty { exit(1) }
             case "search":
-                let rows = try cat.search(a.positional.dropFirst().joined(separator: " "))
+                // Through the search index when there is one (the app keeps it; `catalog index` builds it).
+                let text = a.positional.dropFirst().joined(separator: " ")
+                let indexURL = TapeSearchIndex.url(beside: cat.url)
+                let rows: [TapeCatalog.FileRow]
+                if FileManager.default.fileExists(atPath: indexURL.path) {
+                    let r = CatalogueSearch.run(text, tapes: try cat.tapes().map(\.name), revisions: try cat.revisions(), catalog: cat,
+                                                index: try? TapeSearchIndex(url: indexURL), limit: 500)
+                    rows = r.rows
+                    if !r.cut.isEmpty { stderr("replica: more than 500 files match on \(r.cut.count) tape(s); only their first 500 are listed.") }
+                } else {
+                    rows = try cat.search(text)
+                }
                 if a.flags.contains("--json") {
                     let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]; e.dateEncodingStrategy = .iso8601
                     print(String(decoding: try e.encode(rows), as: UTF8.self))
                 } else { for r in rows { print("\(t(r.tape))\t\(ByteCount.format(r.size))\t\(t(r.path))") } }
+            case "index":
+                // The search index beside the catalogue: each tape new or changed since is read again.
+                let index = try TapeSearchIndex(url: TapeSearchIndex.url(beside: cat.url))
+                let work = try index.work(against: try cat.revisions())
+                for tp in work.drop { try index.drop(tp) }
+                for (i, tp) in work.build.enumerated() {
+                    let start = Date()
+                    try index.build(tp, from: cat)
+                    stderr("  \(i + 1)/\(work.build.count) \(t(tp)) (\(String(format: "%.1f", Date().timeIntervalSince(start))) s)")
+                }
+                print("\(work.build.count) tapes indexed, \(work.drop.count) dropped: \(t(index.url.path))")
             case "list":
                 let tapes = try cat.tapes()
                 if a.flags.contains("--json") {
@@ -1142,7 +1165,7 @@ func main() -> Int32 {
                 guard a.positional.count >= 2 else { throw UsageError("export needs a folder") }
                 let n = try CatalogExport.exportAll(catalog: cat, to: URL(fileURLWithPath: (a.positional[1] as NSString).expandingTildeInPath))
                 print("\(n) tapes exported")
-            default: throw UsageError("catalog: import-canister, import-cockpit, search, list or export")
+            default: throw UsageError("catalog: import-canister, import-cockpit, search, index, list or export")
             }
             return 0
 

@@ -102,11 +102,12 @@ public final class TapeCatalog {
     public static let busyTimeout: TimeInterval = 30
 
     /// The catalogue's schema (`PRAGMA user_version`): 2 since paths are kept in NFC, 3 since rows
-    /// another writer adds are watched (`nfc_pending`). A file of an earlier version gets what it
+    /// another writer adds are watched (`nfc_pending`), 4 since each tape's size and file count are
+    /// kept up to date by triggers (`tape_totals`). A file of an earlier version gets what it
     /// lacks when it is opened; its rows are then looked at once by `mergeDecomposedPaths`. A file a
     /// development build created at schema 3 with an `nfc_pending` whose ids could be reused gets the
     /// table again, its notes kept under the same ids.
-    static let schemaVersion: Int32 = 3
+    static let schemaVersion: Int32 = 4
 
     /// The first copy of the catalogue taken before decomposed paths were merged (kept for good).
     public var beforeNFCURL: URL { URL(fileURLWithPath: url.path + ".before-nfc") }
@@ -121,8 +122,9 @@ public final class TapeCatalog {
     /// Opens (or creates) the catalogue. The app and `replica` may write to it at the same time:
     /// a writer waits up to `busyTimeout` for the other. Opening a catalogue that is up to date only
     /// reads it, so it never waits for another writer; a new file, or one from an earlier version
-    /// (it gets the tables, columns and triggers it lacks — quick, no row is read), waits up to
-    /// `openTimeout`. Paths stored decomposed are merged by `mergeDecomposedPaths`, and rows a
+    /// (it gets the tables, columns and triggers it lacks), waits up to `openTimeout`. Only a
+    /// catalogue before schema 4 reads its rows when opened, once: the size and file count of each
+    /// tape are counted (about 20 s for 20 million files). Paths stored decomposed are merged by `mergeDecomposedPaths`, and rows a
     /// session could not add earlier (`keepForLater`) by `addPending`: sessions, exports and the app
     /// call them — not here.
     public init(url: URL = TapeCatalog.defaultURL, busyTimeout: TimeInterval = TapeCatalog.busyTimeout,
@@ -135,6 +137,9 @@ public final class TapeCatalog {
         }
         sqlite3_busy_timeout(db, Int32(clamping: Int((openTimeout ?? busyTimeout) * 1000)))
         do {
+            // A row an INSERT OR REPLACE replaces fires the delete trigger only so (`tape_totals`).
+            // The system SQLite has it on by default; said here so it never depends on that.
+            try exec("PRAGMA recursive_triggers = ON;")
             var mode = ""
             try query("PRAGMA journal_mode", []) { mode = Self.text($0, 0) ?? "" }
             if mode.lowercased() != "wal" { try exec("PRAGMA journal_mode=WAL;") }
@@ -161,6 +166,7 @@ public final class TapeCatalog {
                     CREATE TABLE IF NOT EXISTS erased(name TEXT PRIMARY KEY, erased REAL NOT NULL, renamed TEXT);
                     CREATE TABLE IF NOT EXISTS imports(name TEXT PRIMARY KEY, source TEXT NOT NULL, fingerprint TEXT NOT NULL, imported REAL NOT NULL);
                     \(Self.watchSQL)
+                    \(Self.totalsSQL)
                     """)
                     if rebuild {
                         try execLocked("""
@@ -175,6 +181,8 @@ public final class TapeCatalog {
                     if version < 3, try existsLocked("SELECT 1 FROM files LIMIT 1") {
                         try execLocked("INSERT INTO nfc_pending(tape, path) VALUES('', '')")
                     }
+                    // Before schema 4 nothing kept the totals: counted once, here.
+                    if version < 4 { try recountTotalsLocked() }
                     try execLocked("PRAGMA user_version = \(Self.schemaVersion)")
                 }
             }
@@ -201,12 +209,51 @@ public final class TapeCatalog {
             BEGIN INSERT INTO nfc_pending(tape, path) VALUES(NEW.tape, NEW.path); END;
         """
 
+    /// Each tape's size and file count, kept by plain SQL triggers — run by every writer, an earlier
+    /// AlphaReplica too — so listing the tapes never reads their files (it read all of them, 20 s for
+    /// a catalogue of 20 million files, at every launch). `revision` grows at each change of a file's
+    /// tape, path or size: what was derived from a tape's files (the search index) is fresh while
+    /// it stays the same. A row stays when its tape has no file any more.
+    static let totalsSQL = """
+        CREATE TABLE IF NOT EXISTS tape_totals(tape TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0,
+            files INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0);
+        CREATE TRIGGER IF NOT EXISTS files_totals_insert AFTER INSERT ON files BEGIN
+            INSERT INTO tape_totals(tape, bytes, files, revision) VALUES(NEW.tape, NEW.size, 1, 1)
+            ON CONFLICT(tape) DO UPDATE SET bytes = bytes + excluded.bytes, files = files + 1, revision = revision + 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS files_totals_delete AFTER DELETE ON files BEGIN
+            UPDATE tape_totals SET bytes = bytes - OLD.size, files = files - 1, revision = revision + 1 WHERE tape = OLD.tape;
+        END;
+        CREATE TRIGGER IF NOT EXISTS files_totals_update AFTER UPDATE OF tape, path, size ON files BEGIN
+            UPDATE tape_totals SET bytes = bytes - OLD.size, files = files - 1, revision = revision + 1 WHERE tape = OLD.tape;
+            INSERT INTO tape_totals(tape, bytes, files, revision) VALUES(NEW.tape, NEW.size, 1, 1)
+            ON CONFLICT(tape) DO UPDATE SET bytes = bytes + excluded.bytes, files = files + 1, revision = revision + 1;
+        END;
+        """
+
+    /// Counts every tape's size and files again (an upgrade to schema 4, or `recountTotals`); a
+    /// revision always grows, so nothing derived from the tapes is taken for fresh.
+    private func recountTotalsLocked() throws {
+        try execLocked("""
+            UPDATE tape_totals SET bytes = 0, files = 0, revision = revision + 1;
+            INSERT INTO tape_totals(tape, bytes, files, revision)
+                SELECT tape, COALESCE(SUM(size), 0), COUNT(*), 1 FROM files WHERE true GROUP BY tape
+            ON CONFLICT(tape) DO UPDATE SET bytes = excluded.bytes, files = excluded.files, revision = revision + 1;
+            """)
+    }
+
+    /// Counts the totals again from the files (a repair: the triggers keep them right).
+    public func recountTotals() throws {
+        try transaction { try recountTotalsLocked() }
+    }
+
     /// Whether the file lacks a table, index, trigger or column this version uses, or is of an
     /// earlier schema (read only).
     private func schemaIsOld() throws -> Bool {
         var names: Set<String> = []
         try query("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')", []) { if let n = Self.text($0, 0) { names.insert(n) } }
-        guard names.isSuperset(of: ["tapes", "files", "files_name", "erased", "imports", "nfc_pending", "files_nfc_insert", "files_nfc_update"]) else { return true }
+        guard names.isSuperset(of: ["tapes", "files", "files_name", "erased", "imports", "nfc_pending", "files_nfc_insert", "files_nfc_update",
+                                    "tape_totals", "files_totals_insert", "files_totals_delete", "files_totals_update"]) else { return true }
         lock.lock(); defer { lock.unlock() }
         guard try userVersionLocked() >= Self.schemaVersion, try !nfcPendingReusesIdsLocked() else { return true }
         return !(try columnsLocked("tapes")).contains("formatted")
@@ -867,8 +914,8 @@ public final class TapeCatalog {
     public func tapes() throws -> [Tape] {
         var out: [Tape] = []
         try query("""
-            SELECT t.name, t.generation, t.capacity, t.origin, t.location, t.updated, COALESCE(SUM(f.size),0), COUNT(f.path), t.formatted
-            FROM tapes t LEFT JOIN files f ON f.tape = t.name GROUP BY t.name ORDER BY t.name
+            SELECT t.name, t.generation, t.capacity, t.origin, t.location, t.updated, COALESCE(s.bytes,0), COALESCE(s.files,0), t.formatted
+            FROM tapes t LEFT JOIN tape_totals s ON s.tape = t.name ORDER BY t.name
             """, []) { st in
             out.append(Tape(name: Self.text(st, 0) ?? "", generation: sqlite3_column_type(st, 1) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(st, 1)),
                             capacity: UInt64(sqlite3_column_int64(st, 2)), used: UInt64(sqlite3_column_int64(st, 6)),
@@ -880,6 +927,57 @@ public final class TapeCatalog {
     }
 
     public func tape(_ name: String) throws -> Tape? { try tapes().first { $0.name == name } }
+
+    /// What changes when a tape's files do: its count, size and `revision` (see `totalsSQL`).
+    public struct Revision: Equatable, Hashable, Sendable {
+        public var revision: Int64
+        public var files: Int
+        public var bytes: UInt64
+        public init(revision: Int64, files: Int, bytes: UInt64) { self.revision = revision; self.files = files; self.bytes = bytes }
+    }
+
+    /// Each tape's revision (cheap: one row per tape).
+    public func revisions() throws -> [String: Revision] {
+        var out: [String: Revision] = [:]
+        try query("SELECT t.name, COALESCE(s.revision,0), COALESCE(s.files,0), COALESCE(s.bytes,0) FROM tapes t LEFT JOIN tape_totals s ON s.tape = t.name", []) { st in
+            out[Self.text(st, 0) ?? ""] = Revision(revision: sqlite3_column_int64(st, 1), files: Int(sqlite3_column_int64(st, 2)),
+                                                    bytes: UInt64(max(0, sqlite3_column_int64(st, 3))))
+        }
+        return out
+    }
+
+    /// A tape's files in path order — path, size, date — as they were at one moment, with the
+    /// tape's revision at that moment (one read transaction: a writer meanwhile changes neither).
+    /// Nil when the catalogue has no such tape.
+    public func readTape(_ tape: String, _ body: (_ path: String, _ size: UInt64, _ mtime: Double?) throws -> Void) throws -> Revision? {
+        lock.lock(); defer { lock.unlock() }
+        try execLocked("BEGIN")
+        do {
+            var rev: Revision?
+            let r = try prepare("SELECT COALESCE(s.revision,0), COALESCE(s.files,0), COALESCE(s.bytes,0) FROM tapes t LEFT JOIN tape_totals s ON s.tape = t.name WHERE t.name=?", [.text(tape)])
+            if sqlite3_step(r) == SQLITE_ROW {
+                rev = Revision(revision: sqlite3_column_int64(r, 0), files: Int(sqlite3_column_int64(r, 1)), bytes: UInt64(max(0, sqlite3_column_int64(r, 2))))
+            }
+            sqlite3_finalize(r)
+            if rev != nil {
+                let st = try prepare("SELECT path, size, mtime FROM files WHERE tape=? ORDER BY path", [.text(tape)])
+                defer { sqlite3_finalize(st) }
+                while true {
+                    let rc = sqlite3_step(st)
+                    if rc == SQLITE_DONE { break }
+                    guard rc == SQLITE_ROW else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
+                    try body(Self.text(st, 0) ?? "", UInt64(max(0, sqlite3_column_int64(st, 1))),
+                             sqlite3_column_type(st, 2) == SQLITE_NULL ? nil : sqlite3_column_double(st, 2))
+                }
+            }
+            try execLocked("COMMIT")
+            return rev
+        } catch { try? execLocked("ROLLBACK"); throw error }
+    }
+
+    /// Stops what this catalogue's connection is doing now (a search the operator typed past):
+    /// it fails with "interrupted". Any thread.
+    public func interrupt() { sqlite3_interrupt(db) }
 
     public func files(onTape tape: String, under prefix: String = "") throws -> [FileRow] {
         var out: [FileRow] = []
