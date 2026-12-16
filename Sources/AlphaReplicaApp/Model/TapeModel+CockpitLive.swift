@@ -84,6 +84,8 @@ extension TapeModel {
         let copies = tapes.filter { $0.origin == "cockpit" }.map(\.name)
         guard !copies.isEmpty else { return }
         removingCockpitCopy = (0, copies.count)
+        // The index stops reading them and drops them now.
+        if let running = indexStop { running.set(); indexAgain = true } else { refreshSearchIndex() }
         say("Cockpit is consulted live: the copy of its catalogue imported before (\(copies.count) tape\(copies.count == 1 ? "" : "s")) leaves this Mac's catalogue.")
         Task.detached(priority: .utility) {
             var problem: String?

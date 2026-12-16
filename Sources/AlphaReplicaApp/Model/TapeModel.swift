@@ -54,8 +54,8 @@ final class TapeModel: ObservableObject {
     private(set) var revisions: [String: TapeCatalog.Revision] = [:]
     /// The search index being brought up to date: tapes read, tapes to read. Nil when it is.
     @Published var indexing: (done: Int, total: Int)?
-    private var indexStop: StopFlag?
-    private var indexAgain = false
+    var indexStop: StopFlag?
+    var indexAgain = false
     /// Searches as typed: only the last one runs to the end.
     private let searchTicket = SearchTicket()
     /// The last search needed a longer name: across every tape of a big catalogue, a name of one or
@@ -374,12 +374,14 @@ final class TapeModel: ObservableObject {
         let stop = StopFlag()
         indexStop = stop
         let url = store.url
+        // Once Cockpit answers live, the copy of its catalogue is not indexed (it is leaving).
+        let leaving = cockpitLive ? Set(tapes.filter { $0.origin == "cockpit" }.map(\.name)) : []
         Task.detached(priority: .utility) {
             var problem: String?
             do {
                 let cat = try TapeCatalog(url: url)
                 let ix = try TapeSearchIndex(url: indexURL)
-                let work = try ix.work(against: try cat.revisions())
+                let work = try ix.work(against: try cat.revisions().filter { !leaving.contains($0.key) })
                 for t in work.drop { try ix.drop(t) }
                 let total = work.build.count
                 if total > 0 { await MainActor.run { if self.indexStop === stop { self.indexing = (0, total) } } }
