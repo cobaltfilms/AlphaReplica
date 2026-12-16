@@ -206,6 +206,77 @@ clicks *Import Cockpit's catalogue* or runs `replica catalog import-cockpit`.
   compared with the hash the planner gave; a file it gave none for is restored, read back from the
   destination, and reported « not verified against the archive ».
 
+## 1c. The planner's catalogue, consulted live (planner → AlphaReplica)
+
+Paul, 2026-12-16: **the planner is the reference**. Importing its catalogue (§ 1b) copied 19.4 million
+rows onto the archive Mac, stale as soon as a catalogue changed. AlphaReplica now asks it at the
+moment it needs to: FIND & RESTORE searches and browses the planner's volumes through the three calls
+below, and a restore fetches the files of what was ticked (with their hashes) when it is queued. Same
+address, token, `404` and `429` as § 1b; the volumes are those `catalogue` lists, nothing else.
+§ 1b stays for a planner without these routes.
+
+### `GET {base}/api/replica/catalogue/search?q=<text>[&volume=<name>][&limit=<n>]`
+
+```json
+{ "hits": [
+    { "volume": "ARCLTO8_116", "path": "FILM_A/RUSHES", "folder": true },
+    { "volume": "ARCLTO8_116", "path": "FILM_B/A001C003.mov", "folder": false, "size": 1234567890 },
+    { "volume": "ARCLTO8_117", "path": "FILM_C/PLAN/Plan_010.[######].dpx", "folder": false, "images": 4560 }
+  ],
+  "more": false }
+```
+
+- The **entries** (folders and files) whose **name** — the last component, not the whole path —
+  contains `q`, case not told apart; `q` is 3 to 200 characters (`400` otherwise: the planner's
+  index needs three). `volume`: in that volume only (`404` when it is not listed).
+- **A folder hit stands for everything it holds**: an entry under a folder already given is not
+  given again. A path is given once (a volume with two catalogues, NFC and NFD).
+- `path`: as in § 1b (relative, `/`, NFC), except that **a folded image sequence is one entry**
+  with its folded name and `images` (the number of frame files on the volume). Its `size`, when
+  given, is the sum of its frames.
+- `size` (a file): its size in bytes when sure (omitted otherwise). A folder hit has no totals:
+  `folder` gives them.
+- At most `limit` hits (default 1,000, at most 5,000), volume by volume in the planner's order;
+  `more` when there are others. AlphaReplica asks again with a longer text, or within a volume.
+
+### `GET {base}/api/replica/catalogue/folder?volume=<name>[&path=<path>]`
+
+```json
+{ "volume": "ARCLTO8_116", "path": "FILM_A",
+  "entries": [ { "name": "RUSHES", "folder": true, "files": 4210, "bytes": 987654321000 },
+               { "name": "A001C003.mov", "folder": false, "files": 1, "bytes": 1234567890 },
+               { "name": "Plan_010.[######].dpx", "folder": false, "files": 4560, "bytes": 45600000000 } ] }
+```
+
+- What a folder holds (`path` omitted or empty: the volume root), folders first, then by name.
+  `files`: a folder's files at any depth, a sequence's frames, 1 for a file; `bytes` when known.
+- A path a search or a listing gave is always accepted back, whatever Unicode form the planner
+  stores. `400` for a path that is not valid (§ 1b), `404` for a volume not listed.
+
+### `GET {base}/api/replica/catalogue/files?volume=<name>&under=<path>[&page=<opaque>]`
+
+§ 1b's call, limited to **one entry** a search or a listing gave: a folder (everything it holds,
+at any depth), a file, or a folded sequence (its frames). Lines, pages, `409` and hashes exactly as
+§ 1b; a page is valid only for the `under` it was given with (`409` otherwise). An entry the volume
+no longer has gives no line. `400` for an `under` that is empty or not a valid path.
+
+### What AlphaReplica does with it
+
+**Status (2026-12-16):** Cockpit's side is PR #555 on Cockpit's repository; AlphaReplica's side is not
+written yet (it still imports with § 1b). What follows is what it will do.
+
+
+- With a planner address set, FIND & RESTORE lists the planner's volumes (`catalogue`) beside its
+  own tapes, searches both at each pause of typing (its own catalogue through its search index, the
+  planner through `search`), and opens a planner's volume folder by folder (`folder`).
+- **Restore**: what is ticked on a planner's volume is fetched with `files?under=` when the restore
+  is queued; those lines are what the restore reads from the tape and checks (sizes, xxh64 in its
+  three forms). Nothing of it is written into the catalogue.
+- The planner unreachable: its volumes say so in FIND & RESTORE; AlphaReplica's own tapes are
+  searched and restored as before.
+- Tapes imported with § 1b (origin `cockpit`) leave the catalogue once the live calls answer: the
+  planner is the reference, and the copy is what made the archive Mac slow.
+
 ## 2. Version 2: transport
 
 - Base address `{base}`: `https://` only (plain `http://` is accepted only for `localhost` /
