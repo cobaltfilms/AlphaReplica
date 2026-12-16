@@ -8,6 +8,7 @@ struct AlphaReplicaApp: App {
     @StateObject private var model: OffloadModel
     @StateObject private var tape: TapeModel
     @StateObject private var updater = UpdateManager(feed: .alphaReplica)
+    @StateObject private var reportProblem = ReportProblem()
 
     init() {
         let m = OffloadModel()
@@ -66,6 +67,7 @@ struct AlphaReplicaApp: App {
                 .onChange(of: model.settings.updates) { _, u in updater.channel = u.channel }
                 .sheet(isPresented: $updater.showingSheet) { UpdateSheet(updater: updater) }
                 .sheet(isPresented: $updater.showingReleaseNotes) { ReleaseNotesSheet(updater: updater) }
+                .sheet(isPresented: $reportProblem.showing) { ReportProblemSheet(state: reportProblem) }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 880)
@@ -75,6 +77,7 @@ struct AlphaReplicaApp: App {
             }
             CommandGroup(replacing: .help) {
                 ReleaseNotesCommand(updater: updater)
+                ReportProblemCommand(state: reportProblem)
             }
             CommandGroup(replacing: .newItem) {
                 Button("New Project…") { model.showingNewProject = true }

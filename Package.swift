@@ -23,6 +23,7 @@ let package = Package(
         .library(name: "ReplicaMedia", targets: ["ReplicaMedia"]),
         .library(name: "ReplicaCloud", targets: ["ReplicaCloud"]),
         .library(name: "ReplicaUpdate", targets: ["ReplicaUpdate"]),
+        .library(name: "ReplicaFeedback", targets: ["ReplicaFeedback"]),
     ],
     targets: [
         .target(name: "CXXHash", path: "Sources/CXXHash"),
@@ -43,9 +44,12 @@ let package = Package(
         .target(name: "ReplicaCloud", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine"]),
         // The suite's updater (AlphaShared's, reviewed 2026-12-01), until AlphaShared is public.
         .target(name: "ReplicaUpdate"),
+        // Help › Report a Problem…: the suite's feedback relay files a public issue (AlphaShared's
+        // FeedbackClient, rewritten: no package dependency, no token).
+        .target(name: "ReplicaFeedback"),
         .target(name: "ReplicaReports", dependencies: ["ReplicaHash", "ReplicaEngine", "ReplicaMHL", "ReplicaKit", "ReplicaMedia", "ReplicaCloud"]),
         .executableTarget(name: "AlphaReplica",
-                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud", "ReplicaUpdate"],
+                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud", "ReplicaUpdate", "ReplicaFeedback"],
                           path: "Sources/AlphaReplicaApp",
                           linkerSettings: [.linkedFramework("NetFS")]),
         .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud"]),
@@ -60,6 +64,7 @@ let package = Package(
         .testTarget(name: "ReplicaReportsTests", dependencies: ["ReplicaReports", "ReplicaEngine", "ReplicaKit", "ReplicaMHL", "ReplicaMedia"]),
         .testTarget(name: "ReplicaEngineTests", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
         .testTarget(name: "ReplicaCloudTests", dependencies: ["ReplicaCloud", "ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),
+        .testTarget(name: "ReplicaFeedbackTests", dependencies: ["ReplicaFeedback"]),
         .testTarget(name: "ReplicaUpdateTests", dependencies: ["ReplicaUpdate"],
                     resources: [.copy("Fixtures")]),
     ]

@@ -19,6 +19,7 @@ swift test                              # run serially; media tests need ffmpeg,
 .build/debug/AlphaReplica --snapshot out.png [--copy|--tape|--history|--automation] [--pane 1]
 .build/debug/AlphaReplica --snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates] [--height N]
 .build/debug/AlphaReplica --snapshot-update out.png | --snapshot-release-notes out.png [--beta] [--offline]
+.build/debug/AlphaReplica --snapshot-report out.png [--failed] [--long]   # Help › Report a Problem…, sends nothing
 scripts/interop-ascmhl.sh               # cross-check MHLs with the ASC reference tool (needs uv)
 scripts/make-app.sh [--native]          # build/AlphaReplica.app — never while the app is running
 scripts/release.sh <version> --notes f.md  # release for the updater (local; --publish is Paul's call)
@@ -45,6 +46,9 @@ scripts/release.sh <version> --notes f.md  # release for the updater (local; --p
 - **Updates** (docs/releasing.md): `appcast.json` on GitHub `main` is live for every copy as soon as it is
   pushed: push it only after the release zip downloads (release.sh does it in that order). The
   updater code in `Sources/ReplicaUpdate` mirrors AlphaShared's; fix both together.
+- **Report a Problem** (`Sources/ReplicaFeedback`): every POST to the feedback relay opens a **public** GitHub
+  issue. Tests use a stand-in transport (the real one refuses under XCTest); never curl the relay to "check".
+  Diagnostics stay app version + macOS + processor: no logs, volume or card names, paths, projects.
 - **Discord** (docs/releasing.md): `release.sh --publish` (or `--discord-draft`) only writes
   `build/discord-<version>.md`; posting it with `scripts/announce-discord.sh` (AlphaSUB's channel, Keychain item
   `alphasub-discord-webhook`) is Paul's call each release. Never post, never read the webhook from the

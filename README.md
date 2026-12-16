@@ -81,6 +81,7 @@ scripts/announce-discord.sh 0.2.0 [--dry-run]   # post build/discord-0.2.0.md (r
 .build/debug/AlphaReplica --snapshot-tape-same-name out.png [--refused|--comparing] [--next out2.png]   # a folder of the same name as a listed one: Cancel / Rename / Merge
 .build/debug/AlphaReplica --snapshot-update out.png [--beta] [--offline]          # the update window, three versions skipped
 .build/debug/AlphaReplica --snapshot-release-notes out.png [--beta] [--offline]   # Help › Release Notes…
+.build/debug/AlphaReplica --snapshot-report out.png [--failed] [--long]   # Help › Report a Problem… (nothing is sent)
 ```
 
 Zero external package dependencies. xxHash 0.8.3 is vendored (BSD-2). rclone 1.76.0 (MIT) is
@@ -151,6 +152,7 @@ Unicode forms) are refused before anything is written.
 | `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, reading a tape into the catalogue |
 | `ReplicaCockpit` | Cockpit, Cobalt's planner (optional): compositions and their reports, its catalogue imported; the app shows none of it until a Cockpit address is set |
 | `ReplicaUpdate` | automatic updates: feed, signature / notarization / version checks, install helper (the suite's updater) |
+| `ReplicaFeedback` | Help › Report a Problem…: the request to the suite's feedback relay and the reading of its answer (public GitHub issue) |
 | `ReplicaCloud` | cloud and server destinations through rclone: upload stage (read-back, heal, MHL seal in the cloud), encrypted accounts |
 | `AlphaReplica` | the macOS app (`Sources/AlphaReplicaApp`) |
 | `replica` | command-line tool |

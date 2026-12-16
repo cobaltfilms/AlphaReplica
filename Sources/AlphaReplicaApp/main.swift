@@ -55,6 +55,12 @@ if let i = args.firstIndex(of: "--snapshot-update"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderUpdate(to: URL(fileURLWithPath: args[i + 1]), beta: args.contains("--beta"), offline: args.contains("--offline")) }
     exit(0)
 }
+// `--snapshot-report out.png [--failed] [--long]`: Help › Report a Problem…, with a demo report; --failed: the relay
+// refused it (the text kept, Copy / Open on GitHub); --long: past the relay's limits. Nothing is sent.
+if let i = args.firstIndex(of: "--snapshot-report"), i + 1 < args.count {
+    MainActor.assumeIsolated { Snapshot.renderReportProblem(to: URL(fileURLWithPath: args[i + 1]), failed: args.contains("--failed"), long: args.contains("--long")) }
+    exit(0)
+}
 if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
     let tab = args.firstIndex(of: "--tab").flatMap { $0 + 1 < args.count ? SettingsTab(rawValue: args[$0 + 1]) : nil } ?? .general
     // `--height N`: a taller page, to see a long tab whole.

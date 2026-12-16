@@ -70,6 +70,7 @@ Sources/
   ReplicaBridge/    catalog export + job inbox (generic) — Cockpit is one consumer
   ReplicaCloud/     cloud and server destinations through rclone (separate process): upload stage, accounts
   ReplicaUpdate/    automatic updates (the suite's updater, from AlphaShared, until it is public)
+  ReplicaFeedback/  Help › Report a Problem…: client of the suite's feedback relay (public GitHub issues)
   ReplicaUI/        console theme, cards, lanes, panels
   AlphaReplica/     @main app
   replica/          CLI (same engine): `replica copy`, `replica verify`, `replica tapes --json`…
@@ -1424,7 +1425,16 @@ Not every use needs a project: only OFFLOAD has one.
   `Sources/ReplicaUpdate` until AlphaShared is public (then: depend on the package, same appcast format).
   Never installs while copies, uploads or tape run. Releases: `scripts/release.sh`, see docs/releasing.md.
   First release with it: 0.2.0 (not published yet).
-- **Bug reports through AlphaShared**: still to adopt once they have a destination that does not need the
-  retired licence server and AlphaShared is public. Besides the update check (which can be turned off),
-  AlphaReplica makes no network call of its own beyond the ones the operator configures (Cockpit, ntfy,
-  webhook, SMB, clouds).
+- **Bug reports** ✅ 2026-12-16: Help › Report a Problem… posts to the suite's feedback relay
+  (`https://feedback.cobaltfilms.be/api/feedback`, AlphaShared `Services/feedback-worker`), which files a
+  **public** issue on github.com/cobaltfilms/AlphaReplica through the GitHub App `cobalt-alpha-feedback`.
+  `Sources/ReplicaFeedback` rewrites AlphaShared's FeedbackClient (no package dependency, no token). The
+  window says the report is public before it is sent; summary and details are cut to the relay's limits
+  (200 / 8000, UTF-16 as the relay counts) and the window says so. Attached on its own: app version, macOS
+  version and processor only (no log, volume, card, project name or path). On success the returned page is
+  opened only if it is https on github.com; on failure the text is kept, with Copy Report and a prefilled
+  GitHub new-issue page (issues@alpha-sub.com is not used: that domain goes away). Tests never reach the
+  network (the real transport refuses under XCTest): every POST to the relay opens a public issue. The
+  end-to-end check is done once by hand and its issue closed at once.
+  Besides the update check (which can be turned off) and a report the operator sends, AlphaReplica makes no
+  network call of its own beyond the ones the operator configures (Cockpit, ntfy, webhook, SMB, clouds).

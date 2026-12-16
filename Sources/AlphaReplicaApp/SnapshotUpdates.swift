@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ReplicaUpdate
+import ReplicaFeedback
 
 /// `--snapshot-release-notes out.png [--beta] [--offline]` and `--snapshot-update out.png [--beta] [--offline]`:
 /// Help › Release Notes… and the update window offering a version three releases ahead, presented as the
@@ -63,7 +64,7 @@ extension Snapshot {
     }
 
     /// Presented as the app does, as a sheet on a window, so the sheet gets the size macOS gives it.
-    private static func renderSheet<V: View>(_ sheet: V, to url: URL) {
+    static func renderSheet<V: View>(_ sheet: V, to url: URL) {
         Notifier.offline = true
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
@@ -85,5 +86,23 @@ extension Snapshot {
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
         print(url.path)
         FileHandle.standardError.write(Data("sheet \(Int(sheetWindow.frame.width))×\(Int(sheetWindow.frame.height)) pt\n".utf8))
+    }
+}
+
+/// `--snapshot-report out.png [--failed] [--long]`: Help › Report a Problem…, from a demo report. No network:
+/// the transport is a stand-in that answers 429.
+@MainActor
+extension Snapshot {
+    static func renderReportProblem(to url: URL, failed: Bool, long: Bool) {
+        let state = ReportProblem()
+        state.transport = { _ in (429, nil) }
+        state.report = FeedbackReport(
+            kind: .bug,
+            summary: long ? String(repeating: "Verification stops at 99 % on the second destination ", count: 5)
+                          : "Verification stops at 99 % on the second destination",
+            details: long ? String(repeating: "The copy to the SMB share reaches 99 % and waits. ", count: 170)
+                          : "1. Offload a card to a RAID and an SMB share.\n2. The RAID seals; the share stays at 99 %.\nExpected: both sealed, or an error.")
+        if failed { state.failure = .tooMany }
+        renderSheet(ReportProblemSheet(state: state), to: url)
     }
 }
