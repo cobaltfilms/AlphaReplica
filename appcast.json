@@ -1,7 +1,7 @@
 {
-  "version": "0.5.0",
-  "build": "0.5.0",
-  "notes": "**Restore from a tape AlphaReplica never wrote.**\n\n### New\n\n- **Read its contents.** A tape that is not in the catalogue (written by another program, or before AlphaReplica) shows *To restore from it, read it first* on its drive card. One click mounts it read-only and lists its files in a few minutes, with the checksums the tape already holds (ASC MHL `ascmhl/` folders, and the `.mhl` lists other offload tools write). The tape then opens in Find & restore and its files restore like any other. *Read its contents and every file* also reads every file to checksum it (hours for a full tape). From the command line: `replica tape index --drive N [--hash]`.\n- **A file without a checksum** on such a tape is still restored and read back from the destination; it is marked \"verified against the tape only\".\n- **A restore accepts every form of an xxHash64** that MHL v1 lists were written with (canonical, byte-swapped, decimal), so older lists verify.\n- **Studios that run a Cockpit planner** can import its tape catalogue (Settings › Tape › Catalogue, or `replica catalog import-cockpit`) and restore tapes it knows. Without a Cockpit server set, nothing of it is shown.",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.5.0/AlphaReplica-0.5.0.zip",
+  "version": "0.5.1",
+  "build": "0.5.1",
+  "notes": "**Report a problem from the app.**\n\n### New\n\n- **Help › Report a Problem…** sends a problem or an idea straight from AlphaReplica. It becomes a public issue on github.com/cobaltfilms/AlphaReplica, which opens in your browser so you can follow it. No GitHub account needed.\n- The report is **public**, and the window says so before anything is sent. File paths and e-mail addresses are removed before publishing. Only the app's version, macOS's version and the processor are attached: no log, no volume, card or project name.\n- If the report cannot be sent, your text is kept: copy it, or open it on GitHub already filled in.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.5.1/AlphaReplica-0.5.1.zip",
   "minimumSystemVersion": "14.0"
 }
