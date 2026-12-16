@@ -30,6 +30,10 @@ public final class TapeIndexer {
         /// Files that could not be read while hashing (path, why): listed, without new hashes.
         public var unreadable: [(path: String, why: String)] = []
         public var rows: [TapeCatalog.FileRow]
+        /// Without hashing: files that got a hash from the lists on the tape (ASC MHL, legacy MHL).
+        public var fromLists = 0
+        /// Rows that carry a hash, whatever gave it.
+        public var withHash: Int { rows.filter { $0.xxh64 != nil || $0.xxh128 != nil }.count }
     }
 
     public let root: URL
@@ -158,6 +162,18 @@ public final class TapeIndexer {
         var hashed = 0
         var unreadable: [(path: String, why: String)] = []
         var stop: Error?
+        var fromLists = 0
+        if !hash {
+            // What the tape's own hash lists say (cheap: small files), so a restore can verify.
+            do {
+                let n = rows.count
+                let h = try TapeHashHarvest.fill(&rows, root: root, startBlock: { [self] in startBlock($0) }, isCancelled: { [self] in isCancelled },
+                                                 progress: { t in progress(Progress(phase: .indexing, filesDone: n, filesTotal: n, bytesDone: 0, bytesTotal: 0, currentFile: t)) })
+                fromLists = h.filled
+                unreadable += h.unreadable
+            } catch is CancellationError { stop = CancellationError() }
+            try verify?()
+        }
         if hash {
             // Hashes from the tape's own index are not proof of what is on it now: read every file.
             for i in rows.indices { rows[i].xxh64 = nil; rows[i].xxh128 = nil }
@@ -168,7 +184,34 @@ public final class TapeIndexer {
         let gen = generation ?? TapeName.generation(tape)
         try catalog?.recordIndex(tape, rows: rows, generation: gen, capacity: gen.flatMap { LTOGeneration.capacity[$0] } ?? 0)
         if let stop { throw stop }
-        return Result(tape: tape, files: rows.count, bytes: rows.reduce(0) { $0 + $1.size }, hashed: hashed, unreadable: unreadable, rows: rows)
+        return Result(tape: tape, files: rows.count, bytes: rows.reduce(0) { $0 + $1.size }, hashed: hashed, unreadable: unreadable, rows: rows,
+                      fromLists: fromLists)
+    }
+
+    /// Reads the tape in `drive` whole and records it (an index job, docs/bridge.md § 7b; TAPE › Drive ›
+    /// *Read its contents*; `replica tape index`): one read-only mount, the tape's name checked on it
+    /// (`tape`, as the last look named it), the list, the hash lists on the tape (or, with `hash`,
+    /// every file read), the catalogue. The drive is claimed for the whole of it and unmounted after;
+    /// an unmount that fails is said in the error, never swallowed.
+    public static func readTape(drive: String, tape: String, driver: TapeDriver, catalog: TapeCatalog, hash: Bool,
+                                indexer: ((TapeIndexer) -> Void)? = nil, progress: @escaping (Progress) -> Void = { _ in }) throws -> Result {
+        try TapeLook.prepareForJob(driver: driver, drive: drive, tape: tape)
+        try driver.claim(drive: drive)
+        defer { driver.release(drive: drive) }
+        let root = try driver.mount(drive: drive, readOnly: true)
+        let r: Result
+        do {
+            try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false)
+            let i = TapeIndexer(root: root, tape: tape, verify: { try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false) })
+            indexer?(i)
+            r = try i.run(hash: hash, catalog: catalog, progress: progress)
+        } catch {
+            do { try driver.unmount(drive: drive) } catch let u { throw TapeError("\(error); and \(tape) could not be unmounted from drive \(drive) (\(u)): unmount it before taking the tape out.") }
+            throw error
+        }
+        do { try driver.unmount(drive: drive) }
+        catch { throw TapeError("\(tape) is read and catalogued, but could not be unmounted from drive \(drive) (\(error)): unmount it before taking the tape out.") }
+        return r
     }
 
     /// The list alone (a session before appending).

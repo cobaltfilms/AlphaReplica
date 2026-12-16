@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 @testable import ReplicaTape
+@testable import ReplicaCockpit
 import ReplicaEngine
 import ReplicaMHL
 

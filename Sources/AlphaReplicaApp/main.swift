@@ -5,6 +5,8 @@ import SwiftUI
 // window with demo data to a PNG and exits — how the UI is checked without
 // clicking through it. Anything else launches the app.
 let args = CommandLine.arguments
+// `--no-cockpit` (any snapshot): no Cockpit address set, as everyone outside Cobalt sees AlphaReplica.
+MainActor.assumeIsolated { Snapshot.noCockpit = args.contains("--no-cockpit") }
 if let i = args.firstIndex(of: "--snapshot-browser"), i + 1 < args.count {
     MainActor.assumeIsolated { Snapshot.renderBrowser(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)
@@ -63,7 +65,7 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
 // `--writing` (with --tape): a session part-way through, for the progress bar.
 // `--failed`: the demo's sealed copy ends NOT SEALED on one destination instead (the Try again button).
-// `--tape-demo spread|duplicate|restore|browse|search` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
+// `--tape-demo spread|duplicate|restore|browse|search|unknown` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     let pane = args.firstIndex(of: "--pane").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil }
     MainActor.assumeIsolated {

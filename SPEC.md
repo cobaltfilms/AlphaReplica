@@ -547,6 +547,23 @@ progress: § 3.8, and the contract in `docs/bridge.md` (version 2).
   longer on it dropped, the hashes of a file of unchanged size kept) and the export rewritten. It
   starts on its own and can be cancelled. The read of a tape before an append (step 1) is the same
   code (`TapeIndexer`).
+- **Cockpit's catalogue in AlphaReplica** (Paul, 2026-12-16: « une manière simple d'importer le
+  catalogue de disques / bandes LTO de Cockpit afin de pouvoir désarchiver une tape déjà indexée »;
+  through Cockpit's API; LTO first, disks later): `docs/bridge.md` § 1b. *Import Cockpit's
+  catalogue* (Settings › Tape › Catalogue, and Find & restore's Cockpit row; `replica catalog
+  import-cockpit`) reads the volumes whose fingerprint changed, page by page, checks each whole, and
+  records it (`TapeCatalog.recordImportedVolume`: origin `cockpit`; a tape AlphaReplica wrote is
+  completed, never changed; a tape AlphaReplica formatted or erased after Cockpit read it is
+  skipped; one Cockpit no longer lists leaves). Imported tapes are not exported. A restore from them
+  is the usual one, verified against Cockpit's xxh64. Disks are listed by Cockpit and counted, not
+  imported yet (restoring from a disk is COPY's job). Cockpit lists only what its « LTO COBALT » and
+  « HDD COBALT » folders hold (not a client's tapes, not the productions' IN/OUT disks). Canister-era
+  xxh64 values may be in the other byte order or in decimal (MHL v1's `<xxhash64>`; nobody kept which):
+  a restore compares the three forms of the value (`XXH64Forms`). Tests: `CockpitCatalogueTests`.
+- **Cockpit is Cobalt's, not everyone's** (Paul, 2026-12-16): no CE/OSS branches; one `main`, the
+  Cockpit code in its own target `ReplicaCockpit` (bridge v1, composition ledger, catalogue import),
+  and the app shows nothing of Cockpit until an address is set (Settings › Tape › *Connect to a
+  Cockpit server…*; TAPE's Cockpit sections, its Import row). Snapshots: `--no-cockpit`.
 - **Canister's catalogues**: not used at the company. The import stays, in Settings › Tape only
   (no longer on the TAPE screen), and in the CLI.
 - **The export describes each tape whole** (after the review of Cockpit's importer, 2026-12-07):
@@ -890,9 +907,21 @@ production tape without Paul.
    replica, `formatted` kept); tests in `CatalogueTests`. To do with step 8: the runner claims an
    `index` job only for an available drive, checks it again at start (`in_use`, `busy`, `empty`,
    `blank`, `other_tape`), mounts read-only, runs the indexer, exports, ejects when asked, reports
-   `{ tape, files, bytes, hashed }`; TAPE › Drive gets *Index this tape…* (with or without hashes)
-   and the CLI `replica tape index --drive N [--hash]`. Archive Mac: the scratch tape indexed with
+   `{ tape, files, bytes, hashed }`. Archive Mac: the scratch tape indexed with
    and without hashes, then (read-only, with Paul) a tape Canister wrote; Cockpit's importer reads it.
+   **Done 2026-12-16 in the app and the CLI** (Paul: « désarchiver une bande qui n'est pas indexée et
+   qu'on a simplement branchée »; read on a click, never on its own — LTFS may write an index at
+   mount, § 10): a drive card whose tape is not in the catalogue says « To restore from it, read it
+   first » with *Read its contents*; the ⋯ menu has *Read its contents* and *… and every file
+   (hours)*; a tape mounted to browse is read from that mount. `TapeIndexer.readTape` (one read-only
+   mount, the name checked on it, unmounted after) and, without `hash`, `TapeHashHarvest`: the
+   hashes the tape's own lists give — every `ascmhl/` history (Hedge, AlphaReplica) and every legacy
+   `.mhl` (Canister, ShotPut; paths from the list's folder, else from the tape root) — read in tape
+   order (`ltfs.startblock`), for files of the same size only. The tape then opens in Find & restore;
+   a file with no hash is restored, read back from the destination, and said « checked against the
+   tape only ». CLI `replica tape index [--drive N] [--tape NAME] [--hash]`. Tests:
+   `TapeReadContentsTests`; self-test: a tape written elsewhere read on a click, then restored. Not
+   done: the bridge's `index` job (step 8). Not tried on a real drive yet.
 8. **The bridge, version 2: client, job runner, reporter.**
    - New `Sources/ReplicaTape/Bridge/`: `BridgeContract.swift` (the JSON of `docs/bridge.md`,
      its checks and limits), `BridgeClient.swift` (`sync`, claim, file pages, result; no

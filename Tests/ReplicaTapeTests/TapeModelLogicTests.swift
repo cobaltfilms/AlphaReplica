@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 @testable import ReplicaTape
+@testable import ReplicaCockpit
 import ReplicaEngine
 
 // The review of the two-drive tape code (2026-12-07): what TapeModel does with a browsed drive and

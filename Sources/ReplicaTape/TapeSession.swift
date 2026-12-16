@@ -535,7 +535,7 @@ public enum TapeRestore {
                 continue
             }
             if let want = row.xxh128, let got = h[.xxh128] { if want != got { mismatches.append(path) } }
-            else if let want = row.xxh64, let got = h[.xxh64] { if want.lowercased() != got.lowercased() { mismatches.append(path) } }
+            else if let want = row.xxh64, let got = h[.xxh64] { if !XXH64Forms.same(expected: want, computed: got) { mismatches.append(path) } }
             else { withoutHash += 1 }
         }
         // What the catalogue lists under what was asked and did not come back (files every copy
@@ -558,6 +558,9 @@ public enum TapeRestore {
 /// The catalogue in an open, stable form for other tools (Cockpit, a MAM, a script).
 /// One JSON object per line: {"tape","path","size","mtime","xxh64","xxh128"}.
 public enum CatalogExport {
+    /// Origins the export leaves out: tapes imported from a planner (docs/bridge.md § 1b).
+    public static let notExported: Set<String> = ["cockpit"]
+
     public static func writeJSONL(tape: String, catalog: TapeCatalog, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var out = Data()
@@ -588,7 +591,8 @@ public enum CatalogExport {
         while flock(fd, LOCK_EX) != 0 { guard errno == EINTR else { throw TapeError("Cannot lock the export: \(String(cString: strerror(errno)))") } }
 
         _ = try? catalog.addPending()
-        let tapes = try catalog.tapes()
+        // Tapes imported from a planner's catalogue are the planner's own (docs/bridge.md § 1b).
+        let tapes = try catalog.tapes().filter { !CatalogExport.notExported.contains($0.origin) }
         // Names come from tapes and Canister catalogues: one safe file name each, never a path.
         var claimed: Set<String> = []
         for t in tapes {

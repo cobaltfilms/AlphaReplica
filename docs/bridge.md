@@ -121,6 +121,91 @@ How Cockpit takes a tape's catalogue in (Paul, 2026-12-07) — it is **never ref
 Another reader may follow the same rule; it is why `formatted` exists and why the export aims at
 describing each tape whole.
 
+## 1b. Catalogue import (planner → AlphaReplica)
+
+The other way round (Paul, 2026-12-16): the planner's catalogue of its LTO tapes and archive disks,
+so AlphaReplica can restore a tape it never wrote nor indexed (a Canister-era tape, a tape another
+Mac wrote) from FIND & RESTORE, with the hashes the planner knows. Read-only on the planner's side;
+AlphaReplica pulls, with the bridge's address and token (Settings › Tape › Cockpit), when the operator
+clicks *Import Cockpit's catalogue* or runs `replica catalog import-cockpit`.
+
+### `GET {base}/api/replica/catalogue`
+
+`Authorization: Bearer <token>`, the bridge's. Any other token: `404` (as the other routes).
+
+```json
+{ "volumes": [
+  { "name": "ARCLTO8_116", "kind": "lto", "generation": 8, "files": 48211, "bytes": 11234567890123,
+    "fingerprint": "48211-11234567890123-2026-09-13", "catalogued": "2026-09-13T00:00:00Z" },
+  { "name": "COBALT_22", "kind": "disk", "files": 1520, "bytes": 3900000000000, "fingerprint": "…" }
+] }
+```
+
+- **`kind`**: `lto` (an LTO cartridge) or `disk` (an archive hard disk). Other media (NAS, cloud…)
+  are not listed. A volume the planner retired (lost, corrupted) is not listed.
+- **`name`**: the volume's name as the planner knows it — for a tape, its label (`ARCLTO8_116`), the
+  LTFS volume name AlphaReplica reads from the drive. Unique in the list.
+- `generation`: the LTO generation when known (omitted otherwise, and always for a disk).
+- **`files`** is the number of lines `catalogue/files` gives for the volume, **`bytes`** the sum of
+  their `size`.
+- **`fingerprint`**: opaque, at most 200 characters, and it **changes whenever the volume's file list
+  changes** (a new catalogue, hashes added, a file moved). AlphaReplica does not fetch a volume whose
+  fingerprint is the one it imported last.
+- `catalogued` (optional): when the planner last read the volume's content (ISO 8601 UTC, `Z`). A
+  tape AlphaReplica formatted or erased after it is not imported (its files are gone); without it, a
+  tape AlphaReplica formatted is not imported at all.
+- No `null` anywhere: an unknown value is an omitted key.
+- `503` with `Retry-After: <seconds>`: the planner is still counting a volume's lines (Cockpit counts
+  them once per new fingerprint, some minutes on its first list). AlphaReplica imports nothing and
+  removes nothing then, and says when to try again. A list must never leave a volume out because it
+  is not counted yet: AlphaReplica would remove a tape of origin `cockpit` it no longer names.
+- `mtime` is omitted when the planner keeps only the day (Cockpit), and `size` when it has only a
+  rounded one (NeoFinder's catalogues).
+
+### `GET {base}/api/replica/catalogue/files?volume=<name>[&page=<opaque>]`
+
+```json
+{ "volume": "ARCLTO8_116", "fingerprint": "48211-11234567890123-2026-09-13",
+  "files": [ { "path": "FILM_A/RUSHES/A001C003.mov", "size": 1234567890, "mtime": "2026-09-12T10:11:12Z",
+               "xxh64": "0123456789abcdef" } ],
+  "next": "opaque" }
+```
+
+- At most 5,000 lines a page; `next` is omitted on the last page. Order is the planner's, stable
+  across the pages of one fingerprint.
+- **`path`**: relative to the volume root, `/`-separated, in NFC; never empty, no leading `/`, no
+  `.` or `..` component, no control character. **Folders are not lines.** A folded image sequence
+  (`Plan.[0000-45559].dpx`) is **unfolded**: one line per frame, with its own size and hash.
+- `size` in bytes (omitted when unknown: AlphaReplica records 0, as for a Canister catalogue
+  without hash lists); `mtime` ISO 8601 UTC; `xxh64` 16 and `xxh128` 32 lowercase hexadecimal digits
+  (canonical form, § 1), each omitted when unknown.
+- **`xxh64` may come in another form of the same value** (Paul, 2026-12-16): MHL v1 has
+  `<xxhash64be>` (canonical) and `<xxhash64>`, which some tools wrote in the other byte order or in
+  decimal, and a planner that read Canister's lists may not know which a value came from. It sends
+  the value as it has it (Cockpit pads lost leading zeros and turns a decimal value into hex);
+  **AlphaReplica compares the three forms of one 64-bit value** (canonical, bytes swapped, decimal:
+  `XXH64Forms`) and counts any of them a match.
+- The volume's list changed since the first page (another fingerprint): `409`. AlphaReplica starts
+  that volume again once, then reports it and goes on with the others. Unknown volume: `404`.
+- An import reads every page of every changed volume: the planner allows a few calls a second
+  from the bridge token on these two routes.
+
+### What AlphaReplica does with it
+
+- A volume is recorded only once all its pages are read and checked (count and sum against
+  `files` and `bytes`, every path valid); a volume that fails is reported and left as it was.
+- Tapes become catalogue tapes of origin `cockpit`, disks catalogue volumes of kind `disk`. A
+  volume of origin `cockpit` gets exactly the planner's list (earlier rows replaced). **A tape
+  AlphaReplica wrote or indexed (origin `replica`) is completed, never changed**: a path it lacks is
+  added, a size or hash it lacks is filled in, a row with its own xxh128 is left as it is
+  (`keepKnown`, as the Canister import).
+- A volume of origin `cockpit` the list no longer names leaves AlphaReplica's catalogue; nothing
+  else is ever removed by an import.
+- Tapes of origin `cockpit` and disks are **not exported** (§ 1): they are the planner's own.
+- A restore from such a tape works as from any other (FIND & RESTORE): read-only, every file
+  compared with the hash the planner gave; a file it gave none for is restored, read back from the
+  destination, and reported « not verified against the archive ».
+
 ## 2. Version 2: transport
 
 - Base address `{base}`: `https://` only (plain `http://` is accepted only for `localhost` /
@@ -724,6 +809,11 @@ What AlphaReplica does:
    hashes) and named in the result's `unreadable`; the others are read. A full LTO-8 tape (12 TB
    at the drive's 300 MB/s or so) takes some
    11 hours: a planner should say so before offering it.
+   Without `hash` (2026-12-16), the hashes the tape already carries are taken instead: every ASC MHL
+   history (`ascmhl/`, as Hedge and AlphaReplica leave in each card folder) and every legacy `.mhl`
+   (Canister, ShotPut) on the tape, read in tape order, give their hash to a listed file of the same
+   size. A list that cannot be read is named in `unreadable`; the files stay listed. The same reading
+   runs from the app (TAPE › Drive › *Read its contents*) and `replica tape index`.
 4. The tape is recorded as **indexed by AlphaReplica**: its catalogue becomes exactly the files
    listed (a file the catalogue had that is no longer on the tape leaves it), `origin` is
    `replica`, `formatted` is kept as it was (an index is not a format), `updated` is now. A file

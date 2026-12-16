@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 @testable import ReplicaTape
+@testable import ReplicaCockpit
 import CTapeProbe
 
 // The second review of the drive probe (2026-12-08): the reviewer's probes (B, C, E, F, I, J, K, L,

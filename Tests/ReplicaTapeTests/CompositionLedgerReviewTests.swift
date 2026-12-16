@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 @testable import ReplicaTape
+@testable import ReplicaCockpit
 
 // The composition ledger (bridge v1), after the review of 2026-12-08: no second report once
 // accepted, a refusal for good kept and not retried, records read with defaults, a failed save said

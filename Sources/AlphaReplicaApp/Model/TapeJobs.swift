@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import ReplicaEngine
 import ReplicaTape
+import ReplicaCockpit
 
 /// How TAPE writes (Settings › Tape keeps the last choice): SPEC § 3.8.
 enum TapeWriteMode: String, CaseIterable, Identifiable {

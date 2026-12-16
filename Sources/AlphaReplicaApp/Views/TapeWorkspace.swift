@@ -1,6 +1,7 @@
 import SwiftUI
 import ReplicaEngine
 import ReplicaTape
+import ReplicaCockpit
 
 /// TAPE, laid out like OFFLOAD (Paul, 2026-12-07): what is archived on the left (films, Cockpit's
 /// compositions, find & restore), one job per drive in the middle (lanes, seal, log), the drives on
@@ -309,9 +310,12 @@ struct FindAndRestore: View {
 
     @ViewBuilder var tapeList: some View {
         SectionLabel(title: "Tapes", note: "\(tape.tapes.count)")
+        if tape.cockpit != nil { CockpitImportRow() }
         ForEach(tape.tapes, id: \.name) { t in RestoreTapeRow(t: t) }
         if tape.tapes.isEmpty {
-            Text("No tape in the catalogue yet. Tapes Canister wrote: Preferences › Tape › Import from Canister.")
+            Text(tape.cockpit != nil
+                 ? "No tape in the catalogue yet. Import Cockpit's catalogue above to restore the tapes it knows."
+                 : "No tape in the catalogue yet. Tapes Canister wrote: Preferences › Tape › Import Canister's catalogues.")
                 .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -396,6 +400,44 @@ struct RestorePathBar: View {
     }
 }
 
+/// How a catalogue tape's origin is named (pills, drive cards).
+enum TapeOrigin {
+    static func label(_ origin: String) -> String {
+        switch origin {
+        case "replica": return "Replica"
+        case "canister": return "Canister"
+        case "cockpit": return "Cockpit"
+        default: return origin.capitalized
+        }
+    }
+}
+
+/// FIND & RESTORE, when a Cockpit address is set: Cockpit's catalogue of tapes, imported in one click
+/// (docs/bridge.md § 1b), so a tape AlphaReplica never wrote can be restored.
+struct CockpitImportRow: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        HStack(spacing: 8) {
+            Pill(text: "Cockpit", style: .accent)
+            Text(tape.cockpitImportStop != nil
+                 ? (tape.importing ?? "")
+                 : tape.lastCockpitImport.map { "Imported at \(TapeJobRow.hm.string(from: $0))" } ?? "Tapes and hashes from Cockpit")
+                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 4)
+            if tape.cockpitImportStop != nil {
+                Button("Stop") { tape.stopCockpitImport() }
+            } else {
+                Button("Import") { tape.importCockpitCatalogue() }
+                    .disabled(tape.importing != nil)
+                    .help("Import Cockpit's catalogue of LTO tapes: only the tapes whose catalogue changed are read again")
+            }
+        }
+        .buttonStyle(ConsoleButtonStyle(small: true))
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+}
+
 /// A box to tick: on, inside a ticked folder (dimmed), partly (something inside), off.
 struct TickBox: View {
     let state: RestoreSelection.State
@@ -423,7 +465,7 @@ struct RestoreTapeRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(t.name).font(Theme.mono(11.5, .semibold)).lineLimit(1)
-                    Pill(text: t.origin == "canister" ? "Canister" : "Replica", style: t.origin == "canister" ? .neutral : .accent)
+                    Pill(text: TapeOrigin.label(t.origin), style: t.origin == "replica" ? .accent : .neutral)
                 }
                 Text("\(t.fileCount.formatted()) file\(t.fileCount == 1 ? "" : "s") · \(ByteCount.format(t.used))\(place.map { " · \($0.text)" } ?? "")")
                     .font(Theme.ui(10)).foregroundStyle(place?.inDrive == true ? Theme.lto : Theme.t3).lineLimit(1)
@@ -611,7 +653,7 @@ struct EmptySessions: View {
         VStack(spacing: 10) {
             Spacer()
             Image(systemName: "externaldrive.badge.timemachine").font(.system(size: 28, weight: .light)).foregroundStyle(Theme.t3)
-            Text(tape.units.isEmpty ? "Drop the folders to archive on the left, or use a composition from Cockpit."
+            Text(tape.units.isEmpty ? (tape.cockpit != nil ? "Drop the folders to archive on the left, or use a composition from Cockpit." : "Drop the folders to archive on the left.")
                                     : tape.writePlan.problem ?? "Check the drives on the right.")
                 .font(Theme.ui(12.5)).foregroundStyle(Theme.t2).multilineTextAlignment(.center)
             Text("Every tape is read back and sealed with an ASC MHL before a film counts as archived.")
@@ -1009,6 +1051,23 @@ struct DriveCardView: View {
                 if let p = c.pill { Pill(text: p, style: pillStyle(c)) }
             }
             capacity(c, known)
+            if let r = tape.readStatus[d.id] {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.mini)
+                    Text("Reading into the catalogue · \(r)").font(Theme.ui(10.5)).foregroundStyle(Theme.ok).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button("Stop") { tape.stopReading(d.id) }.buttonStyle(ConsoleButtonStyle(small: true))
+                }
+            } else if known == nil, d.tape != nil, canRead(c) {
+                // A tape nobody catalogued here (written elsewhere, Canister's, before AlphaReplica):
+                // its contents read, it can be restored like any other.
+                HStack(spacing: 7) {
+                    Text("To restore from it, read it first").font(Theme.ui(10.5)).foregroundStyle(Theme.warn)
+                    Spacer(minLength: 4)
+                    Button("Read its contents") { tape.readContents(d.id) }.buttonStyle(ConsoleButtonStyle(small: true))
+                        .help("Its file list from the tape's LTFS index and the hashes of its own hash lists (minutes), read-only, so it can be restored")
+                }
+            }
             HStack(spacing: 7) {
                 Circle().fill(dotColor(c.dot)).frame(width: 7, height: 7).shadow(color: c.dot == .ok || c.dot == .writing ? dotColor(c.dot).opacity(0.7) : .clear, radius: 3)
                 Text(c.state).font(Theme.ui(11)).foregroundStyle(Theme.t2).lineLimit(2).help(c.state)
@@ -1030,7 +1089,8 @@ struct DriveCardView: View {
         guard let k = known else { return d.tape != nil ? "not in the catalogue" : "drive \(d.id)" }
         let f = DateFormatter(); f.dateFormat = "d MMM"
         let when = k.formatted.map { "formatted \(f.string(from: $0))" } ?? "\(Calendar.current.component(.year, from: k.updated))"
-        return "\(k.origin == "canister" ? "Canister" : "Replica") · \(when)\(k.location.isEmpty ? "" : " · \(k.location)")"
+        if k.origin == "cockpit" { return "Cockpit's catalogue\(k.location.isEmpty ? "" : " · \(k.location)")" }
+        return "\(TapeOrigin.label(k.origin)) · \(when)\(k.location.isEmpty ? "" : " · \(k.location)")"
     }
 
     func pillStyle(_ c: DriveCard) -> Pill.Style {
@@ -1120,6 +1180,9 @@ struct DriveCardView: View {
                 Button("Check the drive") { tape.checkDrives([d.id]) }.disabled(!c.check.enabled)
                 if c.finder.enabled { Button("Show in Finder") { tape.showInFinder(d.id) } }
                 Divider()
+                Button("Read its contents") { tape.readContents(d.id) }.disabled(!canRead(c))
+                Button("Read its contents and every file (hours)") { tape.readContents(d.id, hash: true) }.disabled(!canRead(c))
+                Divider()
                 Button("Format…") { format() }.disabled(!c.format.enabled)
                 Button("Erase…") { format() }.disabled(!c.erase.enabled)
                 if tape.isSimulated, d.isIdle, d.mount == nil {
@@ -1135,8 +1198,13 @@ struct DriveCardView: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .frame(width: 30, height: 24)
                 .background(RoundedRectangle(cornerRadius: 5).fill(Theme.rgb(0x2E2E2E)).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.black.opacity(0.8))))
-                .help("Check the drive, Format…, Erase…")
+                .help("Check the drive, Read its contents, Format…, Erase…")
         }
+    }
+
+    /// Read its contents: a named tape, idle, not mounted or mounted read-only by this AlphaReplica.
+    func canRead(_ c: DriveCard) -> Bool {
+        d.tape != nil && d.activity == nil && tape.readStatus[d.id] == nil && (c.mount.enabled || (c.kind == .mountedReadOnly && c.unmount.enabled))
     }
 
     func cardButton(_ title: String, _ a: DriveCard.Action, highlight: Bool = false, _ act: @escaping () -> Void) -> some View {
@@ -1203,9 +1271,9 @@ struct CatalogueList: View {
                 }
             }
             HStack {
-                Text(tape.lastExport.map { "Exported \(TapeJobRow.hm.string(from: $0))" } ?? "Export for Cockpit").font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
+                Text(tape.lastExport.map { "Exported \(TapeJobRow.hm.string(from: $0))" } ?? (tape.cockpit != nil ? "Export for Cockpit" : "Catalogue export")).font(Theme.ui(10.5)).foregroundStyle(Theme.t3)
                 Spacer()
-                Button("Export") { tape.export() }.help("Write tapes.json and tapes/<TAPE>.jsonl for Cockpit and other tools")
+                Button("Export") { tape.export() }.help("Write tapes.json and tapes/<TAPE>.jsonl, the open catalogue other tools read (docs/bridge.md § 1)")
             }
             .buttonStyle(ConsoleButtonStyle(small: true)).padding(10)
             .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
@@ -1226,7 +1294,7 @@ struct TapeRow: View {
                     Text(t.name).font(Theme.mono(11.5, .semibold)).lineLimit(1)
                     Spacer()
                     if loaded { Pill(text: "In drive", style: .warn) }
-                    Pill(text: t.origin == "canister" ? "Canister" : "Replica", style: t.origin == "canister" ? .neutral : .accent)
+                    Pill(text: TapeOrigin.label(t.origin), style: t.origin == "replica" ? .accent : .neutral)
                 }
                 if cap > 0 { Bar(fraction: Double(t.used) / Double(cap), color: loaded ? Theme.lto : Theme.rgb(0x5A5A5A)) }
                 Text("\(t.fileCount) file\(t.fileCount == 1 ? "" : "s") · \(ByteCount.format(t.used))\(cap > 0 ? " of \(ByteCount.format(cap))" : "")\(t.location.isEmpty ? "" : " · \(t.location)")")

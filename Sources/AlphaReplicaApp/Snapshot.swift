@@ -4,6 +4,7 @@ import ReplicaEngine
 import ReplicaKit
 import ReplicaHash
 import ReplicaTape
+import ReplicaCockpit
 import ReplicaCloud
 import ReplicaUpdate
 import ReplicaMHL
@@ -486,12 +487,15 @@ enum Snapshot {
     /// `--tape-demo spread|duplicate|restore` (with --tape): two drives at work; without it, two idle
     /// drives and a plan (`--writing`: drive 0 part-way through a session).
     static var tapeDemo: String?
+    /// `--no-cockpit`: no Cockpit address, as AlphaReplica looks to everyone outside Cobalt.
+    static var noCockpit = false
 
     static func seedCatalogue(_ t: TapeModel) {
         guard let c = t.catalog else { return }
         let TB: UInt64 = 1_000_000_000_000
         for (name, used, origin) in [("ARCLTO8_115", 11 * TB + TB / 3, "canister"), ("ARCLTO8_116", 11 * TB + TB / 10, "canister"),
-                                     ("ARCLTO8_117", 2_600_000_000_000, "replica"), ("ARCLTO7_029(ltfs)", 5_900_000_000_000, "canister")] {
+                                     ("ARCLTO8_117", 2_600_000_000_000, "replica"), ("ARCLTO7_029(ltfs)", 5_900_000_000_000, "canister"),
+                                     ("ARCLTO8_090", 10 * TB, "cockpit")] {
             try? c.upsertTape(name, generation: TapeName.generation(name), capacity: TapeName.generation(name).flatMap { LTOGeneration.capacity[$0] } ?? 0, origin: origin)
             try? c.addFiles([TapeCatalog.FileRow(tape: name, path: "Film/MASTER/reel1.mov", size: used, modified: Date(), xxh64: "00ab12cd34ef5678", xxh128: nil)])
         }
@@ -594,7 +598,7 @@ enum Snapshot {
         m.settings.tape.driver = "ltfs"     // never started: the drive states are set below
         m.settings.tape.newTapePrefix = "ARCLTO8_"
         m.settings.tape.padDigits = 3
-        m.settings.tape.cockpitURL = "https://cockpit.example.org"
+        m.settings.tape.cockpitURL = noCockpit ? "" : "https://cockpit.example.org"
         m.settings.tape.writeMode = tapeDemo == "duplicate" || tapeDemo == "restore" ? "duplicate" : tapeDemo == "spread" ? "spread" : "single"
         let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("tapes.sqlite"), openCatalogueNow: true)
         seedCatalogue(t)
@@ -602,6 +606,8 @@ enum Snapshot {
         t.driveStates["0"]?.holds = .tape("ARCLTO8_117")
         t.driveStates["0"]?.seen = Date()
         t.driveStates["1"]?.holds = .blank
+        // `--tape-demo unknown`: drive 1 holds a tape written elsewhere, not in the catalogue (Read its contents).
+        if tapeDemo == "unknown" { t.driveStates["1"]?.holds = .tape("ARCLTO8_042"); t.driveStates["1"]?.seen = Date() }
         t.driveStates["1"]?.seen = Date()
         t.preflight = [PreflightCheck(title: "LTFS 2.4.9.1", state: .ok, detail: "shipped with AlphaReplica")]
         let TB: UInt64 = 1_000_000_000_000, GB: UInt64 = 1_000_000_000

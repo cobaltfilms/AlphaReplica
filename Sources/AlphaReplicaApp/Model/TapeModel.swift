@@ -4,6 +4,7 @@ import AppKit
 import ReplicaEngine
 import ReplicaKit
 import ReplicaTape
+import ReplicaCockpit
 import ReplicaReports
 
 /// The TAPE workspace: catalogue, planning, writing sessions, restore, Cockpit.
@@ -108,8 +109,15 @@ final class TapeModel: ObservableObject {
     /// The sessions: running, waiting for a tape, and finished (until cleared).
     @Published var jobs: [TapeJob] = []
     @Published var log: [TransferJob.LogLine] = []
-    /// A long task that is not a drive's (a Canister import).
+    /// A long task that is not a drive's (a Canister or Cockpit catalogue import).
     @Published var importing: String?
+    /// Stops the Cockpit catalogue import between two pages; set while it runs.
+    @Published private(set) var cockpitImportStop: StopFlag?
+    /// When Cockpit's catalogue was last imported in this run (Settings, FIND & RESTORE).
+    @Published var lastCockpitImport: Date?
+    /// Tapes being read into the catalogue (Read its contents), by drive, and what each read is at.
+    private var readers: [String: ReaderBox] = [:]
+    @Published var readStatus: [String: String] = [:]
     @Published var lastLabel: URL?
     /// When the export was last written (the status bar).
     @Published var lastExport: Date?
@@ -430,6 +438,51 @@ final class TapeModel: ObservableObject {
         }
     }
 
+    /// Cockpit's catalogue of LTO tapes (docs/bridge.md § 1b): a tape AlphaReplica never wrote then
+    /// shows in FIND & RESTORE with Cockpit's hashes. Only tapes whose catalogue changed are read.
+    func importCockpitCatalogue() {
+        guard importing == nil else { return }
+        guard let bridge = cockpit else { say("Cockpit catalogue: set Cockpit's address and token first (Settings › Tape › Cockpit).", .warning); return }
+        guard let catalog = catalogueFor("Cockpit catalogue import") else { return }
+        let planner = CockpitCatalogue.HTTP(baseURL: bridge.baseURL, token: bridge.token)
+        let stop = StopFlag()
+        cockpitImportStop = stop
+        importing = "Importing Cockpit's catalogue…"
+        say("Cockpit catalogue: importing")
+        Task.detached(priority: .userInitiated) {
+            let r: Result<CockpitCatalogueImport.Summary, Error>
+            do {
+                r = .success(try await CockpitCatalogueImport.run(from: planner, into: catalog, isCancelled: { stop.isSet }, progress: { line in
+                    Task { @MainActor in if self.importing != nil { self.importing = "Cockpit catalogue · \(line)" } }
+                }))
+            } catch { r = .failure(error) }
+            await MainActor.run {
+                self.importing = nil
+                self.cockpitImportStop = nil
+                switch r {
+                case .success(let s):
+                    self.say("Cockpit catalogue: \(s.imported.count) tape\(s.imported.count == 1 ? "" : "s") imported (\(s.files) files), \(s.unchanged) unchanged" +
+                             (s.removed.isEmpty ? "" : ", \(s.removed.count) removed (no longer in Cockpit: \(s.removed.joined(separator: ", ")))") +
+                             (s.disks > 0 ? "; \(s.disks) disk\(s.disks == 1 ? "" : "s") not imported (tapes only for now)" : ""))
+                    for k in s.skipped { self.say("Cockpit catalogue: \(k.tape) skipped, \(k.why)", .warning) }
+                    for f in s.failed { self.say("Cockpit catalogue: \(f.tape) not imported, \(f.why)", .error) }
+                    self.lastCockpitImport = Date()
+                case .failure(is CancellationError): self.say("Cockpit catalogue: stopped; the tapes read so far are imported", .warning)
+                case .failure(let e): self.say("Cockpit catalogue import failed: \(e)", .error)
+                }
+                self.reloadTapes()
+            }
+        }
+    }
+
+    func stopCockpitImport() { cockpitImportStop?.set() }
+
+    final class StopFlag: @unchecked Sendable {
+        private let lock = NSLock(); private var value = false
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func set() { lock.lock(); value = true; lock.unlock() }
+    }
+
     func export() {
         guard let catalog = catalogueFor("Export") else { return }
         let folder = exportFolder
@@ -718,6 +771,79 @@ final class TapeModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Read its contents (TAPE › Drive): the tape's file list from its LTFS index and the hashes its
+    /// own hash lists give (`hash`: every file read instead, hours), into the catalogue, so a tape
+    /// AlphaReplica never wrote nor indexed can be restored (Paul, 2026-12-16). One read-only mount;
+    /// a tape this AlphaReplica mounted to browse is read from that mount, which stays.
+    func readContents(_ id: String, hash: Bool = false) {
+        guard let d = driveStates[id], let tape = d.tape, d.activity == nil, readers[id] == nil else { return }
+        guard let catalog = catalogueFor("Read \(tape)") else { return }
+        let browseRoot: URL? = { if case .readOnly(let u)? = d.mount { return u }; return nil }()
+        if browseRoot == nil {
+            guard card(d).mount.enabled else { say("Drive \(id): \(card(d).mount.reason ?? "busy"); \(tape) is not read", .warning); return }
+            do { try scheduler.take(id, for: "index") } catch { say("\(error)", .error); return }
+        }
+        driveStates[id]?.activity = .indexing
+        readStatus[id] = hash ? "reading every file" : "reading its file list"
+        say("Drive \(id) · \(tape): reading its contents\(hash ? " and every file (hours)" : "") into the catalogue (read-only)")
+        let drv = driver
+        let holder = ReaderBox()
+        Task.detached(priority: .userInitiated) {
+            let progress: (TapeIndexer.Progress) -> Void = { p in
+                let text: String
+                switch p.phase {
+                case .indexing: text = p.currentFile?.hasPrefix("reading the hash lists") == true ? p.currentFile! : "\(p.filesDone.formatted()) files listed"
+                case .hashing: text = "\(p.filesDone.formatted()) of \(p.filesTotal.formatted()) files read · \(ByteCount.format(p.bytesDone)) of \(ByteCount.format(p.bytesTotal))"
+                }
+                DispatchQueue.main.async { if self.readStatus[id] != nil { self.readStatus[id] = text } }
+            }
+            let r = Result { () throws -> TapeIndexer.Result in
+                if let root = browseRoot {
+                    try drv.verifyMount(drive: id, root: root, tape: tape, writable: false)
+                    let i = TapeIndexer(root: root, tape: tape, verify: { try drv.verifyMount(drive: id, root: root, tape: tape, writable: false) })
+                    holder.set(i)
+                    return try i.run(hash: hash, catalog: catalog, progress: progress)
+                }
+                return try TapeIndexer.readTape(drive: id, tape: tape, driver: drv, catalog: catalog, hash: hash, indexer: { holder.set($0) }, progress: progress)
+            }
+            await MainActor.run {
+                self.readers[id] = nil
+                self.readStatus[id] = nil
+                self.driveStates[id]?.activity = nil
+                if browseRoot == nil { self.scheduler.giveBack(id, holds: .tape(tape)) }
+                switch r {
+                case .success(let x):
+                    let hashes = hash ? "\(x.hashed) read for their hashes" : x.fromLists > 0 ? "\(x.fromLists) with a hash from the lists on the tape" : "no hash list on the tape"
+                    self.say("\(tape): \(x.files.formatted()) files, \(ByteCount.format(x.bytes)) in the catalogue (\(hashes)). Tick what to restore in Find & restore.")
+                    if x.withHash < x.files && !hash {
+                        self.say("\(tape): \(x.files - x.withHash) files have no hash: restored, they are read back from the destination but not verified against the archive", .warning)
+                    }
+                    for u in x.unreadable.prefix(10) { self.say("\(tape): \(u.path) could not be read (\(u.why))", .warning) }
+                    self.export()
+                    self.openTape(tape)
+                case .failure(is CancellationError):
+                    self.say("\(tape): reading stopped; what was read is in the catalogue", .warning)
+                    self.export()
+                case .failure(let e):
+                    self.say("Drive \(id) · \(tape): could not read its contents: \(e)", .error)
+                    if browseRoot == nil { self.driveStates[id]?.holds = .unknown; self.scheduler.lookSoon(id) }
+                }
+                self.reloadTapes()
+                self.tryStartWaiting()
+            }
+        }
+        readers[id] = holder
+    }
+
+    /// Stops a read of a tape's contents (between two files).
+    func stopReading(_ id: String) { readers[id]?.cancel() }
+
+    final class ReaderBox: @unchecked Sendable {
+        private let lock = NSLock(); private var indexer: TapeIndexer?; private var stopped = false
+        func set(_ i: TapeIndexer) { lock.lock(); indexer = i; let s = stopped; lock.unlock(); if s { i.cancel() } }
+        func cancel() { lock.lock(); stopped = true; let i = indexer; lock.unlock(); i?.cancel() }
     }
 
     func showInFinder(_ id: String) {

@@ -1,5 +1,6 @@
 import XCTest
 @testable import ReplicaTape
+@testable import ReplicaCockpit
 
 final class CockpitBridgeDecodingTests: XCTestCase {
     private func list(created: String) -> Data {

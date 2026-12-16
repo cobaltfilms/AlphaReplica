@@ -251,6 +251,7 @@ struct TapeSettingsView: View {
     @EnvironmentObject var app: OffloadModel
     @EnvironmentObject var tape: TapeModel
     @State private var cockpitToken = Keychain.get("cockpit-token") ?? ""
+    @State private var showCockpit = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -282,20 +283,6 @@ struct TapeSettingsView: View {
             row("Digits") { Stepper(app.settings.tape.padDigits == 0 ? "as written" : "\(app.settings.tape.padDigits)", value: $app.settings.tape.padDigits, in: 0...5) }
             Text("Next new tape: \(tape.nextNewTapeName(0)). Usable capacity \(ByteCount.format(LTOGeneration.usable(app.settings.tape.generation))) (5 % kept for the LTFS index).")
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
-            SectionLabel(title: "Cockpit bridge", note: "optional")
-            row("URL") {
-                TextField("https://cockpit.local", text: $app.settings.tape.cockpitURL).textFieldStyle(.roundedBorder)
-                    .onChange(of: app.settings.tape.cockpitURL) { _, _ in tape.cockpitSettingsChanged() }
-            }
-            row("Token") {
-                SecureField("kept in the keychain", text: $cockpitToken).textFieldStyle(.roundedBorder)
-                    .onChange(of: cockpitToken) { _, v in Keychain.set(v, account: "cockpit-token"); tape.cockpitSettingsChanged() }
-            }
-            if let p = tape.cockpitProblem {
-                Text(p).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
-            }
-            Text("AlphaReplica asks Cockpit for compositions and reports what it archived. Cockpit never writes on this Mac. See docs/bridge.md.")
-                .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
             SectionLabel(title: "Archive only from", note: app.settings.tape.archiveRoots.isEmpty ? "any folder" : "\(app.settings.tape.archiveRoots.count) folder\(app.settings.tape.archiveRoots.count == 1 ? "" : "s")")
             ForEach(app.settings.tape.archiveRoots, id: \.self) { r in
                 HStack {
@@ -315,7 +302,7 @@ struct TapeSettingsView: View {
             }
             .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.vertical, 3)
             Text(app.settings.tape.archiveRoots.isEmpty
-                 ? "Empty: any folder can be archived, as before, so the Cockpit bridge keeps working unchanged. Add the volumes you archive from and a composition can no longer make this Mac read anything else."
+                 ? "Empty: any folder can be archived. Add the volumes you archive from and nothing else can be read for a tape, not even when a planner (Cockpit) asks for it."
                  : "A composition item or a dropped folder outside these folders is refused. Remove them all to archive from anywhere again.")
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
             SectionLabel(title: "Catalogue", note: "\(tape.tapes.count) tape\(tape.tapes.count == 1 ? "" : "s")")
@@ -348,6 +335,38 @@ struct TapeSettingsView: View {
             }
             Text("Reads Canister's Catalogs and Media Hash Lists, so tapes Canister wrote can be searched here. Sizes and hashes AlphaReplica recorded are kept; a tape AlphaReplica formatted since is skipped. Also: replica catalog import-canister.")
                 .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
+            if tape.cockpit != nil {
+                HStack(spacing: 8) {
+                    if tape.cockpitImportStop != nil {
+                        Button("Stop the import") { tape.stopCockpitImport() }
+                    } else {
+                        Button("Import Cockpit's catalogue") { tape.importCockpitCatalogue() }.disabled(tape.importing != nil)
+                    }
+                }
+                .buttonStyle(ConsoleButtonStyle(small: true)).padding(.horizontal, 12).padding(.top, 10)
+                Text("Cockpit's LTO tapes and their hashes, so a tape AlphaReplica never wrote can be restored from Find & restore. Only the tapes whose catalogue changed are read again. Also: replica catalog import-cockpit.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 2).fixedSize(horizontal: false, vertical: true)
+            }
+            // Cockpit is Cobalt's planner: folded away until an address is set, so nobody else is bothered by it.
+            if showCockpit || !app.settings.tape.cockpitURL.isEmpty {
+                SectionLabel(title: "Cockpit", note: "Cobalt's planner, optional")
+                row("URL") {
+                    TextField("https://cockpit.local", text: $app.settings.tape.cockpitURL).textFieldStyle(.roundedBorder)
+                        .onChange(of: app.settings.tape.cockpitURL) { _, _ in tape.cockpitSettingsChanged() }
+                }
+                row("Token") {
+                    SecureField("kept in the keychain", text: $cockpitToken).textFieldStyle(.roundedBorder)
+                        .onChange(of: cockpitToken) { _, v in Keychain.set(v, account: "cockpit-token"); tape.cockpitSettingsChanged() }
+                }
+                if let p = tape.cockpitProblem {
+                    Text(p).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+                }
+                Text("AlphaReplica asks Cockpit for compositions and reports what it archived. Cockpit never writes on this Mac. See docs/bridge.md.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.t3).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Button("Connect to a Cockpit server…") { showCockpit = true }
+                    .buttonStyle(.link).font(Theme.ui(10.5)).padding(.horizontal, 12).padding(.top, 14)
+            }
             SectionLabel(title: "Maintenance", note: "drives, firmware, macFUSE, LTFS")
             TapeMaintenanceView()
         }

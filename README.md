@@ -110,7 +110,9 @@ replica tape write /RAID/FILM_A/RUSHES /RAID/FILM_B/RUSHES --as FILM_B_RUSHES --
 replica tape write /RAID/FILM_A/RUSHES /RAID/FILM_B/RUSHES --merge --tape TAPE_001   # both as one item (refused if a file differs)
 replica tape eject --drive 1 [--tape TAPE_003]                  # only an unmounted tape in an idle drive (LTFS: its eject option)
 replica tape load --drive 1 [--tape TAPE_003]                   # load again a cartridge ejected into the drive's mouth
+replica tape index --drive 1 [--hash]                           # a tape written elsewhere, into the catalogue (read-only) so it can be restored
 replica catalog import-canister "<Canister data folder>" --pad 3
+REPLICA_COCKPIT_TOKEN=… replica catalog import-cockpit --url https://cockpit.example   # Cockpit's LTO catalogue (docs/bridge.md § 1b)
 replica catalog search A009C014
 replica catalog export ~/Library/Application\ Support/AlphaReplica/Export
 replica cloud add wasabi-cobalt wasabi endpoint=s3.eu-central-2.wasabisys.com   # keys asked without echo
@@ -146,7 +148,8 @@ Unicode forms) are refused before anything is written.
 | `ReplicaKit` | card detection, folder templates, auto labels, presets |
 | `ReplicaReports` | copy certificate + picture report: PDF, CSV, JSON; tape labels |
 | `ReplicaMedia` | clip metadata and stills (ffprobe/ffmpeg when installed, AVFoundation otherwise) |
-| `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, Cockpit bridge |
+| `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, reading a tape into the catalogue |
+| `ReplicaCockpit` | Cockpit, Cobalt's planner (optional): compositions and their reports, its catalogue imported; the app shows none of it until a Cockpit address is set |
 | `ReplicaUpdate` | automatic updates: feed, signature / notarization / version checks, install helper (the suite's updater) |
 | `ReplicaCloud` | cloud and server destinations through rclone: upload stage (read-back, heal, MHL seal in the cloud), encrypted accounts |
 | `AlphaReplica` | the macOS app (`Sources/AlphaReplicaApp`) |

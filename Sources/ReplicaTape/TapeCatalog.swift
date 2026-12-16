@@ -159,6 +159,7 @@ public final class TapeCatalog {
                         xxh64 TEXT, xxh128 TEXT, PRIMARY KEY(tape, path));
                     CREATE INDEX IF NOT EXISTS files_name ON files(path COLLATE NOCASE);
                     CREATE TABLE IF NOT EXISTS erased(name TEXT PRIMARY KEY, erased REAL NOT NULL, renamed TEXT);
+                    CREATE TABLE IF NOT EXISTS imports(name TEXT PRIMARY KEY, source TEXT NOT NULL, fingerprint TEXT NOT NULL, imported REAL NOT NULL);
                     \(Self.watchSQL)
                     """)
                     if rebuild {
@@ -205,7 +206,7 @@ public final class TapeCatalog {
     private func schemaIsOld() throws -> Bool {
         var names: Set<String> = []
         try query("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')", []) { if let n = Self.text($0, 0) { names.insert(n) } }
-        guard names.isSuperset(of: ["tapes", "files", "files_name", "erased", "nfc_pending", "files_nfc_insert", "files_nfc_update"]) else { return true }
+        guard names.isSuperset(of: ["tapes", "files", "files_name", "erased", "imports", "nfc_pending", "files_nfc_insert", "files_nfc_update"]) else { return true }
         lock.lock(); defer { lock.unlock() }
         guard try userVersionLocked() >= Self.schemaVersion, try !nfcPendingReusesIdsLocked() else { return true }
         return !(try columnsLocked("tapes")).contains("formatted")
@@ -502,6 +503,7 @@ public final class TapeCatalog {
                 }
             }
             try runLocked("DELETE FROM erased WHERE name=?", [.text(name)])
+            for gone in Set([name] + (erased.map { [$0] } ?? [])) { try runLocked("DELETE FROM imports WHERE name=?", [.text(gone)]) }
             try runLocked("""
                 INSERT INTO tapes(name, generation, capacity, origin, location, updated, formatted) VALUES(?,?,?,'replica','',?,?)
                 ON CONFLICT(name) DO UPDATE SET generation=COALESCE(excluded.generation, generation),
@@ -588,6 +590,105 @@ public final class TapeCatalog {
         }
     }
 
+    // MARK: a planner's catalogue (docs/bridge.md § 1b)
+
+    /// What an imported volume did to the catalogue.
+    public enum ImportOutcome: String, Sendable { case replaced, completed }
+
+    /// The fingerprint each volume had when it was last imported from `source` ("cockpit").
+    public func importedFingerprints(source: String) throws -> [String: String] {
+        var out: [String: String] = [:]
+        try query("SELECT name, fingerprint FROM imports WHERE source=?", [.text(source)]) { st in
+            if let n = Self.text(st, 0) { out[n] = Self.text(st, 1) ?? "" }
+        }
+        return out
+    }
+
+    /// A tape of a planner's catalogue, read whole (`rows`). A tape AlphaReplica wrote or indexed
+    /// (origin "replica") is **completed, never changed**: a path it lacks is added, a size or hash
+    /// it lacks filled in, a row with its own xxh128 left as it is (`keepKnown`). Any other tape
+    /// (new, `origin` already, or a Canister import) gets exactly `rows`, keeping the hashes the
+    /// catalogue had for a file of unchanged size when `rows` gives none; it becomes `origin`.
+    /// The fingerprint is recorded in the same transaction.
+    @discardableResult
+    public func recordImportedVolume(_ name: String, rows: [FileRow], generation: Int?, origin: String, source: String,
+                                     fingerprint: String, at date: Date = Date()) throws -> ImportOutcome {
+        try applyPendingFormats(pendingBatches().filter { $0.batch.format != nil && $0.batch.tape == name })
+        let existing = try tape(name)
+        let ours = existing?.origin == "replica"
+        let before = ours ? [:] : Dictionary(try files(onTape: name).map { (Self.key($0.path), $0) }, uniquingKeysWith: { a, _ in a })
+        var seen: Set<String> = []
+        let merged = rows.compactMap { r -> FileRow? in
+            var r = r
+            r.tape = name
+            r.path = Self.key(r.path)
+            guard seen.insert(r.path).inserted else { return nil }
+            if let old = before[r.path], old.size == r.size || r.size == 0 {
+                r.size = r.size == 0 ? old.size : r.size
+                r.xxh64 = r.xxh64 ?? old.xxh64
+                r.xxh128 = r.xxh128 ?? old.xxh128
+                r.modified = r.modified ?? old.modified
+            }
+            return r
+        }
+        let capacity = generation.flatMap { LTOGeneration.capacity[$0] } ?? 0
+        try transaction {
+            if ours {
+                let st = try prepare("""
+                    INSERT INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(tape, path) DO UPDATE SET size=CASE WHEN size > 0 THEN size ELSE excluded.size END,
+                      mtime=COALESCE(mtime, excluded.mtime), xxh64=COALESCE(xxh64, excluded.xxh64), xxh128=COALESCE(xxh128, excluded.xxh128)
+                    WHERE files.xxh128 IS NULL
+                    """, [])
+                defer { sqlite3_finalize(st) }
+                for r in merged {
+                    sqlite3_reset(st)
+                    bind(st, [.text(r.tape), .text(r.path), .int(Int64(clamping: r.size)), r.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
+                              r.xxh64.map { .text($0) } ?? .null, r.xxh128.map { .text($0) } ?? .null])
+                    guard sqlite3_step(st) == SQLITE_DONE else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
+                }
+            } else {
+                try runLocked("""
+                    INSERT INTO tapes(name, generation, capacity, origin, location, updated) VALUES(?,?,?,?,'',?)
+                    ON CONFLICT(name) DO UPDATE SET generation=COALESCE(excluded.generation, generation),
+                      capacity=MAX(excluded.capacity, capacity), origin=excluded.origin, updated=excluded.updated
+                    """, [.text(name), generation.map { .int(Int64($0)) } ?? .null, .int(Int64(clamping: capacity)), .text(origin),
+                          .real(date.timeIntervalSince1970)])
+                try runLocked("DELETE FROM files WHERE tape=?", [.text(name)])
+                let st = try prepare("INSERT INTO files(tape, path, size, mtime, xxh64, xxh128) VALUES(?,?,?,?,?,?)", [])
+                defer { sqlite3_finalize(st) }
+                for r in merged {
+                    sqlite3_reset(st)
+                    bind(st, [.text(r.tape), .text(r.path), .int(Int64(clamping: r.size)), r.modified.map { .real($0.timeIntervalSince1970) } ?? .null,
+                              r.xxh64.map { .text($0) } ?? .null, r.xxh128.map { .text($0) } ?? .null])
+                    guard sqlite3_step(st) == SQLITE_DONE else { throw CatalogError(String(cString: sqlite3_errmsg(db))) }
+                }
+            }
+            try runLocked("INSERT OR REPLACE INTO imports(name, source, fingerprint, imported) VALUES(?,?,?,?)",
+                          [.text(name), .text(source), .text(fingerprint), .real(date.timeIntervalSince1970)])
+        }
+        return ours ? .completed : .replaced
+    }
+
+    /// The tapes of `origin` a planner's list no longer names (`keeping`) leave the catalogue, and the
+    /// fingerprints of `source` for names it no longer lists are forgotten. Nothing else is removed.
+    /// Returns the tapes removed.
+    @discardableResult
+    public func removeImportedVolumes(origin: String, source: String, keeping: Set<String>) throws -> [String] {
+        let gone = try tapes().filter { $0.origin == origin && !keeping.contains($0.name) }.map(\.name)
+        let stale = try importedFingerprints(source: source).keys.filter { !keeping.contains($0) }
+        guard !gone.isEmpty || !stale.isEmpty else { return [] }
+        try transaction {
+            for n in gone {
+                try runLocked("DELETE FROM files WHERE tape=?", [.text(n)])
+                try runLocked("DELETE FROM tapes WHERE name=?", [.text(n)])
+            }
+            for n in Set(gone).union(stale) { try runLocked("DELETE FROM imports WHERE name=? AND source=?", [.text(n), .text(source)]) }
+        }
+        dropPending(tapes: Set(gone), before: nil)
+        return gone
+    }
+
     /// The tape changed now (a write session ended).
     public func touch(_ name: String, at date: Date = Date()) throws {
         try run("UPDATE tapes SET updated=? WHERE name=?", [.real(date.timeIntervalSince1970), .text(name)])
@@ -665,6 +766,7 @@ public final class TapeCatalog {
         try transaction {
             try runLocked("DELETE FROM files WHERE tape=?", [.text(name)])
             try runLocked("DELETE FROM tapes WHERE name=?", [.text(name)])
+            try runLocked("DELETE FROM imports WHERE name=?", [.text(name)])
         }
         dropPending(tapes: [name], before: nil)
     }

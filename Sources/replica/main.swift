@@ -5,6 +5,7 @@ import ReplicaEngine
 import ReplicaKit
 import ReplicaReports
 import ReplicaTape
+import ReplicaCockpit
 import ReplicaMedia
 import ReplicaCloud
 
@@ -129,6 +130,13 @@ USAGE
       Eject"): the ejecting mount could load a cartridge left in its mouth.
       The name of the tape ejected is remembered for that drive until the cartridge is taken out.
 
+  replica tape index [--drive N] [--tape NAME] [--hash]
+      Read the tape in drive N into the catalogue, so it can be restored though AlphaReplica never wrote it:
+      one read-only mount, its file list from the LTFS index (minutes) and the hashes its own hash lists
+      give (ascmhl/ folders, .mhl files). --hash reads every file instead for its xxh64 and xxh128 (hours:
+      about 11 for a full LTO-8). With --tape, refused unless the drive holds NAME. LTFS may write an index
+      at mount or unmount (docs/bridge.md § 10): only the write-protect tab guarantees nothing is written.
+
   replica tape load [--drive N] [--tape NAME] [--force]
       Load again a cartridge ejected into drive N's mouth (looks never load it), then read its name.
       The drive is asked first: empty or not ready, nothing is loaded.
@@ -161,6 +169,10 @@ USAGE
 
   replica catalog import-canister <canister-data-folder> [--pad 3]
       Import Hedge Canister's Catalogs/ and Media Hash Lists/ into the tape catalogue.
+  replica catalog import-cockpit --url <cockpit address> [--token-file <file>]
+      Import Cockpit's catalogue of LTO tapes (docs/bridge.md § 1b), so a tape AlphaReplica never wrote
+      can be restored. The bridge token comes from --token-file or $REPLICA_COCKPIT_TOKEN; it is never printed.
+      Only tapes whose catalogue changed in Cockpit are read again.
   replica catalog search <text> [--json]
   replica catalog list [--json]
   replica catalog export <folder>
@@ -808,6 +820,35 @@ func main() -> Int32 {
             }
             return failed ? 1 : 0
 
+        case "tape" where a.positional.first == "index":
+            let drive = a.value("--drive") ?? "0"
+            let d = try tapeDriver(a)
+            let cat = try openCatalog(a)
+            if let h = d.holder(of: drive) { print("✗ drive \(t(drive)) is in use by \(t(h.description)); nothing was done"); return 1 }
+            let name: String
+            if let want = a.value("--tape") { name = want }
+            else {
+                guard let info = try TapeLook.info(driver: d, drive: drive, mayLoad: false) else {
+                    print("✗ drive \(t(drive)) holds a blank tape or one that is not LTFS: nothing to read"); return 1
+                }
+                name = info.name
+            }
+            let hash = a.flags.contains("--hash")
+            print("  drive \(t(drive)) · \(t(name)): reading its contents\(hash ? " and every file (hours)" : "")")
+            var last = Date.distantPast
+            let r = try TapeIndexer.readTape(drive: drive, tape: name, driver: d, catalog: cat, hash: hash) { p in
+                guard Date().timeIntervalSince(last) >= 5 else { return }
+                last = Date()
+                switch p.phase {
+                case .indexing: stderr("  \(p.filesDone) files listed\(p.currentFile.map { " · \(t($0))" } ?? "")")
+                case .hashing: stderr("  \(p.filesDone) of \(p.filesTotal) files hashed · \(ByteCount.format(p.bytesDone)) of \(ByteCount.format(p.bytesTotal))")
+                }
+            }
+            print("✓ \(t(name)): \(r.files) files, \(ByteCount.format(r.bytes)), \(r.withHash) with a hash\(hash ? " (\(r.hashed) read)" : r.fromLists > 0 ? " (\(r.fromLists) from the hash lists on the tape)" : "")")
+            for u in r.unreadable.prefix(20) { print("  ! \(t(u.path)): \(t(u.why))") }
+            print("  catalogued; replica catalog export <folder> writes it for other tools")
+            return r.unreadable.isEmpty ? 0 : 1
+
         case "tape" where a.positional.first == "load":
             let drive = a.value("--drive") ?? "0"
             let d = try tapeDriver(a)
@@ -1069,6 +1110,22 @@ func main() -> Int32 {
                                                into: cat, padDigits: a.value("--pad").flatMap(Int.init),
                                                progress: { stderr("  \($0)") })
                 print("\(s.tapes.count) tapes, \(s.files) files (\(s.filesWithoutSize) without size), \(s.hashLists) hash lists")
+            case "import-cockpit":
+                guard let raw = a.value("--url") else { throw UsageError("import-cockpit needs --url <cockpit address>") }
+                guard let base = SecureURL.acceptable(raw) else { throw UsageError("--url: \(SecureURL.problem(raw) ?? "not usable")") }
+                var token = ProcessInfo.processInfo.environment["REPLICA_COCKPIT_TOKEN"]
+                if let f = a.value("--token-file") {
+                    token = try String(contentsOfFile: (f as NSString).expandingTildeInPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                let planner = CockpitCatalogue.HTTP(baseURL: base, token: token)
+                let r = blocking { () async -> Result<CockpitCatalogueImport.Summary, Error> in
+                    do { return .success(try await CockpitCatalogueImport.run(from: planner, into: cat, progress: { stderr("  \($0)") })) }
+                    catch { return .failure(error) }
+                }
+                let s = try r.get()
+                print("\(s.imported.count) tapes imported (\(s.files) files), \(s.unchanged) unchanged, \(s.skipped.count) skipped, \(s.failed.count) failed, \(s.removed.count) removed")
+                for f in s.failed { print("  \(t(f.tape)): \(f.why)") }
+                if !s.failed.isEmpty { exit(1) }
             case "search":
                 let rows = try cat.search(a.positional.dropFirst().joined(separator: " "))
                 if a.flags.contains("--json") {
@@ -1085,7 +1142,7 @@ func main() -> Int32 {
                 guard a.positional.count >= 2 else { throw UsageError("export needs a folder") }
                 let n = try CatalogExport.exportAll(catalog: cat, to: URL(fileURLWithPath: (a.positional[1] as NSString).expandingTildeInPath))
                 print("\(n) tapes exported")
-            default: throw UsageError("catalog: import-canister, search, list or export")
+            default: throw UsageError("catalog: import-canister, import-cockpit, search, list or export")
             }
             return 0
 

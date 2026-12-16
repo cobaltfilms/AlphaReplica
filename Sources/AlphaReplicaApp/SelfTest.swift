@@ -804,6 +804,33 @@ enum SelfTest {
         ok = check(pair == ["ARCLTO8_001", "ARCLTO8_007"] && restores.count == 2 && oneAtATime
                    && restores.allSatisfy { if case .sealed = $0.phase { return true }; return false },
                    "two tapes restored into one folder run one after the other, each verified") && ok
+
+        // A tape written elsewhere (Canister, another Mac), never catalogued here: inserted, its
+        // contents read on a click (the card offers it), then restored like any other.
+        let foreign = lib.library.appendingPathComponent("ARCLTO8_099")
+        for i in 0..<2 {
+            let u = foreign.appendingPathComponent("OLD_FILM/RUSHES/old\(i).mov")
+            try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(repeating: UInt8(40 + i), count: 120_000).write(to: u)
+        }
+        wait(m, seconds: 10) { t.driveStates["1"]?.isIdle ?? true }
+        t.loadSimulated("ARCLTO8_099", in: "1")
+        t.checkDrives(["1"])
+        wait(m, seconds: 10) { t.driveStates["1"]?.tape == "ARCLTO8_099" && t.driveStates["1"]?.activity == nil }
+        let offered = t.driveStates["1"].map { t.card($0).mount.enabled } == true && !t.tapes.contains { $0.name == "ARCLTO8_099" }
+        t.readContents("1")
+        wait(m, seconds: 20) { t.readStatus["1"] == nil && t.driveStates["1"]?.activity == nil && t.tapes.contains { $0.name == "ARCLTO8_099" } }
+        ok = check(offered && t.tapes.first { $0.name == "ARCLTO8_099" }?.fileCount == 2 && t.browseTape == "ARCLTO8_099"
+                   && t.driveStates["1"]?.holds == .tape("ARCLTO8_099") && t.driveStates["1"]?.mount == nil,
+                   "a tape not in the catalogue is read on a click (read-only), catalogued and opened in Find & restore") && ok
+        t.toggle(.init(tape: "ARCLTO8_099", path: "OLD_FILM", isFolder: true))
+        let back5 = tmp.appendingPathComponent("RESTORED5")
+        t.restoreSelected(to: back5)
+        wait(m, seconds: 30) { t.jobs.first.map { !$0.phase.isActive } ?? true }
+        ok = check(FileManager.default.fileExists(atPath: back5.appendingPathComponent("OLD_FILM/RUSHES/old1.mov").path)
+                   && t.jobs.first.map { if case .sealed = $0.phase { return true }; return false } == true,
+                   "the tape read here restores like any other") && ok
+        t.closeTape()
         return ok
     }
 
