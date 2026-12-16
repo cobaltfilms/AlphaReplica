@@ -1,7 +1,7 @@
 {
-  "version": "0.5.1",
-  "build": "0.5.1",
-  "notes": "**Report a problem from the app.**\n\n### New\n\n- **Help › Report a Problem…** sends a problem or an idea straight from AlphaReplica. It becomes a public issue on github.com/cobaltfilms/AlphaReplica, which opens in your browser so you can follow it. No GitHub account needed.\n- The report is **public**, and the window says so before anything is sent. File paths and e-mail addresses are removed before publishing. Only the app's version, macOS's version and the processor are attached: no log, no volume, card or project name.\n- If the report cannot be sent, your text is kept: copy it, or open it on GitHub already filled in.",
-  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.5.1/AlphaReplica-0.5.1.zip",
+  "version": "0.5.2",
+  "build": "0.5.2",
+  "notes": "**Big tape catalogues stay fast.**\n\n### Faster\n\n- **Launch**: with a catalogue of millions of files (a whole archive imported), AlphaReplica no longer freezes for seconds while it adds up every tape's size. Each tape's size and file count are now kept up to date as files are written. The first launch after the update counts them once, in the background.\n- **Find & restore**: searching every tape takes a fraction of a second instead of seconds, through a search index kept beside the catalogue. The first time, AlphaReplica builds it in the background (a few minutes for tens of millions of files); a line under the search field shows its progress, and tapes not ready yet are still searched, more slowly.\n- A search stops as soon as you type the next letter, and Return no longer holds the app.\n- In a catalogue of more than a million files, searching the files of every tape starts at the third character. Tapes whose name matches still show at once.\n- A tape you tick to restore is read in the background right away, so *Restore…* starts without a wait.\n\n### Command line\n\n- `replica catalog index` builds or updates the search index; `replica catalog search` uses it when it is there.",
+  "url": "https://github.com/cobaltfilms/AlphaReplica/releases/download/v0.5.2/AlphaReplica-0.5.2.zip",
   "minimumSystemVersion": "14.0"
 }
