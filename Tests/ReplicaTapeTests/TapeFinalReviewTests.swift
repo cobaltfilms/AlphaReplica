@@ -114,7 +114,7 @@ final class TapeFinalReviewTests: XCTestCase {
         XCTAssertEqual(scalar(copy, "PRAGMA integrity_check"), "ok")
         XCTAssertEqual(scalar(copy, "SELECT count(*) FROM files WHERE path LIKE '%' || char(768) || '%'"), "3", "the copy is the file as it was")
         XCTAssertEqual(temporaries(beside: copy), [])
-        XCTAssertEqual(scalar(url, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"), "erased,files,imports,nfc_pending,sqlite_sequence,tapes")
+        XCTAssertEqual(scalar(url, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"), "erased,files,imports,nfc_pending,sqlite_sequence,tape_totals,tapes")
         cat = nil
 
         // Opened again: nothing to merge, nothing written.
