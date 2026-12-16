@@ -5,6 +5,8 @@ import ReplicaEngine
 import ReplicaMedia
 import ReplicaCloud
 import ReplicaTape
+import ReplicaCockpit
+import ReplicaHash
 import SQLite3
 
 /// `AlphaReplica --selftest`: drives the real model end to end — source,
@@ -98,6 +100,7 @@ enum SelfTest {
         ok = automation(tmp: tmp, check: check) && ok
         ok = tryAgainFlow(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
+        ok = cockpitLiveFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok
         ok = hdeOffloadFlow(tmp: tmp, check: check) && ok
         ok = cloudFlow(tmp: tmp, check: check) && ok
@@ -493,6 +496,112 @@ enum SelfTest {
     }
 
     /// TAPE through the real TapeModel on a simulated library: plan, format a blank tape, write, verify, catalogue, label, restore.
+    /// A Cockpit that answers from memory (docs/bridge.md § 1b and § 1c), for the self-test.
+    final class StandInCockpit: CockpitLive.Source, @unchecked Sendable {
+        var volumes: [CockpitCatalogue.Volume] = []
+        var lines: [String: [CockpitCatalogue.Line]] = [:]
+        func tree(_ v: String) -> TapeTree {
+            TapeTree(tape: v, rows: (lines[v] ?? []).map { .init(tape: v, path: $0.path, size: $0.size ?? 0, modified: nil, xxh64: nil, xxh128: nil) })
+        }
+        func volumes() async throws -> [CockpitCatalogue.Volume] { volumes }
+        func page(volume: String, page: String?) async throws -> CockpitCatalogue.Page { try await self.page(volume: volume, under: "", page: page) }
+        func page(volume: String, under: String, page: String?) async throws -> CockpitCatalogue.Page {
+            guard let v = volumes.first(where: { $0.name == volume }) else { throw CockpitBridge.Refusal(code: 404, message: "") }
+            return .init(volume: volume, fingerprint: v.fingerprint,
+                         files: (lines[volume] ?? []).filter { under.isEmpty || $0.path == under || $0.path.hasPrefix(under + "/") }, next: nil)
+        }
+        func search(_ text: String, volume: String?, limit: Int) async throws -> CockpitLive.Hits {
+            var hits: [CockpitLive.Hit] = []
+            for v in lines.keys.sorted() where volume == nil || v == volume {
+                let t = tree(v)
+                func walk(_ p: String) {
+                    for f in t.folders(in: p) {
+                        if f.name.localizedCaseInsensitiveContains(text) { hits.append(.init(volume: v, path: f.path, folder: true)) } else { walk(f.path) }
+                    }
+                    for f in t.files(in: p) where (f.path as NSString).lastPathComponent.localizedCaseInsensitiveContains(text) {
+                        hits.append(.init(volume: v, path: f.path, folder: false, size: f.size))
+                    }
+                }
+                walk("")
+            }
+            return .init(hits: Array(hits.prefix(limit)), more: hits.count > limit)
+        }
+        func folder(volume: String, path: String) async throws -> CockpitLive.Listing {
+            guard lines[volume] != nil else { throw CockpitBridge.Refusal(code: 404, message: "") }
+            let t = tree(volume)
+            return .init(volume: volume, path: path,
+                         entries: t.folders(in: path).map { .init(name: $0.name, folder: true, files: $0.files, bytes: $0.bytes) }
+                            + t.files(in: path).map { .init(name: ($0.path as NSString).lastPathComponent, folder: false, files: 1, bytes: $0.size) })
+        }
+    }
+
+    /// Cockpit consulted live (docs/bridge.md § 1c): its tapes listed, browsed and searched in
+    /// Cockpit, the copy imported before removed from the catalogue, and a restore from a tape only
+    /// Cockpit knows, checked against what Cockpit gave, written nowhere in the catalogue.
+    static func cockpitLiveFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let lib = tmp.appendingPathComponent("live-library")
+        var s = AppSettings()
+        s.tape.driver = "simulated"
+        s.tape.simulatedLibrary = lib.path
+        s.tape.exportFolder = tmp.appendingPathComponent("LiveExport").path
+        let m = OffloadModel(settings: s, persist: false, journal: nil)
+        m.reportsFolder = tmp.appendingPathComponent("Reports-live")
+        // The catalogue before: the copy of Cockpit's imported in 0.5 (origin cockpit), a tape AlphaReplica wrote.
+        if let c = try? TapeCatalog(url: FolderTapeDriver.catalogueURL(library: lib)) {
+            try? c.upsertTape("ARCLTO8_901", generation: 8, capacity: 0, origin: "cockpit")
+            try? c.addFiles([.init(tape: "ARCLTO8_901", path: "OLD/a.mov", size: 10, modified: nil, xxh64: nil, xxh128: nil)])
+            try? c.upsertTape("ARCLTO8_050", generation: 8, capacity: 0, origin: "replica")
+            try? c.addFiles([.init(tape: "ARCLTO8_050", path: "MINE/b.mov", size: 20, modified: nil, xxh64: nil, xxh128: nil)])
+        }
+        let cockpit = StandInCockpit()
+        var lines: [CockpitCatalogue.Line] = []
+        for (rel, n) in [("FILM_Z/RUSHES/A001.mov", 300_000), ("FILM_Z/RUSHES/A002.mov", 1_234), ("FILM_Z/notes.txt", 12)] {
+            let u = lib.appendingPathComponent("ARCLTO8_900").appendingPathComponent(rel)
+            try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data([UInt8]((0..<n).map { UInt8(($0 * 7 + rel.count) % 251) })).write(to: u)
+            lines.append(.init(path: rel, size: UInt64(n), mtime: nil, xxh64: (try? FileHasher.hash(url: u, algorithms: [.xxh64]))?[.xxh64], xxh128: nil))
+        }
+        cockpit.lines = ["ARCLTO8_900": lines, "ARCLTO8_901": [.init(path: "OLD/a.mov", size: 10, mtime: nil, xxh64: nil, xxh128: nil)],
+                         "ARCLTO8_050": [.init(path: "MINE/b.mov", size: 20, mtime: nil, xxh64: nil, xxh128: nil)]]
+        cockpit.volumes = cockpit.lines.keys.sorted().map { v in
+            .init(name: v, kind: "lto", generation: 8, files: cockpit.lines[v]!.count, bytes: cockpit.lines[v]!.reduce(0) { $0 + ($1.size ?? 0) },
+                  fingerprint: "f1", catalogued: nil)
+        }
+        let t = TapeModel(app: m, catalogURL: tmp.appendingPathComponent("live-tapes.sqlite"))
+        t.liveSourceOverride = cockpit
+        wait(m, seconds: 20) { t.catalog != nil && t.catalogueStatus == nil }
+        t.refreshCockpitLive(force: true)
+        wait(m, seconds: 20) { t.cockpitLive && t.removingCockpitCopy == nil && !t.tapes.contains { $0.origin == "cockpit" } }
+        ok = check(t.cockpitTapes.map(\.name) == ["ARCLTO8_900", "ARCLTO8_901"] && t.tapes.map(\.name) == ["ARCLTO8_050"]
+                   && t.findTapes.map(\.name) == ["ARCLTO8_050"],
+                   "Cockpit's tapes are listed live, a tape this Mac wrote stays its own, the copy imported before leaves the catalogue") && ok
+        t.openTape("ARCLTO8_900")
+        wait(m, seconds: 10) { t.liveListing("ARCLTO8_900", "") != nil }
+        ok = check(t.liveListing("ARCLTO8_900", "")?.folders.map { "\($0.name) \($0.files)" } == ["FILM_Z 3"],
+                   "a Cockpit tape is browsed folder by folder, in Cockpit") && ok
+        t.closeTape()
+        t.query = "rushes"
+        t.searchSoon(delay: 0)
+        let rushes = RestoreSelection.Item(tape: "ARCLTO8_900", path: "FILM_Z/RUSHES", isFolder: true)
+        wait(m, seconds: 10) { !t.searching && t.itemTotals[rushes] != nil }
+        ok = check(t.searchHits.folders == [.init(tape: "ARCLTO8_900", path: "FILM_Z/RUSHES")] && t.itemTotals[rushes]?.files == 2,
+                   "a search finds Cockpit's folders in Cockpit, with their size") && ok
+        t.toggle(rushes)
+        let back = tmp.appendingPathComponent("RESTORED-LIVE")
+        t.restoreSelected(to: back)
+        wait(m, seconds: 10) { t.jobs.contains { $0.expectedFiles?.count == 2 } }
+        t.simulatedLoad = "ARCLTO8_900"
+        wait(m, seconds: 30) { t.log.contains { $0.text.hasPrefix("Restored") || $0.text.contains("NOT verified") } && t.busy == nil }
+        ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("FILM_Z/RUSHES/A001.mov").path)
+                   && !FileManager.default.fileExists(atPath: back.appendingPathComponent("FILM_Z/notes.txt").path)
+                   && t.log.contains { $0.text.hasPrefix("Restored 2 files") && $0.text.contains("verified against Cockpit's catalogue") }
+                   && (try? t.catalog?.tape("ARCLTO8_900")) == .some(nil),
+                   "a restore from a tape only Cockpit knows is checked against what Cockpit gave; nothing is written in the catalogue") && ok
+        if !ok { for l in t.log { print("   log: \(l.text)") } }
+        return ok
+    }
+
     static func tapeFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
         var ok = true
         var s = AppSettings()

@@ -69,6 +69,11 @@ public final class TapeCatalog {
         /// When AlphaReplica last formatted or erased the tape; nil when it does not know (formatted by
         /// another tool, or before 0.3). Everything the tape held before is gone.
         public var formatted: Date?
+        public init(name: String, generation: Int?, capacity: UInt64, used: UInt64, fileCount: Int, origin: String,
+                    location: String, updated: Date, formatted: Date?) {
+            self.name = name; self.generation = generation; self.capacity = capacity; self.used = used; self.fileCount = fileCount
+            self.origin = origin; self.location = location; self.updated = updated; self.formatted = formatted
+        }
     }
 
     /// How `addFiles` treats a path the catalogue already lists.
@@ -509,7 +514,7 @@ public final class TapeCatalog {
 
     /// Paths are kept in Unicode's composed form (NFC, as LTFS stores names): one file named in
     /// either form is one row.
-    static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping }
+    public static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping }
 
     /// Whether `path` is stored as its NFC form, byte for byte (Swift's `==` takes both forms as equal).
     static func isNFC(_ path: String) -> Bool { key(path).utf8.elementsEqual(path.utf8) }

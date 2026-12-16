@@ -164,6 +164,7 @@ public enum TapeSearch {
         public var tape: String
         public var path: String
         public var name: String { (path as NSString).lastPathComponent }
+        public init(tape: String, path: String) { self.tape = tape; self.path = path }
     }
 
     public struct Hits: Equatable, Sendable {

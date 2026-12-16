@@ -466,13 +466,15 @@ public enum TapeRestore {
     /// (that mount checks it: a different volume is not read). A cartridge ejected into the drive's
     /// mouth is loaded again only if it is the tape AlphaReplica ejected under this name
     /// (`TapeLook.prepareForJob`). `tookOver`: the caller took the drive over from its browse mount
-    /// and holds it (only it passes true).
+    /// and holds it (only it passes true). `expected`: the files the restore is checked against when
+    /// they do not come from the catalogue (a planner's volume consulted live, docs/bridge.md § 1c).
     public static func restore(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
                                destination: URL, eject: Bool = false, identified: Bool = false, tookOver: Bool = false,
+                               expected: [TapeCatalog.FileRow]? = nil,
                                onEvent: @escaping (CopyEvent) -> Void = { _ in }) throws -> Result {
         try TapeLook.prepareForJob(driver: driver, drive: drive, tape: tape, tookOver: tookOver)
         var result = try restoreClaimed(paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog,
-                                        destination: destination, identified: identified, onEvent: onEvent)
+                                        destination: destination, identified: identified, expected: expected, onEvent: onEvent)
         // The eject comes once the restore's claim is given back (an eject claims the drive exclusively).
         if eject { ejectIfDue(&result, tape: tape, drive: drive, driver: driver) }
         return result
@@ -491,7 +493,8 @@ public enum TapeRestore {
     }
 
     private static func restoreClaimed(paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
-                                       destination: URL, identified: Bool, onEvent: @escaping (CopyEvent) -> Void) throws -> Result {
+                                       destination: URL, identified: Bool, expected: [TapeCatalog.FileRow]?,
+                                       onEvent: @escaping (CopyEvent) -> Void) throws -> Result {
         try driver.claim(drive: drive)
         defer { driver.release(drive: drive) }
         if !identified {
@@ -501,7 +504,7 @@ public enum TapeRestore {
         // Read-only: a restore never writes to the tape.
         let root = try driver.mount(drive: drive, readOnly: true)
         var result: Result
-        do { result = try restoreMounted(root: root, paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog, destination: destination, onEvent: onEvent) }
+        do { result = try restoreMounted(root: root, paths: paths, tape: tape, drive: drive, driver: driver, catalog: catalog, expected: expected, destination: destination, onEvent: onEvent) }
         catch {
             // The unmount's own failure is said with the restore's, never swallowed.
             do { try driver.unmount(drive: drive) } catch let u { throw StillMounted(error: error, unmountError: u, tape: tape, drive: drive, root: root) }
@@ -516,9 +519,9 @@ public enum TapeRestore {
     }
 
     private static func restoreMounted(root: URL, paths: [String], tape: String, drive: String, driver: TapeDriver, catalog: TapeCatalog,
-                                       destination: URL, onEvent: @escaping (CopyEvent) -> Void) throws -> Result {
+                                       expected given: [TapeCatalog.FileRow]?, destination: URL, onEvent: @escaping (CopyEvent) -> Void) throws -> Result {
         try driver.verifyMount(drive: drive, root: root, tape: tape, writable: false)
-        let expected = try catalog.files(onTape: tape)
+        let expected = try given ?? catalog.files(onTape: tape)
         let byPath = Dictionary(expected.map { (TapeCatalog.key($0.path), $0) }, uniquingKeysWith: { a, _ in a })
         // Hash with what the catalogue has: xxh128 for our tapes, xxh64 for Canister's.
         var algos: [HashAlgorithm] = [.xxh128]

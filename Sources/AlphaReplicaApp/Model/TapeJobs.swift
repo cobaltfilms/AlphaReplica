@@ -116,6 +116,9 @@ final class TapeJob: ObservableObject, Identifiable {
     var restoreFiles: [TapeCatalog.FileRow] = []
     /// What the restore reads: folders whole and files (nil-empty: `restoreFiles`' paths).
     var restorePaths: [String] = []
+    /// What the restored files are checked against when it is not the catalogue: a Cockpit tape
+    /// consulted live, what Cockpit gave when the restore was queued (docs/bridge.md § 1c).
+    var expectedFiles: [TapeCatalog.FileRow]?
     var destination: URL?
     var requestedBy: String?
     /// A restore's result in words (VERIFIED line).

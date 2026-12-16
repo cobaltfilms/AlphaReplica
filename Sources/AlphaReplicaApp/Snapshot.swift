@@ -641,7 +641,7 @@ enum Snapshot {
                 t.jobs.insert(r, at: 0)
                 t.say("Cockpit asks for a restore from ARCLTO8_115: insert it in a free drive.", .warning)
             }
-        case "browse", "search":
+        case "browse", "search", "cockpit":
             // Find & restore: a tape's folders (browse), or a search showing folders once (search).
             var rows: [TapeCatalog.FileRow] = []
             for (film, days) in [("ProjetExemple", 4), ("CourtMetrage", 2)] {
@@ -661,7 +661,20 @@ enum Snapshot {
             t.reloadTapes()
             t.driveStates["1"]?.holds = .ejected("ARCLTO8_116")
             t.trees["ARCLTO8_115"] = TapeTree(tape: "ARCLTO8_115", rows: rows)
-            if tapeDemo == "browse" {
+            if tapeDemo == "cockpit" {
+                // Cockpit consulted live (docs/bridge.md § 1c): its tapes above this Mac's.
+                t.cockpitVolumes = [("ARCLTO7_024", 1_874_002, 5_700_000_000_000), ("ARCLTO8_073", 912_330, 11_200_000_000_000),
+                                    ("ARCLTO8_101", 48_211, 9_400_000_000_000)].map {
+                    .init(name: $0.0, kind: "lto", generation: TapeName.generation($0.0), files: $0.1, bytes: $0.2, fingerprint: "f", catalogued: nil)
+                }
+                // Nothing asked of a real Cockpit: a list under way is not taken.
+                t.cockpitLiveGeneration += 1
+                t.cockpitLiveChecking = false
+                t.cockpitLiveChecked = Date()
+                t.cockpitLiveProblem = nil
+                t.cockpitLive = true
+                t.applyCockpitVolumes()
+            } else if tapeDemo == "browse" {
                 t.browseTape = "ARCLTO8_115"
                 t.browsePath = "ProjetExemple/RUSHES"
                 t.toggle(.init(tape: "ARCLTO8_115", path: "ProjetExemple/RUSHES/DAY02", isFolder: true))

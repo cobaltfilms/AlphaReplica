@@ -1452,10 +1452,15 @@ Not every use needs a project: only OFFLOAD has one.
   catalogue over a million files, one or two characters are not searched (the index needs three). The
   search under way is stopped at the next keystroke (`sqlite3_interrupt`), on connections of its own.
   CLI: `replica catalog index`; `replica catalog search` uses the index when there is one.
-- **Cockpit is the reference** (Paul, 2026-12-16): FIND & RESTORE should ask Cockpit for its tapes live
-  (a search and a folder listing on the bridge, the hashes fetched for a restore) instead of importing a
-  copy of its catalogue, and the imported tapes then leave the local catalogue. Needs two routes on
-  Cockpit's side first. The local catalogue stays (AlphaReplica without Cockpit) and must keep scaling.
+- **Cockpit is the reference** ✅ 2026-12-16 (Paul): FIND & RESTORE asks Cockpit for its tapes live
+  (docs/bridge.md § 1c: `search`, `folder`, `files?under=`; Cockpit's PR #555) instead of importing a copy
+  of its catalogue. A Cockpit without those routes is still imported (§ 1b). Once Cockpit answers live, the
+  tapes imported before (origin `cockpit`) leave the local catalogue in the background; a tape this Mac
+  wrote or read stays its own and is searched locally. A restore from a Cockpit tape asks Cockpit for the
+  files of what is ticked (with their xxh64) when queued and is checked against them; nothing of it is
+  written into the catalogue. Code: `ReplicaCockpit/CockpitLive.swift`, `TapeModel+CockpitLive.swift`.
+  Open: Cockpit names some volumes after NeoFinder's catalogue (`ARCLTO7_024(ltfs)`, `… !FAIL!`), not the
+  LTFS volume name a restore checks in the drive.
 - **Import from other software** (Paul, 2026-12-16, planned): a compatibility layer to import the
   catalogues of other archiving tools and formats (Canister's is the first), to ease the move to
   AlphaReplica for those who have no Cockpit.

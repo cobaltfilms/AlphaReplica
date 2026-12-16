@@ -262,8 +262,9 @@ no longer has gives no line. `400` for an `under` that is empty or not a valid p
 
 ### What AlphaReplica does with it
 
-**Status (2026-12-16):** Cockpit's side is PR #555 on Cockpit's repository; AlphaReplica's side is not
-written yet (it still imports with § 1b). What follows is what it will do.
+**Status (2026-12-16):** Cockpit's side is PR #555 on Cockpit's repository; AlphaReplica's side is
+`ReplicaCockpit/CockpitLive.swift` and `TapeModel+CockpitLive.swift`. A planner that answers `catalogue`
+but not `folder` (404) is imported with § 1b as before.
 
 
 - With a planner address set, FIND & RESTORE lists the planner's volumes (`catalogue`) beside its

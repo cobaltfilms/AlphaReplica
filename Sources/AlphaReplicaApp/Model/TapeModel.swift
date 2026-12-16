@@ -146,6 +146,35 @@ final class TapeModel: ObservableObject {
     @Published private(set) var cockpitImportStop: StopFlag?
     /// When Cockpit's catalogue was last imported in this run (Settings, FIND & RESTORE).
     @Published var lastCockpitImport: Date?
+    // Cockpit consulted live (docs/bridge.md § 1c; Paul, 2026-12-16: "c'est Cockpit la référence").
+    /// Cockpit's LTO tapes, searched and browsed in Cockpit itself. Empty: no Cockpit, or one that
+    /// only gives its catalogue to import (§ 1b). A tape this Mac's catalogue records under the same
+    /// name (AlphaReplica wrote or read it) is left out: its own record is searched.
+    @Published var cockpitTapes: [TapeCatalog.Tape] = []
+    /// Cockpit answers the live calls.
+    @Published var cockpitLive = false
+    /// Why Cockpit's tapes could not be listed just now (FIND & RESTORE).
+    @Published var cockpitLiveProblem: String?
+    /// Folders of Cockpit's tapes listed so far: tape → folder path → what it holds.
+    @Published var liveFolders: [String: [String: CockpitLive.Listing]] = [:]
+    /// A folder Cockpit could not list: tape + "\u{1}" + path → why.
+    @Published var liveFolderProblems: [String: String] = [:]
+    /// The last search in Cockpit: it had more matches than it gave / why it failed.
+    @Published var cockpitSearchMore = false
+    @Published var cockpitSearchProblem: String?
+    /// The copy of Cockpit's catalogue (imported before 0.6) leaving this Mac's catalogue.
+    @Published var removingCockpitCopy: (done: Int, total: Int)?
+    var liveFoldersAsked: Set<String> = []
+    var cockpitLiveChecked: Date?
+    var cockpitLiveChecking = false
+    var cockpitLiveGeneration = 0
+    var cockpitFingerprints: [String: String] = [:]
+    /// Cockpit's LTO volumes at the last list (`cockpitTapes` are those not this Mac's own).
+    var cockpitVolumes: [CockpitCatalogue.Volume] = []
+    /// Restores whose files are being asked from Cockpit.
+    @Published var liveRestoresPreparing = 0
+    /// The self-test's stand-in for Cockpit.
+    var liveSourceOverride: CockpitLive.Source?
     /// Tapes being read into the catalogue (Read its contents), by drive, and what each read is at.
     private var readers: [String: ReaderBox] = [:]
     @Published var readStatus: [String: String] = [:]
@@ -317,6 +346,7 @@ final class TapeModel: ObservableObject {
 
     func reloadTapes() {
         tapes = (try? catalog?.tapes()) ?? []
+        applyCockpitVolumes()
         revisions = (try? catalog?.revisions()) ?? [:]
         // A tape written, erased or imported since it was opened is read again when opened next.
         for (name, tree) in trees {
@@ -324,12 +354,14 @@ final class TapeModel: ObservableObject {
             if now?.fileCount != tree.folder("")?.files || now?.used != tree.folder("")?.bytes { trees[name] = nil }
         }
         // A tape gone from the catalogue (erased under another name, another catalogue): closed, unticked.
-        let names = Set(tapes.map(\.name))
-        if let t = browseTape { if names.contains(t) { loadTree(t) } else { closeTape() } }
+        let local = Set(tapes.map(\.name)), names = local.union(cockpitTapes.map(\.name))
+        if let t = browseTape { if isLive(t) { } else if local.contains(t) { loadTree(t) } else { closeTape() } }
         for t in restoreSelection.tapes where !names.contains(t) { restoreSelection.removeAll(onTape: t) }
         for i in restoreSelection.items { itemTotals[i] = totals(of: i) }
         erasedNames = ((try? catalog?.erasedTapes()) ?? []).map(\.name)
         refreshSearchIndex()
+        refreshCockpitLive()
+        removeCockpitCopy()
     }
 
     /// Brings the search index up to date in the background: each tape new or changed since it was
@@ -388,16 +420,24 @@ final class TapeModel: ObservableObject {
     func searchSoon(delay: Double = 0.2) {
         let ticket = searchTicket.next()
         stopSearches()
-        let q = query, tape = browseTape, names = tapes.map(\.name), revs = revisions, store = searchStore
+        let q = query, tape = browseTape, names = findTapes.map(\.name), revs = revisions, store = searchStore
         guard let c = catalog, !q.trimmingCharacters(in: .whitespaces).isEmpty else { searching = false; showSearch(.init(), query: q); return }
         searching = true
         let current = searchTicket
+        // Cockpit's tapes are searched in Cockpit (docs/bridge.md § 1c), at the same time.
+        let live = liveSearchPlan(tape: tape)
         Task.detached(priority: .userInitiated) {
             if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1e9)) }
             guard current.isCurrent(ticket) else { return }
-            let found = Self.runSearch(store?.catalog ?? c, index: store?.index, revisions: revs, query: q, tape: tape, tapes: names,
-                                       isCancelled: { !current.isCurrent(ticket) })
-            await MainActor.run { if current.isCurrent(ticket) { self.searching = false; self.showSearch(found, query: q) } }
+            async let inCockpit = Self.searchCockpit(live, query: q, tape: tape)
+            var found = live?.onlyCockpit == true ? Found()
+                : Self.runSearch(store?.catalog ?? c, index: store?.index, revisions: revs, query: q, tape: tape, tapes: names,
+                                 isCancelled: { !current.isCurrent(ticket) })
+            let fromCockpit = await inCockpit
+            guard current.isCurrent(ticket) else { return }
+            Self.merge(fromCockpit, into: &found)
+            let result = found
+            await MainActor.run { if current.isCurrent(ticket) { self.searching = false; self.showSearch(result, query: q) } }
         }
     }
 
@@ -414,6 +454,9 @@ final class TapeModel: ObservableObject {
         var cut: [String] = []
         var totals: [RestoreSelection.Item: TotalPair] = [:]
         var tooShort = false
+        /// Cockpit had more matches than it gave; why Cockpit was not searched.
+        var cockpitMore = false
+        var cockpitProblem: String?
     }
     typealias TotalPair = (bytes: UInt64, files: Int)
 
@@ -461,14 +504,17 @@ final class TapeModel: ObservableObject {
         searchCut = found.cut
         searchHits = found.hits
         searchTooShort = found.tooShort
+        cockpitSearchMore = found.cockpitMore
+        cockpitSearchProblem = found.cockpitProblem
         for (k, v) in found.totals { itemTotals[k] = v }
+        fillLiveFolderTotals(found.hits.folders)
     }
 
     /// Tapes whose name holds the search (a tape named in the field, "ARCLTO8_115/" too).
     var tapesMatchingQuery: [TapeCatalog.Tape] {
         let q = TapeTree.clean(query.trimmingCharacters(in: .whitespaces))
         guard !q.isEmpty, browseTape == nil else { return [] }
-        return tapes.filter { $0.name.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+        return (findTapes + cockpitTapes).filter { $0.name.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
     }
 
     /// Opens `tape` at `path` in Find & restore; its folders are read from the catalogue once.
@@ -477,11 +523,11 @@ final class TapeModel: ObservableObject {
         browsePath = TapeTree.clean(path)
         restoreTabRequest += 1
         if !query.isEmpty { query = ""; showSearch(.init(), query: "") }
-        loadTree(tape)
+        if isLive(tape) { loadLiveFolder(tape, browsePath) } else { loadTree(tape) }
     }
 
     private func loadTree(_ tape: String) {
-        guard trees[tape] == nil, let c = catalog else { return }
+        guard trees[tape] == nil, !isLive(tape), let c = catalog else { return }
         Task.detached(priority: .userInitiated) {
             do {
                 let tree = TapeTree(tape: tape, rows: try c.files(onTape: tape))
@@ -499,6 +545,7 @@ final class TapeModel: ObservableObject {
 
     /// The size and file count of an item: from the tape's folders when opened, else the catalogue.
     func totals(of item: RestoreSelection.Item) -> TotalPair {
+        if isLive(item.tape) { return liveTotals(item) ?? itemTotals[item] ?? (0, 0) }
         if let t = trees[item.tape] {
             if item.isFolder, let f = t.folder(item.path) { return (f.bytes, f.files) }
             if !item.isFolder, let f = t.file(item.path) { return (f.size, 1) }
@@ -1884,6 +1931,10 @@ final class TapeModel: ObservableObject {
         guard let catalog = catalogueFor("Restore") else { return }
         guard !restoreSelection.isEmpty else { say("Tick the folders or files to restore.", .warning); return }
         for tape in restoreSelection.tapes {
+            if isLive(tape) {
+                queueLiveRestore(tape, items: restoreSelection.items.filter { $0.tape == tape }, to: destination)
+                continue
+            }
             let tree: TapeTree
             if let t = trees[tape] { tree = t }
             else {
@@ -1894,21 +1945,28 @@ final class TapeModel: ObservableObject {
             guard !paths.isEmpty, !files.isEmpty else {
                 say("Restore from \(tape): the catalogue lists none of what was ticked any more.", .warning); continue
             }
-            let total = files.reduce(UInt64(0)) { $0 + $1.size }
-            let job = TapeJob(kind: .restore, mode: .single, tapes: [tape], drives: [],
-                              items: [TapeSession.Unit(name: "restore", source: destination, pathOnTape: "", bytes: total)], isNew: [false],
-                              phase: .waiting("Insert \(tape) in a free drive"))
-            job.restoreFiles = files
-            job.restorePaths = paths
-            job.destination = destination
-            jobs.insert(job, at: 0)
-            tryStartWaiting()
-            if job.phase.isWaiting {
-                say("Restore of \(files.count) file\(files.count == 1 ? "" : "s") from \(tape): insert \(tape) in a free drive.", .warning)
-                ensureWaitTimer()
-            }
+            queueRestore(tape: tape, paths: paths, files: files, expected: nil, to: destination)
         }
         restoreSelection.removeAll()
+    }
+
+    /// One restore job: `files` are what it reads, `expected` what they are checked against when it
+    /// is not the catalogue (a Cockpit tape: what Cockpit gave).
+    func queueRestore(tape: String, paths: [String], files: [TapeCatalog.FileRow], expected: [TapeCatalog.FileRow]?, to destination: URL) {
+        let total = files.reduce(UInt64(0)) { $0 + $1.size }
+        let job = TapeJob(kind: .restore, mode: .single, tapes: [tape], drives: [],
+                          items: [TapeSession.Unit(name: "restore", source: destination, pathOnTape: "", bytes: total)], isNew: [false],
+                          phase: .waiting("Insert \(tape) in a free drive"))
+        job.restoreFiles = files
+        job.restorePaths = paths
+        job.expectedFiles = expected
+        job.destination = destination
+        jobs.insert(job, at: 0)
+        tryStartWaiting()
+        if job.phase.isWaiting {
+            say("Restore of \(files.count) file\(files.count == 1 ? "" : "s") from \(tape): insert \(tape) in a free drive.", .warning)
+            ensureWaitTimer()
+        }
     }
 
     private func runRestore(_ job: TapeJob) {
@@ -1926,7 +1984,7 @@ final class TapeModel: ObservableObject {
         driveStates[d]?.activity = .restoring
         job.phase = .restoring
         startTicker()
-        let drv = driver, paths = job.restorePaths.isEmpty ? job.restoreFiles.map(\.path) : job.restorePaths
+        let drv = driver, paths = job.restorePaths.isEmpty ? job.restoreFiles.map(\.path) : job.restorePaths, expected = job.expectedFiles
         say("Drive \(d) · \(tape): restoring \(job.restoreFiles.count) file\(job.restoreFiles.count == 1 ? "" : "s") to \(destination.path)")
         Task.detached(priority: .userInitiated) {
             var handed = false
@@ -1943,7 +2001,7 @@ final class TapeModel: ObservableObject {
                 // loading anything) whether it came out. A failed restore leaves the tape in the drive.
                 r = Result {
                     try TapeRestore.restore(paths: paths, tape: tape, drive: d, driver: drv, catalog: catalog, destination: destination,
-                                            identified: identified, tookOver: handed) { e in
+                                            identified: identified, tookOver: handed, expected: expected) { e in
                         if case .progress(let p) = e { DispatchQueue.main.async { job.progress[0].update(item: "restore", p); job.currentFile = p.currentFile } }
                     }
                 }
@@ -1955,8 +2013,8 @@ final class TapeModel: ObservableObject {
                 TapeRestore.ejectIfDue(&res, tape: tape, drive: d, driver: drv)
                 r = .success(res)
             }
-            let result = r
-            await MainActor.run { self.restored(job, drive: d, result, browseMountKept: mountKept) }
+            let result = r, kept = mountKept
+            await MainActor.run { self.restored(job, drive: d, result, browseMountKept: kept) }
         }
     }
 
@@ -1973,22 +2031,24 @@ final class TapeModel: ObservableObject {
         switch r {
         case .success(let res):
             ejected = res.ejected
-            let unchecked = res.withoutHash > 0 ? " (\(res.withoutHash) without a hash in the catalogue: checked against the tape only)" : ""
+            // A Cockpit tape consulted live is checked against what Cockpit gave (docs/bridge.md § 1c).
+            let ref = job.expectedFiles != nil ? "Cockpit's catalogue" : "the catalogue"
+            let unchecked = res.withoutHash > 0 ? " (\(res.withoutHash) without a hash in \(ref): checked against the tape only)" : ""
             if res.isVerified {
                 job.phase = .sealed(Date())
-                job.summary = "\(res.copy.fileCount) files restored to \(job.destination?.path ?? "") and verified against the catalogue\(unchecked)"
-                say("Restored \(res.copy.fileCount) files from \(tape) to \(job.destination?.path ?? ""), verified against the catalogue\(unchecked)")
+                job.summary = "\(res.copy.fileCount) files restored to \(job.destination?.path ?? "") and verified against \(ref)\(unchecked)"
+                say("Restored \(res.copy.fileCount) files from \(tape) to \(job.destination?.path ?? ""), verified against \(ref)\(unchecked)")
             } else {
                 let why = !res.catalogMismatches.isEmpty ? "\(res.catalogMismatches.count) file\(res.catalogMismatches.count == 1 ? "" : "s") differ from what was archived"
-                    : !res.notRestored.isEmpty ? "\(res.notRestored.count) file\(res.notRestored.count == 1 ? "" : "s") the catalogue lists did not come back"
-                    : !res.notInCatalogue.isEmpty ? "\(res.notInCatalogue.count) file\(res.notInCatalogue.count == 1 ? " is" : "s are") on the tape but not in the catalogue"
+                    : !res.notRestored.isEmpty ? "\(res.notRestored.count) file\(res.notRestored.count == 1 ? "" : "s") \(ref) lists did not come back"
+                    : !res.notInCatalogue.isEmpty ? "\(res.notInCatalogue.count) file\(res.notInCatalogue.count == 1 ? " is" : "s are") on the tape but not in \(ref)"
                     : res.nothingFound ? "nothing of what was asked is on the tape" : "the copy is not sealed"
                 job.phase = .failed("Not verified: \(why)")
                 say("Restore from \(tape) is NOT verified (\(why)); \(tape) stays in drive \(d)", .error)
                 for m in res.catalogMismatches.prefix(10) { say("✗ \(m) differs from what was archived", .error) }
-                for m in res.notRestored.prefix(10) { say("✗ \(m) is in the catalogue but was not restored", .error) }
+                for m in res.notRestored.prefix(10) { say("✗ \(m) is in \(ref) but was not restored", .error) }
                 for m in res.notInCatalogue.prefix(10) {
-                    say("! \(m) was restored and checked against the tape, but the catalogue does not list it (an item never sealed?)", .warning)
+                    say("! \(m) was restored and checked against the tape, but \(ref) does not list it (an item never sealed?)", .warning)
                 }
             }
             for w in res.copy.warnings.prefix(20) { say(w, .warning) }

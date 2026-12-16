@@ -48,9 +48,10 @@ struct ArchivePane: View {
     var body: some View {
         VStack(spacing: 0) {
             let total = tape.units.reduce(UInt64(0)) { $0 + $1.bytes }
+            let findCount = tape.findTapes.count + tape.cockpitTapes.count
             PaneHeader(tabs: ["To archive", "Find & restore"], selected: $tab,
                        note: tab == 0 ? "\(tape.units.count) film\(tape.units.count == 1 ? "" : "s") · \(ByteCount.format(total))"
-                                                     : "\(tape.tapes.count) tape\(tape.tapes.count == 1 ? "" : "s")")
+                                                     : "\(findCount) tape\(findCount == 1 ? "" : "s")")
             CatalogueNotice()
             if tab == 0 { toArchive } else { FindAndRestore() }
         }
@@ -318,10 +319,19 @@ struct FindAndRestore: View {
     }
 
     @ViewBuilder var tapeList: some View {
-        SectionLabel(title: "Tapes", note: "\(tape.tapes.count)")
-        if tape.cockpit != nil { CockpitImportRow() }
-        ForEach(tape.tapes, id: \.name) { t in RestoreTapeRow(t: t) }
-        if tape.tapes.isEmpty {
+        let own = tape.findTapes
+        if tape.cockpit != nil && !tape.cockpitLive { CockpitImportRow() }
+        if tape.cockpitLive || tape.cockpitLiveProblem != nil {
+            SectionLabel(title: "Cockpit", note: "\(tape.cockpitTapes.count)")
+            CockpitLiveRow()
+            ForEach(tape.cockpitTapes, id: \.name) { t in RestoreTapeRow(t: t) }
+        }
+        SectionLabel(title: tape.cockpitLive ? "This Mac's catalogue" : "Tapes", note: "\(own.count)")
+        ForEach(own, id: \.name) { t in RestoreTapeRow(t: t) }
+        if tape.cockpitLive && own.isEmpty {
+            Text("No tape AlphaReplica wrote or read yet.")
+                .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+        } else if own.isEmpty {
             Text(tape.cockpit != nil
                  ? "No tape in the catalogue yet. Import Cockpit's catalogue above to restore the tapes it knows."
                  : "No tape in the catalogue yet. Tapes Canister wrote: Preferences › Tape › Import Canister's catalogues.")
@@ -330,7 +340,24 @@ struct FindAndRestore: View {
     }
 
     @ViewBuilder func folderContents(_ name: String) -> some View {
-        if let tree = tape.trees[name] {
+        if tape.isLive(name) {
+            if let l = tape.liveListing(name, tape.browsePath) {
+                ForEach(l.folders, id: \.path) { f in RestoreFolderRow(tapeName: name, folder: f, showTape: false) }
+                ForEach(l.files, id: \.path) { f in RestoreFileRow(row: f, showTape: false) }
+                if l.folders.isEmpty && l.files.isEmpty {
+                    Text("Cockpit lists nothing here.").font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+                }
+            } else if let why = tape.liveFolderProblems[name + "\u{1}" + tape.browsePath] {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(why).font(Theme.ui(11.5)).foregroundStyle(Theme.warn).fixedSize(horizontal: false, vertical: true)
+                    Button("Try again") { tape.loadLiveFolder(name, tape.browsePath) }.buttonStyle(ConsoleButtonStyle(small: true))
+                }
+                .padding(14)
+            } else {
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Asking Cockpit what \(tape.browsePath.isEmpty ? name : (tape.browsePath as NSString).lastPathComponent) holds…") }
+                    .font(Theme.ui(11.5)).foregroundStyle(Theme.t3).padding(14)
+            }
+        } else if let tree = tape.trees[name] {
             let folders = tree.folders(in: tape.browsePath), files = tree.files(in: tape.browsePath)
             ForEach(folders, id: \.path) { f in RestoreFolderRow(tapeName: name, folder: f, showTape: false) }
             ForEach(files, id: \.path) { f in RestoreFileRow(row: f, showTape: false) }
@@ -365,6 +392,13 @@ struct FindAndRestore: View {
         if !tape.searchCut.isEmpty {
             Text("So many files match on \(tape.searchCut.joined(separator: ", ")) that only the first \((tape.browseTape == nil ? TapeModel.perTapeLimit : TapeModel.searchLimit).formatted()) of \(tape.searchCut.count == 1 ? "it" : "each") are shown. Open the tape, or search a longer name.")
                 .font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
+        }
+        if tape.cockpitSearchMore {
+            Text("Cockpit has more matches than the first \(TapeModel.liveSearchLimit.formatted()) shown. Search a longer name, or open the tape.")
+                .font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
+        }
+        if let why = tape.cockpitSearchProblem {
+            Text(why).font(Theme.ui(11)).foregroundStyle(Theme.warn).padding(12).fixedSize(horizontal: false, vertical: true)
         }
         if tape.searchTooShort {
             Text("Type at least 3 characters to search the files of every tape.")
@@ -418,9 +452,34 @@ enum TapeOrigin {
         switch origin {
         case "replica": return "Replica"
         case "canister": return "Canister"
-        case "cockpit": return "Cockpit"
+        case "cockpit", CockpitLive.origin: return "Cockpit"
         default: return origin.capitalized
         }
+    }
+}
+
+/// FIND & RESTORE, when Cockpit answers live (docs/bridge.md § 1c): its tapes are searched and browsed
+/// in Cockpit itself. What it says when it cannot be reached; the copy imported before, leaving.
+struct CockpitLiveRow: View {
+    @EnvironmentObject var tape: TapeModel
+    var body: some View {
+        HStack(spacing: 8) {
+            Pill(text: "Live", style: tape.cockpitLiveProblem == nil ? .accent : .neutral)
+            Text(status)
+                .font(Theme.ui(10.5)).foregroundStyle(tape.cockpitLiveProblem == nil ? Theme.t3 : Theme.warn)
+                .lineLimit(2).truncationMode(.middle)
+            Spacer(minLength: 4)
+            Button("Refresh") { tape.refreshCockpitLive(force: true) }
+                .help("List Cockpit's tapes again")
+        }
+        .buttonStyle(ConsoleButtonStyle(small: true))
+        .padding(.horizontal, 12).padding(.vertical, 6)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.hairline).frame(height: 1) }
+    }
+    var status: String {
+        if let why = tape.cockpitLiveProblem { return why }
+        if let r = tape.removingCockpitCopy { return "Removing the copy of Cockpit's catalogue from this Mac: \(r.done) of \(r.total) tapes" }
+        return "Searched and browsed in Cockpit, the reference"
     }
 }
 

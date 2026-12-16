@@ -27,6 +27,9 @@ public struct CockpitCatalogue: Sendable {
         public var mtime: Date?
         public var xxh64: String?
         public var xxh128: String?
+        public init(path: String, size: UInt64?, mtime: Date?, xxh64: String?, xxh128: String?) {
+            self.path = path; self.size = size; self.mtime = mtime; self.xxh64 = xxh64; self.xxh128 = xxh128
+        }
     }
 
     public struct Page: Decodable, Sendable {
@@ -34,6 +37,9 @@ public struct CockpitCatalogue: Sendable {
         public var fingerprint: String
         public var files: [Line]
         public var next: String?
+        public init(volume: String, fingerprint: String, files: [Line], next: String?) {
+            self.volume = volume; self.fingerprint = fingerprint; self.files = files; self.next = next
+        }
     }
 
     /// Where the pages come from: the planner over HTTP, or a test double.
