@@ -126,6 +126,17 @@ extension CockpitLive {
     /// Origin of a tape consulted live in the planner (FIND & RESTORE's pill): not a catalogue row.
     public static let origin = "cockpit-live"
 
+    /// The LTFS volume name a planner's volume is read under: its name without the "(ltfs)" a
+    /// NeoFinder catalogue added (Paul, 2026-12-16: `…_024(ltfs)` is the tape `…_024`). A restore
+    /// asks for, and checks in the drive, that name.
+    public static func ltfsName(_ name: String) -> String {
+        var n = name.trimmingCharacters(in: .whitespaces)
+        if let r = n.range(of: "(ltfs)", options: [.caseInsensitive, .backwards, .anchored]) {
+            n = String(n[..<r.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        return n.isEmpty ? name : n
+    }
+
     /// A planner's LTO volume as FIND & RESTORE lists tapes.
     public static func tape(_ v: CockpitCatalogue.Volume) -> TapeCatalog.Tape {
         TapeCatalog.Tape(name: v.name, generation: v.generation, capacity: 0, used: v.bytes, fileCount: v.files, origin: origin,

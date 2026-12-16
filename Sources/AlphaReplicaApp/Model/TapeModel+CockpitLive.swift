@@ -221,7 +221,9 @@ extension TapeModel {
     /// now; the restore reads them and checks each against what Cockpit gave.
     func queueLiveRestore(_ tape: String, items: [RestoreSelection.Item], to destination: URL) {
         guard let source = liveSource else { say("Restore from \(tape): no Cockpit address any more. Nothing was done for it.", .error); return }
-        say("Restore from \(tape): asking Cockpit for the files of what is ticked…")
+        // The tape in the drive is named without the "(ltfs)" Cockpit's name may carry.
+        let label = CockpitLive.ltfsName(tape)
+        say("Restore from \(tape): asking Cockpit for the files of what is ticked…" + (label != tape ? " The tape is read as \(label)." : ""))
         liveRestoresPreparing += 1
         Task {
             defer { liveRestoresPreparing -= 1 }
@@ -229,13 +231,13 @@ extension TapeModel {
                 var parts: [(item: RestoreSelection.Item, rows: [TapeCatalog.FileRow])] = []
                 for i in items {
                     let lines = try await CockpitLive.files(from: source, volume: tape, under: i.path)
-                    parts.append((i, CockpitLive.rows(lines, tape: tape)))
+                    parts.append((i, CockpitLive.rows(lines, tape: label)))
                 }
                 let plan = CockpitLive.restorePlan(parts)
                 guard !plan.paths.isEmpty, !plan.files.isEmpty else {
                     say("Restore from \(tape): Cockpit lists none of what was ticked any more.", .warning); return
                 }
-                queueRestore(tape: tape, paths: plan.paths, files: plan.files, expected: plan.files, to: destination)
+                queueRestore(tape: label, paths: plan.paths, files: plan.files, expected: plan.files, to: destination)
             } catch {
                 say("Restore from \(tape): Cockpit did not give the files to restore (\(Self.plain(error))). Nothing was done for it.", .error)
             }

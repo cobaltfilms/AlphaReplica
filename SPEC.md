@@ -1460,7 +1460,8 @@ Not every use needs a project: only OFFLOAD has one.
   files of what is ticked (with their xxh64) when queued and is checked against them; nothing of it is
   written into the catalogue. Code: `ReplicaCockpit/CockpitLive.swift`, `TapeModel+CockpitLive.swift`.
   Open: Cockpit names some volumes after NeoFinder's catalogue (`ARCLTO7_024(ltfs)`, `… !FAIL!`), not the
-  LTFS volume name a restore checks in the drive.
+  LTFS volume name a restore checks in the drive. A restore reads such a tape without "(ltfs)" (Paul, option b);
+  other names (`… !FAIL!`, misspelt labels) are still refused by the drive check.
 - **Import from other software** (Paul, 2026-12-16, planned): a compatibility layer to import the
   catalogues of other archiving tools and formats (Canister's is the first), to ease the move to
   AlphaReplica for those who have no Cockpit.

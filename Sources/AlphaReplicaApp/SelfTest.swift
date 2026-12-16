@@ -562,7 +562,7 @@ enum SelfTest {
             try? Data([UInt8]((0..<n).map { UInt8(($0 * 7 + rel.count) % 251) })).write(to: u)
             lines.append(.init(path: rel, size: UInt64(n), mtime: nil, xxh64: (try? FileHasher.hash(url: u, algorithms: [.xxh64]))?[.xxh64], xxh128: nil))
         }
-        cockpit.lines = ["ARCLTO8_900": lines, "ARCLTO8_901": [.init(path: "OLD/a.mov", size: 10, mtime: nil, xxh64: nil, xxh128: nil)],
+        cockpit.lines = ["ARCLTO8_900(ltfs)": lines, "ARCLTO8_901": [.init(path: "OLD/a.mov", size: 10, mtime: nil, xxh64: nil, xxh128: nil)],
                          "ARCLTO8_050": [.init(path: "MINE/b.mov", size: 20, mtime: nil, xxh64: nil, xxh128: nil)]]
         cockpit.volumes = cockpit.lines.keys.sorted().map { v in
             .init(name: v, kind: "lto", generation: 8, files: cockpit.lines[v]!.count, bytes: cockpit.lines[v]!.reduce(0) { $0 + ($1.size ?? 0) },
@@ -573,19 +573,19 @@ enum SelfTest {
         wait(m, seconds: 20) { t.catalog != nil && t.catalogueStatus == nil }
         t.refreshCockpitLive(force: true)
         wait(m, seconds: 20) { t.cockpitLive && t.removingCockpitCopy == nil && !t.tapes.contains { $0.origin == "cockpit" } }
-        ok = check(t.cockpitTapes.map(\.name) == ["ARCLTO8_900", "ARCLTO8_901"] && t.tapes.map(\.name) == ["ARCLTO8_050"]
+        ok = check(t.cockpitTapes.map(\.name) == ["ARCLTO8_900(ltfs)", "ARCLTO8_901"] && t.tapes.map(\.name) == ["ARCLTO8_050"]
                    && t.findTapes.map(\.name) == ["ARCLTO8_050"],
                    "Cockpit's tapes are listed live, a tape this Mac wrote stays its own, the copy imported before leaves the catalogue") && ok
-        t.openTape("ARCLTO8_900")
-        wait(m, seconds: 10) { t.liveListing("ARCLTO8_900", "") != nil }
-        ok = check(t.liveListing("ARCLTO8_900", "")?.folders.map { "\($0.name) \($0.files)" } == ["FILM_Z 3"],
+        t.openTape("ARCLTO8_900(ltfs)")
+        wait(m, seconds: 10) { t.liveListing("ARCLTO8_900(ltfs)", "") != nil }
+        ok = check(t.liveListing("ARCLTO8_900(ltfs)", "")?.folders.map { "\($0.name) \($0.files)" } == ["FILM_Z 3"],
                    "a Cockpit tape is browsed folder by folder, in Cockpit") && ok
         t.closeTape()
         t.query = "rushes"
         t.searchSoon(delay: 0)
-        let rushes = RestoreSelection.Item(tape: "ARCLTO8_900", path: "FILM_Z/RUSHES", isFolder: true)
+        let rushes = RestoreSelection.Item(tape: "ARCLTO8_900(ltfs)", path: "FILM_Z/RUSHES", isFolder: true)
         wait(m, seconds: 10) { !t.searching && t.itemTotals[rushes] != nil }
-        ok = check(t.searchHits.folders == [.init(tape: "ARCLTO8_900", path: "FILM_Z/RUSHES")] && t.itemTotals[rushes]?.files == 2,
+        ok = check(t.searchHits.folders == [.init(tape: "ARCLTO8_900(ltfs)", path: "FILM_Z/RUSHES")] && t.itemTotals[rushes]?.files == 2,
                    "a search finds Cockpit's folders in Cockpit, with their size") && ok
         t.toggle(rushes)
         let back = tmp.appendingPathComponent("RESTORED-LIVE")
@@ -596,8 +596,8 @@ enum SelfTest {
         ok = check(FileManager.default.fileExists(atPath: back.appendingPathComponent("FILM_Z/RUSHES/A001.mov").path)
                    && !FileManager.default.fileExists(atPath: back.appendingPathComponent("FILM_Z/notes.txt").path)
                    && t.log.contains { $0.text.hasPrefix("Restored 2 files") && $0.text.contains("verified against Cockpit's catalogue") }
-                   && (try? t.catalog?.tape("ARCLTO8_900")) == .some(nil),
-                   "a restore from a tape only Cockpit knows is checked against what Cockpit gave; nothing is written in the catalogue") && ok
+                   && (try? t.catalog?.tape("ARCLTO8_900")) == .some(nil) && (try? t.catalog?.tape("ARCLTO8_900(ltfs)")) == .some(nil),
+                   "a restore from a tape only Cockpit knows (named with \"(ltfs)\" in Cockpit) reads the tape without it, is checked against what Cockpit gave; nothing is written in the catalogue") && ok
         if !ok { for l in t.log { print("   log: \(l.text)") } }
         return ok
     }

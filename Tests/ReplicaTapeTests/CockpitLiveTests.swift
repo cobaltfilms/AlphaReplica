@@ -151,6 +151,15 @@ final class CockpitLiveTests: XCTestCase {
         XCTAssertEqual(seq.paths, ["S/Plan.000001.dpx", "S/Plan.000002.dpx"])
     }
 
+    func testLTFSNameLeavesOutNeoFindersSuffix() {
+        XCTAssertEqual(CockpitLive.ltfsName("ARCLTO7_024(ltfs)"), "ARCLTO7_024")
+        XCTAssertEqual(CockpitLive.ltfsName("ARCLTO7_024 (LTFS) "), "ARCLTO7_024")
+        XCTAssertEqual(CockpitLive.ltfsName("ARCLTO8_116"), "ARCLTO8_116")
+        XCTAssertEqual(CockpitLive.ltfsName("ARCLTO7_023 !FAIL!"), "ARCLTO7_023 !FAIL!")
+        XCTAssertEqual(CockpitLive.ltfsName("(ltfs)"), "(ltfs)")
+        XCTAssertEqual(CockpitLive.ltfsName("A(ltfs)B"), "A(ltfs)B")
+    }
+
     func testListingRowsAndTapes() {
         let l = CockpitLive.Listing(volume: "T", path: "FILM", entries: [
             .init(name: "RUSHES", folder: true, files: 4, bytes: 400), .init(name: "Plan.[######].dpx", folder: false, files: 30, bytes: 3000),
