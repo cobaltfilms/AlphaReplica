@@ -28,6 +28,11 @@
 #   Credentials come from a notarytool keychain profile, created once in Terminal:
 #     xcrun notarytool store-credentials "AlphaReplica-notary" --apple-id <apple-id> --team-id <team-id>
 #   NOTARY_PROFILE=<name> uses another profile.
+#   When the profile cannot be read (it has vanished several times, the keychain unlocked; AlphaSub
+#   met it on five releases), the app-specific password kept as a keychain item of its own is used,
+#   as AlphaSub's packaging does: APPLE_ID=<apple-id> (never written here: this repository is
+#   public) and NOTARY_PW_SERVICE=<service> (default AlphaSub-notary-app-password). The password
+#   goes to notarytool only, never printed.
 #
 # Never run this while build/AlphaReplica.app is open: it is deleted and rebuilt.
 set -euo pipefail
@@ -156,17 +161,31 @@ if [[ "${NOTARIZE:-0}" == "1" ]]; then
         exit 1
     fi
     PROFILE="${NOTARY_PROFILE:-AlphaReplica-notary}"
-    if ! xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
-        echo "✗ The notarytool profile '$PROFILE' cannot be used (missing, or the keychain is locked)." >&2
-        echo "  Create it once in Terminal:" >&2
-        echo "    xcrun notarytool store-credentials \"$PROFILE\" --apple-id <apple-id> --team-id <team-id>" >&2
-        exit 1
+    NOTARY_AUTH=(--keychain-profile "$PROFILE")
+    NOTARY_DESC="profile $PROFILE"
+    if ! xcrun notarytool history "${NOTARY_AUTH[@]}" >/dev/null 2>&1; then
+        PW_SERVICE="${NOTARY_PW_SERVICE:-AlphaSub-notary-app-password}"
+        TEAM="$(codesign -dv "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+        PW=""
+        if [[ -n "${APPLE_ID:-}" && -n "$TEAM" ]]; then PW="$(security find-generic-password -s "$PW_SERVICE" -a "$APPLE_ID" -w 2>/dev/null || true)"; fi
+        if [[ -n "$PW" ]] && xcrun notarytool history --apple-id "$APPLE_ID" --team-id "$TEAM" --password "$PW" >/dev/null 2>&1; then
+            NOTARY_AUTH=(--apple-id "$APPLE_ID" --team-id "$TEAM" --password "$PW")
+            NOTARY_DESC="the app-specific password of keychain item '$PW_SERVICE'"
+            echo "==> The notarytool profile '$PROFILE' cannot be read: using $NOTARY_DESC."
+        else
+            echo "✗ The notarytool profile '$PROFILE' cannot be used (missing, or the keychain is locked)," >&2
+            echo "  and no usable app-specific password (APPLE_ID=<apple-id>, keychain item '$PW_SERVICE')." >&2
+            echo "  Create the profile once in Terminal:" >&2
+            echo "    xcrun notarytool store-credentials \"$PROFILE\" --apple-id <apple-id> --team-id <team-id>" >&2
+            exit 1
+        fi
+        unset PW
     fi
     ZIP="build/AlphaReplica-${VERSION}.zip"
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
-    echo "==> Notarizing (profile $PROFILE)…"
-    xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
+    echo "==> Notarizing ($NOTARY_DESC)…"
+    xcrun notarytool submit "$ZIP" "${NOTARY_AUTH[@]}" --wait
     echo "==> Stapling…"
     xcrun stapler staple "$APP"
     xcrun stapler validate "$APP"

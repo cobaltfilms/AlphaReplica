@@ -35,7 +35,9 @@ scripts/release.sh 0.3.0b1 --notes notes.md --beta          # the beta channel (
 ```
 
 The script checks the tree (main, clean, a newer version), sets the version, builds and tests,
-runs `NOTARIZE=1 scripts/make-app.sh` (notarytool profile `AlphaReplica-notary`, see make-app.sh),
+runs `NOTARIZE=1 scripts/make-app.sh` (notarytool profile `AlphaReplica-notary`, see make-app.sh; when
+the profile cannot be read, the app-specific password kept as its own keychain item, with `APPLE_ID=…`
+given at run time, as AlphaSub's packaging does),
 checks the zipped app against the exact requirement the updater enforces, writes the appcast,
 commits "AlphaReplica <version>" and tags `v<version>`. It then prints the publishing commands.
 
