@@ -230,12 +230,15 @@ extension TapeModel {
         Task {
             defer { liveRestoresPreparing -= 1 }
             do {
-                var parts: [(item: RestoreSelection.Item, rows: [TapeCatalog.FileRow])] = []
-                for i in items {
-                    let lines = try await CockpitLive.files(from: source, volume: tape, under: i.path)
-                    parts.append((i, CockpitLive.rows(lines, tape: label)))
-                }
-                let plan = CockpitLive.restorePlan(parts)
+                // Read and sorted away from the main thread: a whole tape is a million rows.
+                let plan = try await Task.detached(priority: .userInitiated) {
+                    var parts: [(item: RestoreSelection.Item, rows: [TapeCatalog.FileRow])] = []
+                    for i in items {
+                        let lines = try await CockpitLive.files(from: source, volume: tape, under: i.path)
+                        parts.append((i, CockpitLive.rows(lines, tape: label)))
+                    }
+                    return CockpitLive.restorePlan(parts)
+                }.value
                 guard !plan.paths.isEmpty, !plan.files.isEmpty else {
                     say("Restore from \(tape): Cockpit lists none of what was ticked any more.", .warning); return
                 }

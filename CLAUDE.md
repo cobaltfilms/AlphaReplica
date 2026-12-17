@@ -16,6 +16,7 @@ scripts/build-ltfs.sh                   # AlphaReplica's own LTFS + ICU into bui
 swift build
 swift test                              # run serially; media tests need ffmpeg, cloud tests rclone
 .build/debug/AlphaReplica --selftest    # drives the real app model end to end
+AlphaReplica.app/Contents/MacOS/AlphaReplica --live-check  # FIND & RESTORE against Settings' Cockpit, no window (start it with `open`, so the keychain answers)
 .build/debug/AlphaReplica --snapshot out.png [--copy|--tape|--history|--automation] [--pane 1]
 .build/debug/AlphaReplica --snapshot-settings out.png [--tab general|notifications|cloud|media|tape|updates] [--height N]
 .build/debug/AlphaReplica --snapshot-update out.png | --snapshot-release-notes out.png [--beta] [--offline]

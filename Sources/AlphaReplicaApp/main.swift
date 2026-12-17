@@ -84,6 +84,10 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     }
     exit(0)
 }
+// `--live-check`: FIND & RESTORE against the Cockpit set in Settings, without a window (LiveCheck.swift).
+if args.contains("--live-check") {
+    exit(MainActor.assumeIsolated { LiveCheck.run() })
+}
 if args.contains("--selftest") {
     exit(MainActor.assumeIsolated { SelfTest.run() })
 }
