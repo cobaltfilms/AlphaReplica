@@ -221,6 +221,9 @@ public struct CopyResult: Sendable {
     public var transcoder: String?
     /// What the card held, for an HDE offload (`byteCount` is what the destinations hold).
     public var sourceByteCount: UInt64?
+    /// HDE offload: each HDE clip → the size of the ARRIRAW clip it was encoded from (the size before
+    /// compression, which the reports show).
+    public var sourceSizes: [String: UInt64] = [:]
     /// The folders read, for a report: `source`'s path for every job but a merged one.
     public var sourceDescription: String { sources.count > 1 ? sources.map(\.path).joined(separator: " + ") : source.path }
 

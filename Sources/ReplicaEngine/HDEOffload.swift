@@ -298,6 +298,8 @@ public final class HDEOffloadEngine: CopyRunner {
                                 destinations: results, sourceHashes: hashes[ref], warnings: warnings, started: started, finished: Date())
         result.sources = [src]
         result.transcoded = transcoded
+        let clipSizes = Dictionary(clips.map { ($0.path, $0.size) }, uniquingKeysWith: { a, _ in a })
+        result.sourceSizes = transcoded.compactMapValues { clipSizes[$0] }
         result.transcoder = transcoder
         result.sourceByteCount = sourceBytes
         return result

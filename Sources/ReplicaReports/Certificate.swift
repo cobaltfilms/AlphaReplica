@@ -26,6 +26,10 @@ public struct Certificate: Codable, Sendable {
         public var hashes: [String: String]
         /// HDE offload: the card's ARRIRAW clip this HDE clip was encoded from.
         public var encodedFrom: String?
+        /// HDE offload: the size of that ARRIRAW clip, before compression (`size` is the HDE's).
+        public var sourceSize: UInt64?
+        /// What the reports show: the size on the card (before compression), else the file's.
+        public var shownSize: UInt64 { sourceSize ?? size }
     }
     /// HDE offload: the card's ARRIRAW clips were encoded to HDE on the way to the destinations.
     public struct Transcode: Codable, Sendable {
@@ -114,7 +118,8 @@ public struct Certificate: Codable, Sendable {
         }
         files = result.sourceHashes.keys.sorted().map { p in
             let h = result.sourceHashes[p] ?? [:]
-            return File(path: p, size: 0, hashes: Dictionary(uniqueKeysWithValues: h.map { ($0.key.name, $0.value) }), encodedFrom: result.transcoded[p])
+            return File(path: p, size: 0, hashes: Dictionary(uniqueKeysWithValues: h.map { ($0.key.name, $0.value) }), encodedFrom: result.transcoded[p],
+                        sourceSize: result.sourceSizes[p])
         }
         if let t = result.transcoder {
             transcode = Transcode(transcoder: t, clips: result.transcoded.count, sourceBytes: result.sourceByteCount ?? 0)
@@ -190,7 +195,7 @@ public struct Certificate: Codable, Sendable {
         var header = ["path", "size"] + algorithms.map(q)
         header += destinations.indices.map { "destination_\($0 + 1)" }
         // Only an HDE offload has this column (at the end, so that other readers are not moved).
-        if transcode != nil { header.append("encoded_from") }
+        if transcode != nil { header += ["encoded_from", "source_size"] }
         var lines = [header.joined(separator: ",")]
         for f in files {
             var row = [q(f.path), String(f.size)] + algorithms.map { q(f.hashes[$0] ?? "") }
@@ -198,7 +203,7 @@ public struct Certificate: Codable, Sendable {
                 let failed = d.failures.contains { $0.hasPrefix(f.path + ":") }
                 row.append(failed ? "failed" : d.state == "sealed" ? "verified" : d.state == "verified" ? "provider checksum" : d.state)
             }
-            if transcode != nil { row.append(q(f.encodedFrom ?? "")) }
+            if transcode != nil { row += [q(f.encodedFrom ?? ""), String(f.shownSize)] }
             lines.append(row.joined(separator: ","))
         }
         return lines.joined(separator: "\n") + "\n"

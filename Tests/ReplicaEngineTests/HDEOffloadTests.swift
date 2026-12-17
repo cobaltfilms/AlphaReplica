@@ -82,6 +82,8 @@ final class HDEOffloadTests: XCTestCase {
         XCTAssertEqual(r.transcoder, "arrirawhde 9.9.9")
         XCTAssertEqual(Set(r.sourceHashes.keys), Set(files(dests[0]).filter { !$0.contains("ascmhl/") }), "the certificate lists what the destinations hold")
         XCTAssertLessThan(r.byteCount, r.sourceByteCount ?? 0, "HDE is smaller")
+        XCTAssertEqual(r.sourceSizes["DW0001_1I7H/DW0001C001_251020_111956_h1I7H.mxf"], 300_000, "the ARRIRAW's size, for the reports")
+        XCTAssertEqual(r.sourceSizes.count, 2)
     }
 
     func testACorruptedCopyIsNotSealedAndKeepsNoRealName() throws {

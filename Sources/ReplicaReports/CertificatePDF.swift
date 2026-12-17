@@ -303,8 +303,9 @@ public enum CertificatePDF {
                     .compactMap { $0 }.joined(separator: " · ")
                 let line2 = [clip.timecode.map { "TC \($0)" }, clip.durationTC.map { "dur \($0)" }, clip.frames.map { "\($0) fr" }]
                     .compactMap { $0 }.joined(separator: " · ")
-                let line3 = [ByteCount.format(clip.size), clip.audioChannels.map { "\($0) audio ch" },
-                             c.files.first { $0.path == clip.path }?.hashes[c.algorithms.first ?? "xxh128"]]
+                let file = c.files.first { $0.path == clip.path }
+                let size = file?.sourceSize.map { "\(ByteCount.format($0)) source · \(ByteCount.format(clip.size)) HDE" } ?? ByteCount.format(clip.size)
+                let line3 = [size, clip.audioChannels.map { "\($0) audio ch" }, file?.hashes[c.algorithms.first ?? "xxh128"]]
                     .compactMap { $0 }.joined(separator: " · ")
                 if line1.isEmpty {
                     // Nothing could read it: say what to install, in full.
@@ -331,7 +332,8 @@ public enum CertificatePDF {
             let pathW = width - sizeW - hashW * CGFloat(algos.count) - 8
             func headerRow() {
                 label("File", at: CGPoint(x: margin, y: y), width: pathW)
-                label("Size", at: CGPoint(x: margin + pathW, y: y), width: sizeW)
+                // An HDE offload: the size on the card, before compression (Paul, 2026-12-17).
+                label(c.transcode != nil ? "Source size" : "Size", at: CGPoint(x: margin + pathW, y: y), width: sizeW)
                 for (i, a) in algos.enumerated() { label(a, at: CGPoint(x: margin + pathW + sizeW + 8 + CGFloat(i) * hashW, y: y), width: hashW) }
                 y += 10
                 hline(y, ink, 0.75)
@@ -344,7 +346,7 @@ public enum CertificatePDF {
                 let h = max(10, measure(shown, font: mono(6.5), width: pathW - 6, wrap: .chars) + 2)
                 if y + h > bottom { newPage(); headerRow() }
                 text(shown, at: CGPoint(x: margin, y: y), font: mono(6.5), width: pathW - 6, wrap: .chars)
-                text(ByteCount.format(f.size), at: CGPoint(x: margin + pathW, y: y), font: mono(6.5), width: sizeW - 6, align: .right)
+                text(ByteCount.format(f.shownSize), at: CGPoint(x: margin + pathW, y: y), font: mono(6.5), width: sizeW - 6, align: .right)
                 for (i, a) in algos.enumerated() {
                     text(f.hashes[a] ?? "—", at: CGPoint(x: margin + pathW + sizeW + 8 + CGFloat(i) * hashW, y: y), font: mono(6.5), color: ink2, width: hashW, wrap: .chars)
                 }

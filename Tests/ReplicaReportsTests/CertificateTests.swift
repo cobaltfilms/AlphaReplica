@@ -67,6 +67,32 @@ final class CertificateTests: XCTestCase {
                        "\(root.appendingPathComponent("A012_SXS").path) + \(more.path)")
     }
 
+    /// An HDE offload's report gives each clip's size on the card, before compression (Paul, 2026-12-17).
+    func testHDEReportShowsTheSourceSize() throws {
+        let (r0, o) = try runJob()
+        var r = r0
+        let clip = "XDROOT/Clip/A012C001_261201_R3KQ.MXF"
+        r.transcoded = [clip: "XDROOT/Clip/A012C001_261201_a3KQ.mxf"]
+        r.sourceSizes = [clip: 7_654_321_000]
+        r.transcoder = "arrirawhde 9.9.9"
+        r.sourceByteCount = 9_000_000_000
+        let cert = Certificate(result: r, options: o, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "0003")
+        let f = try XCTUnwrap(cert.files.first { $0.path == clip })
+        XCTAssertEqual(f.size, 1001, "the HDE's own size is kept")
+        XCTAssertEqual(f.shownSize, 7_654_321_000)
+        XCTAssertEqual(cert.files.first { $0.path != clip }?.shownSize, cert.files.first { $0.path != clip }?.size, "a file copied as it is: its size")
+        let w = try cert.write(to: root.appendingPathComponent("Reports"))
+        let text = (0..<(PDFDocument(url: try XCTUnwrap(w.pdf))?.pageCount ?? 0)).compactMap { PDFDocument(url: w.pdf!)?.page(at: $0)?.string }.joined(separator: "\n")
+        XCTAssertTrue(text.lowercased().contains("source size"), "the column says what it shows")
+        XCTAssertTrue(text.contains(ByteCount.format(7_654_321_000)))
+        let csv = try String(contentsOf: w.csv, encoding: .utf8).split(separator: "\n")
+        XCTAssertTrue(csv[0].hasSuffix(",encoded_from,source_size"))
+        XCTAssertTrue(try XCTUnwrap(csv.first { $0.hasPrefix(clip + ",") }).hasSuffix(",7654321000"))
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: w.json)) as! [String: Any]
+        let files = try XCTUnwrap(json["files"] as? [[String: Any]])
+        XCTAssertEqual((files.first { $0["path"] as? String == clip })?["sourceSize"] as? Int, 7_654_321_000)
+    }
+
     func testUnsealedCertificateSaysSo() throws {
         let (r0, o) = try runJob()
         var r = r0
