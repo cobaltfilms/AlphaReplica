@@ -33,7 +33,7 @@ public struct ToolCatalog: Codable, Sendable {
     public static let builtIn = ToolCatalog(updated: "2026-12-17", entries: [
         Entry(tool: "art-cmd", latest: "1.1.1", downloadPage: MediaTools.arri.downloadPage.absoluteString, checked: "2026-12-17"),
         Entry(tool: "rawviewer", latest: nil, downloadPage: SonyRAWViewerProvider.downloadPage.absoluteString,
-              limit: "RAW Viewer 5.3.0 and older cannot decode the FX5's X-OCN (no stills in the report): look for a newer version on Sony's page.",
+              limit: "RAW Viewer 5.3.0 (March 2026) and older predate the FX5 and cannot decode its X-OCN (no stills in the report): look for a newer version on Sony's page.",
               limitUpTo: "5.3.0", checked: "2026-12-17"),
         Entry(tool: "redline", latest: nil, downloadPage: MediaTools.red.downloadPage.absoluteString, checked: "2026-12-17"),
         Entry(tool: "braw-sdk", latest: nil, downloadPage: MediaTools.brawSDKPage.absoluteString, checked: "2026-12-17"),
