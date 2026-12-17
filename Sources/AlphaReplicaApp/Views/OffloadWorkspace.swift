@@ -155,7 +155,7 @@ struct SourceCard: View {
             }
             .font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
             if let cap = source.capacity, cap > 0 {
-                Bar(fraction: Double(source.usedBytes) / Double(cap), color: Theme.rgb(0x5A5A5A))
+                Bar(fraction: source.measuring ? 0 : Double(source.usedBytes) / Double(cap), color: Theme.rgb(0x5A5A5A))
             }
             if !model.settings.destinations(for: source.mode).isEmpty {
                 FlowLinks(source: source)
@@ -193,7 +193,8 @@ struct SourceCard: View {
     }
 
     var sizeText: String {
-        if let cap = source.capacity, cap > 0 { return "\(ByteCount.format(source.usedBytes)) / \(ByteCount.format(cap))" }
+        // "…" while the files of a card that says it is full are measured.
+        if let cap = source.capacity, cap > 0 { return "\(source.measuring ? "…" : ByteCount.format(source.usedBytes)) / \(ByteCount.format(cap))" }
         return source.usedBytes > 0 ? ByteCount.format(source.usedBytes) : "…"
     }
 }

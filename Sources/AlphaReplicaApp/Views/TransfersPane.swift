@@ -212,6 +212,12 @@ struct SealRow: View {
                 }
                 if let c = job.certificate {
                     Button("Certificate") { NSWorkspace.shared.open(c) }.buttonStyle(ConsoleButtonStyle(small: true))
+                } else if let b = job.reportBuilding {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("Report \(b.done)/\(b.of) clips…").font(Theme.ui(11)).foregroundStyle(Theme.t2)
+                    }
+                    .help("The certificate and its picture report are being written: stills and metadata are read from the sealed copy, clip by clip.")
                 }
                 if let s = model.sources.first(where: { $0.id == job.sourceID }), s.isEjectable {
                     Button("Eject") { model.requestEject(s) }.buttonStyle(ConsoleButtonStyle(small: true))

@@ -354,6 +354,7 @@ enum Snapshot {
 
     /// `--failed` (with --snapshot): the demo's copy ends not sealed on one destination.
     static var failed = false
+    static var reportBuilding = false
 
     static func demoModel() -> OffloadModel {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo", isDirectory: true)
@@ -428,7 +429,7 @@ enum Snapshot {
             sealed.state = r.isSealed ? .sealed : .failed
             sealed.progress = CopyProgress(phase: .done, totalBytes: r.byteCount, totalFiles: r.fileCount, sourceBytesRead: r.byteCount,
                                            destinationBytes: [r.byteCount, r.byteCount], filesDone: r.fileCount)
-            sealed.certificate = URL(fileURLWithPath: "/tmp/demo.pdf")
+            if reportBuilding { sealed.reportBuilding = (7, 21) } else { sealed.certificate = URL(fileURLWithPath: "/tmp/demo.pdf") }
             for t in ["Scanning the source", "Copying and hashing", "Reading every copy back", "Writing ASC MHL",
                       "Sealed · \(r.fileCount) files · \(ByteCount.format(r.byteCount))"] { sealed.append(t) }
         }

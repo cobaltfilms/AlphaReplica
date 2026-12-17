@@ -32,6 +32,8 @@ struct SourceItem: Identifiable, Equatable {
     var ruleID: UUID?
     /// Who the card is (mounted cards only), to recognise one found failing before.
     var identity: CardIdentity?
+    /// Its files are being measured: `usedBytes` is the file system's figure until then.
+    var measuring = false
 }
 
 /// One source → its destinations, queued, running or finished.
@@ -64,6 +66,9 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var result: CopyResult?
     @Published var log: [LogLine] = []
     @Published var certificate: URL?
+    /// The picture report is being built (clips done, clips): the certificate comes with it, a minute or
+    /// more after the seal when every clip goes through a vendor tool.
+    @Published var reportBuilding: (done: Int, of: Int)?
     /// ARRIRAW → HDE step: nil (not started), "running", "done", "failed".
     @Published var hde: String?
     /// Uploads of this card to cloud destinations: they start from its sealed drive copy.
@@ -316,10 +321,25 @@ final class OffloadModel: ObservableObject {
         // OFFLOAD: the destinations every card goes to. COPY: every destination — unticking is one click,
         // and a source with no destination looked like a COPY tab that does nothing.
         let t = targets ?? Set(settings.destinations(for: m).filter { m == .offload ? $0.receivesEveryCard : true }.map(\.id))
+        // A card's size is what its files hold, not what its file system counts as used: a CODEX drive
+        // mounted read-only (UDF) says it is full whatever it holds (Paul, 2026-12-17: "1.92 TB / 1.92 TB"
+        // for 21 clips). Measured from the files for every card, and for any drive that says it is full.
+        let full = capacity.map { $0 > 0 && used >= $0 } ?? false
+        let measure = !folder && (m == .offload || full)
         var s = SourceItem(url: url, name: name, label: label, info: info, usedBytes: used, capacity: capacity,
                            isEjectable: ejectable, isFolder: folder, targets: t, mode: m, ruleID: ruleID)
         if !folder { s.identity = CardIdentity.of(volume: url) }
+        s.measuring = measure && full
         sources.append(s)
+        if measure {
+            let path = url.path
+            Task.detached(priority: .utility) {
+                let size = Self.folderSize(url)
+                await MainActor.run {
+                    if let i = self.sources.firstIndex(where: { $0.url.path == path }) { self.sources[i].usedBytes = size; self.sources[i].measuring = false }
+                }
+            }
+        }
         if let known = failingRecord(for: s) {
             let df = DateFormatter(); df.dateStyle = .medium
             Notifier.post(title: "\(label): \(known.verdict == .unreliable ? "failing" : "worn") card",
@@ -1182,11 +1202,17 @@ final class OffloadModel: ObservableObject {
             if !clipPaths.isEmpty, let copy = sealedCopy {
                 job.append("Building the picture report (\(clipPaths.count) clip\(clipPaths.count == 1 ? "" : "s"))")
                 let historyID = job.id
+                job.reportBuilding = (0, clipPaths.count)
                 Task.detached(priority: .utility) {
                     var c = cert
-                    c.clips = clipPaths.map { ClipAnalyzer.analyze($0, in: copy) }
+                    let n = clipPaths.count
+                    c.clips = clipPaths.enumerated().map { k, p in
+                        let info = ClipAnalyzer.analyze(p, in: copy)
+                        DispatchQueue.main.async { job.reportBuilding = (k + 1, n) }
+                        return info
+                    }
                     let written = Result { try c.write(to: folder) }
-                    await MainActor.run { self.certificateWritten(job, written, historyID: historyID) }
+                    await MainActor.run { job.reportBuilding = nil; self.certificateWritten(job, written, historyID: historyID) }
                 }
             } else {
                 let w = Result { try cert.write(to: folder) }
