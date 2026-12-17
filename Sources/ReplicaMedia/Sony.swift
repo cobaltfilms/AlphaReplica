@@ -155,7 +155,7 @@ public struct SonyRAWViewerProvider: MediaProvider {
     public static let sonyTeam = "VH49J2FYHE"
     public static let app = URL(fileURLWithPath: "/Applications/RAW Viewer.app", isDirectory: true)
     public static var installedExecutable: URL { app.appendingPathComponent("Contents/MacOS/rawexporter") }
-    public static let downloadPage = URL(string: "https://www.sony.co.uk/electronics/support/software/00380509")!
+    public static let downloadPage = URL(string: "https://www.sony.co.uk/electronics/support/software/00408235")!
 
     public var tool: URL?
     public var isAvailable: Bool { tool != nil }

@@ -15,7 +15,7 @@ Two kinds, tried in this order for a clip's extension:
 | R3D | `REDline` (REDCINE-X PRO) | [red.com/downloads](https://www.red.com/downloads), free; RED's installer | adapter written; key names to confirm on a real R3D |
 | MXF/ARRIRAW, MXF/HDE, ARRICORE, .ari/.arx | `art-cmd` (ARRI Reference Tool CMD 1.1) | [arri.com › ARRI Reference Tool](https://www.arri.com/en/learn-help/learn-help-camera-system/tools/arri-reference-tool), free; installed from RAW tools | options checked against art-cmd 1.1.1; CSV column names to confirm on a real clip |
 | BRAW | `braw-replica` plugin (`Plugins/braw`) | [Blackmagic RAW SDK](https://www.blackmagicdesign.com/developer/products/braw/sdk-and-software), free; RAW tools builds the plugin | builds with SDK 4.x–6.0; checked on Blackmagic's sample clip (SDK 6.0) |
-| MXF/X-OCN (Sony) | `rawexporter` inside Sony RAW Viewer | [Sony › RAW Viewer](https://www.sony.co.uk/electronics/support/software/00380509), free; Sony's installer | checked on VENICE 2 X-OCN LT/ST/XT clips with RAW Viewer 5.1 |
+| MXF/X-OCN (Sony) | `rawexporter` inside Sony RAW Viewer | [Sony › RAW Viewer](https://www.sony.co.uk/electronics/support/software/00408235), free; Sony's installer | checked on VENICE 2 X-OCN LT/ST/XT clips with RAW Viewer 5.1 |
 | Cinema RAW Light (Canon), CinemaDNG | — | SDKs on request from the vendors | plugin protocol ready, no plugin yet |
 
 ## RAW tools (installing them)

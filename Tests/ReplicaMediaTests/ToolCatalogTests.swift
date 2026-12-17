@@ -39,5 +39,7 @@ final class ToolCatalogTests: XCTestCase {
         XCTAssertEqual(ToolCatalog.current(overrideURL: f).updated, ToolCatalog.builtIn.updated)
         XCTAssertNotNil(ToolCatalog.builtIn.limit(of: "rawviewer", installed: "5.3.0.03130"))
         XCTAssertNotNil(ToolCatalog.builtIn.entry("art-cmd"))
+        XCTAssertEqual(ToolCatalog.builtIn.status(of: "rawviewer", installed: "5.3.0.03130"), .updateAvailable(latest: "6.0"))
+        XCTAssertEqual(ToolCatalog.builtIn.entry("rawviewer")?.downloadPage, "https://www.sony.co.uk/electronics/support/software/00408235")
     }
 }
