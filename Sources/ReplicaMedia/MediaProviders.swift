@@ -139,26 +139,28 @@ enum Tool {
         return out
     }
 
-    /// First header+row pair of a CSV, as a dictionary.
+    /// First header+row pair of a CSV, as a dictionary. The separator is a comma or, as art-cmd 1.1 writes
+    /// it, a semicolon: whichever the header holds more of.
     static func csvFirstRow(_ text: String) -> [String: String] {
-        let lines = text.split(whereSeparator: \.isNewline).map(String.init).filter { $0.contains(",") }
+        let lines = text.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
         guard lines.count >= 2 else { return [:] }
-        let h = splitCSV(lines[0]), v = splitCSV(lines[1])
+        let separator: Character = lines[0].filter { $0 == ";" }.count > lines[0].filter { $0 == "," }.count ? ";" : ","
+        let h = splitCSV(lines[0], separator: separator), v = splitCSV(lines[1], separator: separator)
+        guard h.count >= 2 else { return [:] }
         var out: [String: String] = [:]
         for (i, k) in h.enumerated() where i < v.count { out[k.trimmingCharacters(in: .whitespaces)] = v[i].trimmingCharacters(in: .whitespaces) }
         return out
     }
 
-    static func splitCSV(_ line: String) -> [String] {
+    static func splitCSV(_ line: String, separator: Character = ",") -> [String] {
         var out: [String] = [], cur = "", quoted = false
         for ch in line {
-            if ch == "\"" { quoted.toggle() } else if ch == "," && !quoted { out.append(cur); cur = "" } else { cur.append(ch) }
+            if ch == "\"" { quoted.toggle() } else if ch == separator && !quoted { out.append(cur); cur = "" } else { cur.append(ch) }
         }
         out.append(cur)
         return out
     }
 
-    /// Look a value up by any of several key spellings (case- and space-insensitive, "contains").
     static func pick(_ d: [String: String], _ keys: [String]) -> String? {
         func norm(_ s: String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
         let table = d.map { (norm($0.key), $0.value) }
@@ -339,29 +341,54 @@ public struct ARRIReferenceToolProvider: MediaProvider {
     }
 
     /// Every metadata column art-cmd exports for the clip's first frame, and the end of its log when it fails.
+    ///
+    /// The whole clip is exported (metadata only: a fraction of a second for a clip of a few hundred
+    /// frames), because only then does `clipInfo/clipDuration` give its length: with `--duration 1` it
+    /// says 1. One row per frame; only the header and the first row are read.
     public func exportedColumns(_ url: URL) -> (columns: [String: String], log: String) {
         guard let tool else { return ([:], "art-cmd is not installed") }
         let dir = Tool.tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
         let csv = dir.appendingPathComponent("meta.csv")
-        let (rc, out) = Tool.run(tool, ["export", "--input", url.path, "--duration", "1", "--output", csv.path], timeout: 120)
-        guard rc == 0, let text = try? String(contentsOf: csv, encoding: .utf8) else { return ([:], MediaTools.lastLine(out)) }
-        return (Tool.csvFirstRow(text), "")
+        let (rc, out) = Tool.run(tool, ["export", "--input", url.path, "--output", csv.path], timeout: 300)
+        guard rc == 0, let h = FileHandle(forReadingAtPath: csv.path) else { return ([:], MediaTools.lastLine(out)) }
+        defer { try? h.close() }
+        // The header and the first rows (a few KB each): never the whole file, one row per frame.
+        let head = String(decoding: (try? h.read(upToCount: 1 << 20)) ?? Data(), as: UTF8.self)
+        let columns = Tool.csvFirstRow(head)
+        return (columns, columns.isEmpty ? MediaTools.lastLine(out) : "")
+    }
+
+    /// What art-cmd exports, under the names it gives (1.1: `cameraDevice/cameraModel`…) or under the
+    /// older spaced names ("Camera Model"…).
+    static func info(from d: [String: String], name: String) -> ClipInfo {
+        var i = ClipInfo(path: name, size: 0)
+        let n = name.lowercased()
+        i.codec = n.range(of: #"_h[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil ? "ARRIRAW HDE"
+                : n.range(of: #"_c[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil ? "ARRICORE" : "ARRIRAW"
+        i.width = Tool.number(Tool.pick(d, ["imageSize/storedSize/width", "Image Width", "Active Image Width"])).map { Int($0) }
+        i.height = Tool.number(Tool.pick(d, ["imageSize/storedSize/height", "Image Height", "Active Image Height"])).map { Int($0) }
+        i.fps = Tool.number(Tool.pick(d, ["projectRate/timebase", "Project Fps", "Project Frame Rate", "Frame Rate"]))
+        if let frames = Tool.number(d["clipInfo/clipDuration"]), frames > 1, let fps = i.fps, fps > 0 { i.duration = frames / fps }
+        i.timecode = Tool.pick(d, ["timecode", "Master TC", "Timecode", "Start TC"])
+        var c: [String: String] = [:]
+        if let v = d["cameraDevice/cameraModel"] { c["camera"] = v }
+        if let v = d["sensorState/exposureIndex"] { c["iso"] = v }
+        if let v = d["whiteBalance/colorTemperature"] { c["wb"] = v }
+        if let v = d["whiteBalance/whiteBalanceTint"], let t = Double(v), t != 0 { c["tint"] = v }
+        if let v = d["lensDevice/lensModel"], !v.isEmpty { c["lens"] = v }
+        // ARRI's lens data counts focal length in thousandths of a millimetre.
+        if let v = Tool.number(d["lensState/lensFocalLength"]), v > 0 { c["focal"] = String(format: "%.0f mm", v / 1000) }
+        if let v = d["sensorState/exposureTime"], !v.isEmpty { c["shutter"] = v + " s" }
+        if let v = d["sensorState/sensorSampleRate"], let f = Tool.number(v) { c["sensorFps"] = f == f.rounded() ? String(Int(f)) : String(format: "%.3f", f) }
+        i.camera = c.isEmpty ? Tool.cameraFields(d) : c
+        return i
     }
 
     public func probe(_ url: URL) -> ClipInfo? {
         guard tool != nil, Self.isARRIClip(url) else { return nil }
         let d = exportedColumns(url).columns
         guard !d.isEmpty else { return nil }
-        var i = ClipInfo(path: url.lastPathComponent, size: 0)
-        let n = url.lastPathComponent.lowercased()
-        i.codec = n.contains("_h") && n.hasSuffix(".mxf") && n.range(of: #"_h[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil ? "ARRIRAW HDE"
-                : n.range(of: #"_c[0-9a-z]{4}\.mxf$"#, options: .regularExpression) != nil ? "ARRICORE" : "ARRIRAW"
-        i.width = Tool.number(Tool.pick(d, ["Image Width", "Active Image Width", "Width"])).map { Int($0) }
-        i.height = Tool.number(Tool.pick(d, ["Image Height", "Active Image Height", "Height"])).map { Int($0) }
-        i.fps = Tool.number(Tool.pick(d, ["Project Fps", "Project Frame Rate", "Frame Rate"]))
-        i.timecode = Tool.pick(d, ["Master TC", "Timecode", "Start TC"])
-        i.camera = Tool.cameraFields(d)
-        return i
+        return Self.info(from: d, name: url.lastPathComponent)
     }
 
     public func still(_ url: URL, at seconds: Double, info: ClipInfo, maxEdge: Int) -> Data? {

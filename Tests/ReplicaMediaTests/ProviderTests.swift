@@ -135,6 +135,35 @@ final class ProviderTests: XCTestCase {
         XCTAssertNotNil(ARRIReferenceToolProvider(tool: fake).still(clip, at: 1, info: withRate, maxEdge: 480))
     }
 
+    /// art-cmd 1.1.1 as it really answers (checked on an ALEXA 35 HDE clip, 2026-12-17): a CSV separated
+    /// by semicolons, keys named by path, one row per frame, and the clip's length only when the whole
+    /// clip is exported. It was read as nothing at all: the HDE reports had no pictures.
+    func testARRIReferenceTool11Export() throws {
+        let fake = try script("art-cmd", """
+        mode="$1"; shift; out=""; prev=""; dur=""
+        for a in "$@"; do [ "$prev" = --output ] && out="$a"; [ "$prev" = --duration ] && dur="$a"; prev="$a"; done
+        if [ "$mode" = export ]; then
+          n=165; [ -n "$dur" ] && n="$dur"
+          printf 'checksumDynamic/checksumValue;frameNo;lensState/lensFocalLength;sensorState/exposureIndex;sensorState/exposureTime;sensorState/sensorSampleRate;timecode;whiteBalance/colorTemperature;whiteBalance/whiteBalanceTint;cameraDevice/cameraModel;clipInfo/clipDuration;imageSize/displayRect/width;imageSize/storedSize/height;imageSize/storedSize/width;lensDevice/lensModel;projectRate/timebase;sensorDevice/sensorDimensions/width\n' > "$out"
+          i=0; while [ $i -lt 3 ]; do printf 'SVebfw==;%d;64968;800;1/50;24/1;13:23:05:17;5600;0.0;ARRI ALEXA 35;%d;2048;1152;2048;ARRI SZ65-300 T2.8;24/1;27.989999771118164\n' $i $n >> "$out"; i=$((i+1)); done
+        elif [ "$mode" = process ]; then
+          d=$(dirname "$out"); cp "\(root.appendingPathComponent("frame.tif").path)" "$d/0000000.tif"
+        fi
+        """)
+        MediaProviders.all = [ARRIReferenceToolProvider(tool: fake)]
+        let clip = root.appendingPathComponent("DW0001C021_251020_132307_h1I7H.mxf")
+        try Data(repeating: 0, count: 100).write(to: clip)
+        let i = ClipAnalyzer.analyze(clip, relativePath: "DW0001_1I7H/DW0001C021_251020_132307_h1I7H.mxf")
+        XCTAssertEqual(i.codec, "ARRIRAW HDE")
+        XCTAssertEqual(i.resolution, "2048×1152")
+        XCTAssertEqual(i.fps, 24)
+        XCTAssertEqual(i.frames, 165)
+        XCTAssertEqual(i.timecode, "13:23:05:17")
+        XCTAssertEqual(i.cameraLine, "ARRI ALEXA 35 · EI 800 · 5600K · ARRI SZ65-300 T2.8 · 65 mm · 1/50 s")
+        XCTAssertEqual(i.thumbnails.count, 3, i.note ?? "")
+        XCTAssertNil(i.note)
+    }
+
     func testNoProviderGivesAnInstallHint() {
         MediaProviders.all = []
         let clip = root.appendingPathComponent("X.R3D")
@@ -147,6 +176,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertEqual(kv["Frame Width"], "8192")
         XCTAssertEqual(kv["ISO"], "800")
         XCTAssertEqual(Tool.csvFirstRow("a,\"b,c\",d\n1,\"2,3\",4\n")["b,c"], "2,3")
+        XCTAssertEqual(Tool.csvFirstRow("a/x;b;c\n1;2,5;3\n4;5;6\n")["b"], "2,5")
         XCTAssertEqual(Tool.number("23.976 fps"), 23.976)
         XCTAssertEqual(Tool.number("24000/1001")!, 23.976, accuracy: 0.001)
     }
