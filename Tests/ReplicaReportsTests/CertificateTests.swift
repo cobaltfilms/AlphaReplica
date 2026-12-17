@@ -93,6 +93,16 @@ final class CertificateTests: XCTestCase {
         XCTAssertEqual((files.first { $0["path"] as? String == clip })?["sourceSize"] as? Int, 7_654_321_000)
     }
 
+    /// "source re-read" only when the source was read again, whatever the option said.
+    func testSourceReReadIsWhatWasDone() throws {
+        let (r0, o0) = try runJob()
+        var o = o0; o.rereadSource = true
+        var r = r0; r.sourceHealth.fullyReread = false          // asked, not done (an HDE offload)
+        XCTAssertFalse(Certificate(result: r, options: o, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "1").rereadSource)
+        r.sourceHealth.fullyReread = true
+        XCTAssertTrue(Certificate(result: r, options: o0, project: ProjectInfo(), card: "A012", info: nil, reportNumber: "2").rereadSource)
+    }
+
     func testUnsealedCertificateSaysSo() throws {
         let (r0, o) = try runJob()
         var r = r0

@@ -590,6 +590,12 @@ struct SettingsPanel: View {
                 .font(Theme.ui(10.5)).foregroundStyle(preset.wrappedValue.verification == .readBack ? Theme.t3 : Theme.warn)
                 .padding(.horizontal, 12).padding(.top, 5).fixedSize(horizontal: false, vertical: true)
             Toggle("Re-read the source after copying", isOn: preset.rereadSource).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 8)
+                .help("After the copy, every file of the card is read a second time and its checksum compared with the first read. A card or reader that returns different data from one read to the next is failing: its copies all match what was read, so only a second read shows it. Takes as long as reading the card again. Without it, pieces of every file are still read twice, and the whole card is re-read when they differ.")
+            if preset.wrappedValue.rereadSource && preset.wrappedValue.hdeOffload {
+                Text("Not done when ARRIRAW is offloaded as HDE: ARRI's transcoder reads the card once, and the certificate says the card was not re-read.")
+                    .font(Theme.ui(10.5)).foregroundStyle(Theme.warn)
+                    .padding(.horizontal, 12).padding(.top, 3).fixedSize(horizontal: false, vertical: true)
+            }
 
             SectionLabel(title: "Checksums", note: "first one is read back")
             ForEach([HashAlgorithm.xxh128, .xxh64, .md5, .sha1], id: \.self) { a in

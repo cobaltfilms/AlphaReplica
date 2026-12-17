@@ -100,7 +100,10 @@ public struct Certificate: Codable, Sendable {
         tool = "AlphaReplica \(ReplicaVersion.string)"
         algorithms = options.algorithms.map(\.name)
         verification = options.verification == .readBack ? "Read-back of every destination" : "Size only"
-        rereadSource = options.rereadSource
+        // What was done, not what was asked: an HDE offload does not re-read the card, and a copy that
+        // found the card unreliable re-reads it unasked (Paul, 2026-12-17: an HDE report said
+        // "source re-read" when nothing was read again).
+        rereadSource = result.sourceHealth.fullyReread
         started = result.started
         finished = result.finished
         fileCount = result.fileCount
