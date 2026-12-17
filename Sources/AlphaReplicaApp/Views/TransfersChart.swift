@@ -16,7 +16,11 @@ struct TransfersChart: View {
         let points = h.points
         let copy = h.stats(readingBack: false), back = h.stats(readingBack: true)
         let peak = points.map { max($0.copying, $0.readingBack, $0.total) }.max() ?? 0
-        let top = max(max(peak, h.capacity ?? 0) * 1.15, 60e6) / 1e6
+        // The scale follows the copies, not what the destinations were measured to take: 4.5 GB/s of
+        // drives under a copy at 1 GB/s flattened it at the bottom (Paul, 2026-12-17). The measured
+        // line is drawn only when it is within the copies' range; else its figure is written in the corner.
+        let top = max(peak * 1.15, 60e6) / 1e6
+        let capacity = h.capacity.flatMap { $0 / 1e6 <= top ? $0 : nil }
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 14) {
                 if live, let r = h.rate { figure("now", mbps(r), Theme.t1) }
@@ -32,7 +36,7 @@ struct TransfersChart: View {
                     .frame(maxWidth: .infinity, minHeight: height, alignment: .center)
             } else {
                 Chart {
-                    if let cap = h.capacity {
+                    if let cap = capacity {
                         RuleMark(y: .value("measured", cap / 1e6))
                             .foregroundStyle(Theme.t3.opacity(0.55)).lineStyle(StrokeStyle(lineWidth: 0.8, dash: [1, 3]))
                             .annotation(position: .top, alignment: .trailing, spacing: 1) {
@@ -87,6 +91,12 @@ struct TransfersChart: View {
                     }
                 }
                 .chartLegend(.hidden)
+                .overlay(alignment: .topTrailing) {
+                    if let cap = h.capacity, capacity == nil {
+                        Text("destinations \(Int(cap / 1e6)) ↑").font(Theme.mono(8)).foregroundStyle(Theme.t3)
+                            .help("What the destinations took when they were measured: above the copies' scale.")
+                    }
+                }
                 .frame(height: height)
                 .help("MB/s of every copy together. Violet: copied from the sources; green: read back from the destinations. "
                       + "Dashed: each one's average. Ticks: a copy starts. Dotted: what the destinations took when they were measured.")
