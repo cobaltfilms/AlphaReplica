@@ -338,11 +338,13 @@ enum Snapshot {
         print(url.path)
     }
 
+    nonisolated(unsafe) static var mediaToolsHeight: CGFloat = 640
+
     static func renderMediaTools(to url: URL) {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         let host = NSHostingView(rootView: MediaToolsSheet())
-        host.frame = CGRect(x: 0, y: 0, width: 640, height: 640)
+        host.frame = CGRect(x: 0, y: 0, width: 640, height: Snapshot.mediaToolsHeight)
         let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         win.appearance = NSAppearance(named: .darkAqua); win.contentView = host
         RunLoop.main.run(until: Date().addingTimeInterval(2.5))

@@ -102,10 +102,12 @@ struct MediaToolsSheet: View {
         return Card(title: "ARRI", formats: tool.formats, state: provider.isAvailable ? .ready : .missing) {
             if let exe = provider.tool {
                 ToolFacts(exe: exe, askVersion: true)
+                ToolUpdates(tool: "art-cmd", vendor: "ARRI") { MediaTools.version(of: exe)?.split(separator: " ").first.map(String.init) }
                 HStack(spacing: 6) {
                     Button("Test with a clip…") { chooseClip(for: provider) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([exe]) }
                     if installed != nil { Button("Remove") { remove(tool) } }
+                    Button("ARRI's download page") { NSWorkspace.shared.open(tool.downloadPage) }
                     Spacer()
                 }
                 .buttonStyle(ConsoleButtonStyle(small: true))
@@ -132,9 +134,11 @@ struct MediaToolsSheet: View {
         return Card(title: "RED", formats: tool.formats, state: provider.isAvailable ? .ready : .missing) {
             if let exe = provider.tool {
                 ToolFacts(exe: exe, askVersion: false)
+                ToolUpdates(tool: "redline", vendor: "RED") { nil }
                 HStack(spacing: 6) {
                     Button("Test with a clip…") { chooseClip(for: provider) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([exe]) }
+                    Button("RED's download page") { NSWorkspace.shared.open(tool.downloadPage) }
                     Spacer()
                 }
                 .buttonStyle(ConsoleButtonStyle(small: true))
@@ -161,11 +165,13 @@ struct MediaToolsSheet: View {
                 let folder = plugin.executable.deletingLastPathComponent()
                 ToolFacts(exe: plugin.executable, askVersion: false,
                           caption: BRAWPlugin.sdkVersion(folder).map { "AlphaReplica's plugin, built on this Mac with Blackmagic RAW SDK \($0)" })
+                ToolUpdates(tool: "braw-sdk", vendor: "Blackmagic") { BRAWPlugin.sdkVersion() ?? BRAWPlugin.sdkVersion(folder) }
                 HStack(spacing: 6) {
                     Button("Test with a clip…") { chooseClip(for: plugin) }
                     if sdk, source != nil, compiler == true { Button("Build again") { buildBRAW() }.disabled(busy != nil) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([plugin.executable]) }
                     Button("Remove") { removePlugin(plugin) }
+                    Button("Blackmagic's SDK page") { NSWorkspace.shared.open(MediaTools.brawSDKPage) }
                     Spacer()
                 }
                 .buttonStyle(ConsoleButtonStyle(small: true))
@@ -203,9 +209,11 @@ struct MediaToolsSheet: View {
             if let exe = ready {
                 ToolFacts(exe: exe, askVersion: true, caption: nil)
                 Note(text: "AlphaReplica runs RAW Viewer's exporter where Sony installed it and never copies it. Camera details of every Sony clip also come from the XML the camera writes beside it.")
+                ToolUpdates(tool: "rawviewer", vendor: "Sony") { SonyRAWViewerProvider.installedVersion }
                 HStack(spacing: 6) {
                     Button("Test with a clip…") { chooseClip(for: SonyRAWViewerProvider(tool: exe)) }
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([SonyRAWViewerProvider.app]) }
+                    Button("Sony's download page") { NSWorkspace.shared.open(SonyRAWViewerProvider.downloadPage) }
                     Spacer()
                 }
                 .buttonStyle(ConsoleButtonStyle(small: true))
@@ -401,6 +409,37 @@ private struct Steps: View {
 }
 
 /// The file that runs, its version and who signed it (worked out off the main thread).
+/// An installed tool against AlphaReplica's catalogue (ToolCatalog): a newer version, or what this
+/// version is known not to read. Says nothing when there is nothing to say; the vendor's download
+/// page is always one button away beside it.
+private struct ToolUpdates: View {
+    let tool: String
+    let vendor: String
+    let installed: @Sendable () -> String?
+    @State private var lines: [String] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(lines, id: \.self) { line in
+                Label(line, systemImage: "arrow.down.circle").font(Theme.ui(11)).foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task(id: tool) {
+            let tool = tool, vendor = vendor, installed = installed
+            lines = await Task.detached { () -> [String] in
+                let catalog = ToolCatalog.current(), version = installed()
+                var out: [String] = []
+                if case .updateAvailable(let latest) = catalog.status(of: tool, installed: version) {
+                    out.append("Version \(latest) is out (this Mac has \(version ?? "an older one")): get it from \(vendor)'s download page.")
+                }
+                if let limit = catalog.limit(of: tool, installed: version) { out.append(limit) }
+                return out
+            }.value
+        }
+    }
+}
+
 private struct ToolFacts: View {
     let exe: URL
     let askVersion: Bool

@@ -21,6 +21,7 @@ if let i = args.firstIndex(of: "--snapshot-cloud-account"), i + 1 < args.count {
     exit(0)
 }
 if let i = args.firstIndex(of: "--snapshot-media-tools"), i + 1 < args.count {
+    if let h = args.firstIndex(of: "--height").flatMap({ $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }) { Snapshot.mediaToolsHeight = h }
     MainActor.assumeIsolated { Snapshot.renderMediaTools(to: URL(fileURLWithPath: args[i + 1])) }
     exit(0)
 }
