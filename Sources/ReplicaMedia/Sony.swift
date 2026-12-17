@@ -66,7 +66,7 @@ public enum SonyClipXML {
         if let v = items["NeutralDensityFilterWheelSetting"], let n = Int(v) { cam["nd"] = n <= 1 ? "clear" : "1/\(n)" }
         if let v = rate(a["VideoFrame.captureFps"]) { cam["sensorFps"] = trimNumber(String(format: "%.3f", v)) }
         if let g = items["CaptureGammaEquation"] {
-            cam["gamma"] = [items["CaptureColorPrimaries"], g].compactMap { $0 }.joined(separator: " / ")
+            cam["gamma"] = [items["CaptureColorPrimaries"], g].compactMap { $0 }.map(colourName).joined(separator: " / ")
         }
         i.camera = cam
         i.source = "Sony XML"
@@ -81,6 +81,14 @@ public enum SonyClipXML {
         var s = parts.joined(separator: " ")
         if s.hasPrefix("ProRes"), !s.hasPrefix("ProRes ") { s = "ProRes " + s.dropFirst(6) }
         return s.isEmpty ? raw : s
+    }
+
+    /// Sony's colour names as people write them: "s-gamut3-cine" → "S-Gamut3.Cine", "s-log3-cine" → "S-Log3".
+    static func colourName(_ raw: String) -> String {
+        let known = ["s-gamut3-cine": "S-Gamut3.Cine", "s-gamut3": "S-Gamut3", "s-gamut": "S-Gamut",
+                     "s-log3-cine": "S-Log3", "s-log3": "S-Log3", "s-log2": "S-Log2", "s-log": "S-Log",
+                     "rec709": "Rec.709", "rec2020": "Rec.2020", "rec2100-hlg": "HLG", "hlg": "HLG", "scene-linear": "scene linear"]
+        return known[raw.lowercased()] ?? raw
     }
 
     /// "24p" → 24, "23.98p" → 24000/1001, "59.94i" → 60000/1001.
@@ -191,7 +199,8 @@ public struct SonyRAWViewerProvider: MediaProvider {
     /// Only X-OCN: an XML beside the clip that names another codec saves running the tool.
     public func probe(_ url: URL) -> ClipInfo? {
         guard tool != nil else { return nil }
-        if let codec = SonyClipXML.info(for: url)?.codec, !codec.hasPrefix("X-OCN") { return nil }
+        let xml = SonyClipXML.info(for: url)
+        if let codec = xml?.codec, !codec.hasPrefix("X-OCN") { return nil }
         let list = metadata(url)
         var d: [String: String] = [:]
         for kv in list where d[kv.key] == nil { d[kv.key] = kv.value }
@@ -217,9 +226,39 @@ public struct SonyRAWViewerProvider: MediaProvider {
         if let v = d["Iris T-Number"] { cam["tstop"] = "T" + v }
         if let v = d["ND Filter Wheel"] { cam["nd"] = v }
         if let v = SonyClipXML.rate(d["Capture FPS"]) { cam["sensorFps"] = SonyClipXML.trimNumber(String(format: "%.3f", v)) }
-        if let g = d["Gamma For Look"] { cam["gamma"] = [d["Color For Look"], g].compactMap { $0 }.joined(separator: " / ") }
+        if let g = d["Gamma For Look"] { cam["gamma"] = [d["Color For Look"], g].compactMap { $0 }.map(SonyClipXML.colourName).joined(separator: " / ") }
+        // The camera's own XML names the camera: rawexporter 5.3 calls an FX5 "F55" (2026-12-17).
+        if let model = xml?.camera["camera"] { cam["camera"] = model }
         i.camera = cam
         return i
+    }
+
+    /// The installed RAW Viewer's version ("5.3.0"), from its bundle.
+    public static var installedVersion: String? {
+        (NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String)
+            .map { $0.split(separator: ".").prefix(3).joined(separator: ".") }
+    }
+
+    /// rawexporter's own reason, once: a camera newer than the installed RAW Viewer is refused with
+    /// "this resolution is not supported" whatever is asked (FX5 X-OCN with 5.3.0, 2026-12-17).
+    public func whyNoStill(_ url: URL, info: ClipInfo) -> String? {
+        guard let tool else { return nil }
+        let dir = Tool.tempDir(); defer { try? FileManager.default.removeItem(at: dir) }
+        let (w, h) = Self.outputSize(width: info.width, height: info.height)
+        let (_, out) = Tool.run(tool, ["-I", url.path, "--in", "0", "--duration", "1", "-V", "DPX", "-A", "NONE", "--display", "0",
+                                       "--width", "\(w)", "--height", "\(h)", "-D", dir.path, "-O", "why"], timeout: 120)
+        return Self.failureNote(String(decoding: out, as: UTF8.self), version: Self.installedVersion, camera: info.camera["camera"])
+    }
+
+    /// "failed : [this resolution is not supported]" → what the report says.
+    static func failureNote(_ output: String, version: String?, camera: String?) -> String? {
+        guard let r = output.range(of: #"failed\s*:\s*\[([^\]]+)\]"#, options: .regularExpression) else { return nil }
+        let reason = output[r].split(separator: "[", maxSplits: 1).last.map { String($0.dropLast()) } ?? ""
+        let tool = "Sony RAW Viewer" + (version.map { " \($0)" } ?? "")
+        if reason.contains("resolution is not supported") {
+            return "\(tool) cannot decode this clip (“\(reason)”): \(camera.map { "the \($0)'s" } ?? "this camera's") X-OCN needs a newer RAW Viewer; see RAW tools in AlphaReplica"
+        }
+        return "\(tool) gave no picture: “\(reason)”"
     }
 
     public func still(_ url: URL, at seconds: Double, info: ClipInfo, maxEdge: Int) -> Data? {

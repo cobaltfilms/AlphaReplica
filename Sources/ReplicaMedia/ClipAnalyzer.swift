@@ -31,7 +31,8 @@ public struct ClipInfo: Sendable, Codable, Equatable {
     /// "ALEXA 35 · EI 800 · 5600K · Signature Prime 35 · 172.8°"
     public var cameraLine: String? {
         let parts = [camera["camera"], camera["iso"].map { "EI \($0)" }, camera["wb"].map { $0.hasSuffix("K") ? $0 : "\($0)K" },
-                     camera["lens"], camera["focal"], camera["shutter"].map { $0.contains("°") || $0.contains("/") ? $0 : "\($0)°" }]
+                     camera["lens"], camera["focal"], camera["shutter"].map { $0.contains("°") || $0.contains("/") ? $0 : "\($0)°" },
+                     camera["gamma"]]
             .compactMap { $0 }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
@@ -183,7 +184,9 @@ public enum ClipAnalyzer {
             if let p = stillProvider { return p.still(url, at: d * t, info: snapshot, maxEdge: maxEdge) }
             return still(url, at: d * t, maxEdge: maxEdge)
         }
-        if info.thumbnails.isEmpty { info.note = MediaProviders.hint(for: ext) ?? "no picture could be decoded" }
+        if info.thumbnails.isEmpty {
+            info.note = stillProvider?.whyNoStill(url, info: snapshot) ?? MediaProviders.hint(for: ext) ?? "no picture could be decoded"
+        }
         return info
     }
 
@@ -252,7 +255,18 @@ public enum ClipAnalyzer {
         let streams = j["streams"] as? [[String: Any]] ?? []
         if let v = streams.first(where: { ($0["codec_type"] as? String) == "video" && (($0["disposition"] as? [String: Any])?["attached_pic"] as? Int ?? 0) == 0 }) {
             info.codec = (v["codec_long_name"] as? String).map(shortCodec) ?? (v["codec_name"] as? String)
-            if let p = v["profile"] as? String, !p.isEmpty, info.codec?.lowercased().contains("prores") == true { info.codec = "ProRes \(p)" }
+            let profile = (v["profile"] as? String) ?? ""
+            if !profile.isEmpty, info.codec?.lowercased().contains("prores") == true { info.codec = "ProRes \(profile)" }
+            // Sony's XAVC in MP4 (brand "XAVC"): named as the camera names it, with its sampling and depth
+            // ("H.264" told nothing of a 10-bit 4:2:2 intra file; Paul, 2026-12-17).
+            let brand = ((j["format"] as? [String: Any])?["tags"] as? [String: Any])?["major_brand"] as? String
+            let sampling = Self.sampling(pixelFormat: v["pix_fmt"] as? String)
+            if brand?.trimmingCharacters(in: .whitespaces).uppercased() == "XAVC", let c = info.codec, c == "H.264" || c == "HEVC" {
+                let family = c == "HEVC" ? "XAVC HS" : profile.lowercased().contains("intra") ? "XAVC S-I" : "XAVC S"
+                info.codec = [family, sampling].compactMap { $0 }.joined(separator: " ")
+            } else if let c = info.codec, ["H.264", "HEVC"].contains(c), let sampling {
+                info.codec = [c, profile.isEmpty ? nil : profile, sampling].compactMap { $0 }.joined(separator: " ")
+            }
             info.width = v["width"] as? Int
             info.height = v["height"] as? Int
             info.fps = rate(v["r_frame_rate"] as? String) ?? rate(v["avg_frame_rate"] as? String)
@@ -265,6 +279,17 @@ public enum ClipAnalyzer {
             if info.timecode == nil, let tc = (f["tags"] as? [String: Any])?["timecode"] as? String { info.timecode = tc }
         }
         if info.timecode == nil, let tc = streams.compactMap({ ($0["tags"] as? [String: Any])?["timecode"] as? String }).first { info.timecode = tc }
+    }
+
+    /// "yuv422p10le" → "4:2:2 10-bit", "yuv420p" → "4:2:0 8-bit"; nil for what is not plain YUV. The pixel
+    /// format says the depth (no number: 8 bits).
+    static func sampling(pixelFormat: String?) -> String? {
+        guard let f = pixelFormat?.lowercased(),
+              let m = f.range(of: #"^yuvj?(420|422|444)p(\d+)?"#, options: .regularExpression) else { return nil }
+        let s = f[m]
+        let chroma = ["420": "4:2:0", "422": "4:2:2", "444": "4:4:4"].first { s.contains($0.key) }?.value ?? ""
+        let depth = s.range(of: #"p(\d+)$"#, options: .regularExpression).flatMap { Int(s[$0].dropFirst()) } ?? 8
+        return "\(chroma) \(depth)-bit"
     }
 
     static func rate(_ s: String?) -> Double? {

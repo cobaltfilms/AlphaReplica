@@ -37,6 +37,25 @@ final class ClipAnalyzerTests: XCTestCase {
         XCTAssertNotNil(NSImage(data: i.thumbnails[0]))
     }
 
+    /// Sony's XAVC in MP4 is named as the camera names it, with sampling and depth: an FX5's
+    /// XAVC S-I HD was reported as "H.264" (2026-12-17).
+    func testXAVCIsNamedPrecisely() {
+        func codec(_ profile: String, _ pix: String, brand: String?, name: String = "h264", long: String = "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10") -> String? {
+            var j: [String: Any] = ["streams": [["codec_type": "video", "codec_name": name, "codec_long_name": long, "profile": profile, "pix_fmt": pix,
+                                                  "bits_per_raw_sample": "10", "width": 1920, "height": 1080, "r_frame_rate": "25/1"]]]
+            if let brand { j["format"] = ["duration": "13.44", "tags": ["major_brand": brand]] }
+            var i = ClipInfo(path: "x", size: 0)
+            ClipAnalyzer.apply(ffprobe: j, to: &i)
+            return i.codec
+        }
+        XCTAssertEqual(codec("High 4:2:2 Intra", "yuv422p10le", brand: "XAVC"), "XAVC S-I 4:2:2 10-bit")
+        XCTAssertEqual(codec("High 4:2:2", "yuv422p10le", brand: "XAVC"), "XAVC S 4:2:2 10-bit")
+        XCTAssertEqual(codec("Main 4:2:2 10", "yuv422p10le", brand: "XAVC", name: "hevc", long: "H.265 / HEVC (High Efficiency Video Coding)"), "XAVC HS 4:2:2 10-bit")
+        XCTAssertEqual(codec("High", "yuv420p", brand: "mp42"), "H.264 High 4:2:0 8-bit")
+        XCTAssertEqual(ClipAnalyzer.sampling(pixelFormat: "yuv444p12le"), "4:4:4 12-bit")
+        XCTAssertNil(ClipAnalyzer.sampling(pixelFormat: "rgb48le"))
+    }
+
     func testAVFoundationFallback() {
         let (p, f) = (ClipAnalyzer.ffprobe, ClipAnalyzer.ffmpeg)
         ClipAnalyzer.ffprobe = nil; ClipAnalyzer.ffmpeg = nil

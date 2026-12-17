@@ -77,8 +77,8 @@ final class SonyTests: XCTestCase {
         XCTAssertEqual(i.camera["tstop"], "T2.8")
         XCTAssertEqual(i.camera["nd"], "1/4")
         XCTAssertEqual(i.camera["sensorFps"], "24")
-        XCTAssertEqual(i.camera["gamma"], "s-gamut3-cine / s-log3-cine")
-        XCTAssertEqual(i.cameraLine, "VENICE 2 · EI 800 · 5600K · 40mm · 180°")
+        XCTAssertEqual(i.camera["gamma"], "S-Gamut3.Cine / S-Log3")
+        XCTAssertEqual(i.cameraLine, "VENICE 2 · EI 800 · 5600K · 40mm · 180° · S-Gamut3.Cine / S-Log3")
     }
 
     /// Device and Lens elements name the camera and lens when the document has them.
@@ -214,6 +214,23 @@ final class SonyTests: XCTestCase {
         let before = try String(contentsOf: log, encoding: .utf8)
         XCTAssertNil(p.probe(prores))
         XCTAssertEqual(try String(contentsOf: log, encoding: .utf8), before)
+    }
+
+    /// A camera newer than the installed RAW Viewer: rawexporter refuses the clip whatever is asked
+    /// (FX5 X-OCN C2 with RAW Viewer 5.3.0, 2026-12-17). The report says why, not "no picture".
+    func testRAWViewerRefusalIsSaid() {
+        let out = "version : 5.3.0.03130\nfailed : [this resolution is not supported]\n"
+        XCTAssertEqual(SonyRAWViewerProvider.failureNote(out, version: "5.3.0", camera: "ILME-FX5"),
+                       "Sony RAW Viewer 5.3.0 cannot decode this clip (“this resolution is not supported”): the ILME-FX5's X-OCN needs a newer RAW Viewer; see RAW tools in AlphaReplica")
+        XCTAssertEqual(SonyRAWViewerProvider.failureNote("failed : [cannot open]", version: nil, camera: nil), "Sony RAW Viewer gave no picture: “cannot open”")
+        XCTAssertNil(SonyRAWViewerProvider.failureNote("done", version: "5.3.0", camera: nil))
+    }
+
+    func testColourNames() {
+        XCTAssertEqual(SonyClipXML.colourName("s-gamut3-cine"), "S-Gamut3.Cine")
+        XCTAssertEqual(SonyClipXML.colourName("s-log3-cine"), "S-Log3")
+        XCTAssertEqual(SonyClipXML.colourName("rec709"), "Rec.709")
+        XCTAssertEqual(SonyClipXML.colourName("something-new"), "something-new")
     }
 
     func testDPXReader() throws {

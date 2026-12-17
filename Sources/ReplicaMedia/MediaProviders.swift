@@ -18,6 +18,12 @@ public protocol MediaProvider: Sendable {
     func probe(_ url: URL) -> ClipInfo?
     /// A JPEG of the frame at `seconds`, longest edge `maxEdge`.
     func still(_ url: URL, at seconds: Double, info: ClipInfo, maxEdge: Int) -> Data?
+    /// Why no still came, in words for the report (the tool's own message), when the provider can tell.
+    func whyNoStill(_ url: URL, info: ClipInfo) -> String?
+}
+
+public extension MediaProvider {
+    func whyNoStill(_ url: URL, info: ClipInfo) -> String? { nil }
 }
 
 public enum MediaProviders {
