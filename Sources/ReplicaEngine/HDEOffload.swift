@@ -116,9 +116,10 @@ public final class HDEOffloadEngine: CopyRunner {
 
         var progress = CopyProgress(phase: .copying, totalBytes: sourceBytes, totalFiles: files.count, sourceBytesRead: 0,
                                     destinationBytes: Array(repeating: 0, count: n), filesDone: 0)
-        func report(_ bytes: UInt64, file: String?) {
+        func report(_ bytes: UInt64, file: String?, filesDone: Int? = nil) {
             progress.sourceBytesRead = bytes
             progress.currentFile = file
+            if let filesDone { progress.filesDone = filesDone }
             for i in 0..<n where alive[i] { progress.destinationBytes[i] = bytes }
             onEvent(.progress(progress))
         }
@@ -138,14 +139,18 @@ public final class HDEOffloadEngine: CopyRunner {
             for o in outputs { try? fm.createDirectory(at: o, withIntermediateDirectories: true) }
             let reportURL = work.appendingPathComponent("report-\(k + 1).json")
             let sizes = Dictionary(clips.map { (src.appendingPathComponent($0.path).standardizedFileURL.path, $0.size) }, uniquingKeysWith: { a, _ in a })
-            let base = bytesDone
-            let run = try encode(input: input, outputs: outputs, algorithm: algorithms[0], report: reportURL, sizes: sizes) { done, file in
-                report(base + done, file: file)
+            let base = bytesDone, baseFiles = progress.filesDone
+            let run = try encode(input: input, outputs: outputs, algorithm: algorithms[0], report: reportURL, sizes: sizes) { done, clipsDone, file in
+                report(base + done, file: file, filesDone: baseFiles + clipsDone)
             }
             if transcoder == nil { transcoder = (run.version ?? Self.version(of: tool)).map { "arrirawhde \($0)" } ?? "arrirawhde" }
             if isCancelled { cleanUp(partials, alive); throw CopyError.cancelled }
             let folderClips = clips.filter { Self.isInside($0.path, folder) }
-            bytesDone += folderClips.reduce(UInt64(0)) { $0 + $1.size }
+            // The clips, and the folder's other files the transcoder copies with them.
+            let folderOthers = others.filter { Self.isInside($0.path, folder) }
+            bytesDone += (folderClips + folderOthers).reduce(UInt64(0)) { $0 + $1.size }
+            progress.filesDone = baseFiles + folderClips.count + folderOthers.count
+            report(bytesDone, file: nil)
             if let problem = run.problem {
                 for i in live { fail(i, FileFailure(path: folder.isEmpty ? "/" : folder, kind: .io, detail: problem)); alive[i] = false }
                 continue
@@ -310,58 +315,128 @@ public final class HDEOffloadEngine: CopyRunner {
     }
 
     /// One run of `arrirawhde`: `input` (a folder of the card) to every output at once.
+    ///
+    /// Progress is not read from the tool's output alone: on a pipe a C program's output comes in
+    /// blocks, minutes apart on a card (Paul, 2026-12-17: spikes of 20 GB/s in the speed chart, then
+    /// nothing). The tool therefore writes to a pseudo-terminal, which it flushes line by line, and its
+    /// "NN% done" (no line end: it comes only when the clip is done) is not waited for: the size of the
+    /// HDE being written on the first destination is read four times a second, converted to bytes of
+    /// the card at the ratio the clips already done gave (HDE ≈ 60 % of the ARRIRAW).
     private func encode(input: URL, outputs: [URL], algorithm: HashAlgorithm, report: URL, sizes: [String: UInt64],
-                        onProgress: @escaping (UInt64, String?) -> Void) throws -> Encode {
+                        onProgress: @escaping (_ bytes: UInt64, _ clipsDone: Int, _ file: String?) -> Void) throws -> Encode {
         let p = Process()
         p.executableURL = tool
         p.arguments = ["-v", "-c", "m2-\(algorithm.rawValue)", "-r", report.path, "-i", input.path] + outputs.flatMap { ["-o", $0.path] }
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        struct Parse { var text = ""; var tail = ""; var done: UInt64 = 0; var current: (String, UInt64)?; var version: String? }
+        guard let (readFD, writeFD) = Self.outputChannel() else {
+            return Encode(problem: "arrirawhde could not be started: no pipe for its output (\(String(cString: strerror(errno))))")
+        }
+        let writeHandle = FileHandle(fileDescriptor: writeFD, closeOnDealloc: false)
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = writeHandle
+        p.standardError = writeHandle
+        struct Parse {
+            var text = ""; var partial = ""
+            var done: UInt64 = 0, clipsDone = 0
+            var current: (path: String, size: UInt64)?
+            /// Of the current clip, in bytes of the card.
+            var share: UInt64 = 0
+            /// HDE and ARRIRAW bytes of the clips done, for the ratio between them.
+            var hdeDone: UInt64 = 0, rawDone: UInt64 = 0
+            var version: String?
+        }
         let state = Locked(Parse())
         let fileLine = try NSRegularExpression(pattern: #"Transcoding file \(\d+/\d+\) (.+?) to "#)
         let percent = try NSRegularExpression(pattern: #"(\d{1,3})% done"#)
         let versionLine = try NSRegularExpression(pattern: #"\bv\.(\d+(?:\.\d+)+)"#)
-        pipe.fileHandleForReading.readabilityHandler = { h in
-            let d = h.availableData
-            guard !d.isEmpty else { return }
-            let s = String(decoding: d, as: UTF8.self)
-            let (bytes, file) = state.with { st -> (UInt64, String?) in
+        let inputRoot = input.standardizedFileURL.path
+        let firstOutput = outputs.first
+        /// Where the HDE of a clip of the card is written on the first destination.
+        func hdeFile(of clip: String) -> String? {
+            guard let firstOutput, clip.hasPrefix(inputRoot + "/") else { return nil }
+            let rel = String(clip.dropFirst(inputRoot.count + 1))
+            return firstOutput.appendingPathComponent(Self.hdeName(rel)).path
+        }
+        func size(_ path: String?) -> UInt64? {
+            guard let path else { return nil }
+            var s = stat()
+            return stat(path, &s) == 0 ? UInt64(max(0, s.st_size)) : nil
+        }
+        /// Each line once: "\r" ends a line too (the tool's "NN% done" are separated by it).
+        func take(_ s: String) {
+            state.with { st in
                 st.text += s
                 if st.text.count > 200_000 { st.text = String(st.text.suffix(100_000)) }
-                let buf = st.tail + s
-                let ns = buf as NSString
-                if st.version == nil, let m = versionLine.firstMatch(in: buf, range: NSRange(location: 0, length: ns.length)) {
-                    st.version = ns.substring(with: m.range(at: 1))
+                st.partial += s
+                guard let end = st.partial.lastIndex(where: \.isNewline) else { return }
+                let complete = st.partial[...end]
+                st.partial = String(st.partial[st.partial.index(after: end)...])
+                for line in complete.split(whereSeparator: \.isNewline) {
+                    let l = String(line), ns = l as NSString, all = NSRange(location: 0, length: ns.length)
+                    if st.version == nil, let m = versionLine.firstMatch(in: l, range: all) {
+                        st.version = ns.substring(with: m.range(at: 1))
+                    }
+                    if let m = fileLine.firstMatch(in: l, range: all) {
+                        if let c = st.current {
+                            st.done += c.size; st.clipsDone += 1
+                            if let h = size(hdeFile(of: c.path)), h > 0 { st.hdeDone += h; st.rawDone += c.size }
+                        }
+                        let path = URL(fileURLWithPath: ns.substring(with: m.range(at: 1))).standardizedFileURL.path
+                        st.current = (path, sizes[path] ?? 0)
+                        st.share = 0
+                    } else if let m = percent.firstMatch(in: l, range: all), let c = st.current,
+                              let pct = UInt64(ns.substring(with: m.range(at: 1))) {
+                        st.share = max(st.share, c.size * min(pct, 100) / 100)
+                    }
                 }
-                for m in fileLine.matches(in: buf, range: NSRange(location: 0, length: ns.length)) {
-                    if let c = st.current { st.done += c.1 }
-                    let path = ns.substring(with: m.range(at: 1))
-                    st.current = (path, sizes[URL(fileURLWithPath: path).standardizedFileURL.path] ?? 0)
-                }
-                var share: UInt64 = 0
-                if let last = percent.matches(in: buf, range: NSRange(location: 0, length: ns.length)).last, let c = st.current,
-                   let pct = UInt64(ns.substring(with: last.range(at: 1))) {
-                    share = c.1 * min(pct, 100) / 100
-                }
-                st.tail = String(buf.suffix(400))
-                return (st.done + share, st.current.map { ($0.0 as NSString).lastPathComponent })
             }
-            onProgress(bytes, file)
         }
+        // Read the output on its own thread: the tool must never wait for us to empty the channel.
+        let readerDone = DispatchSemaphore(value: 0)
+        let reader = Thread {
+            var buffer = [UInt8](repeating: 0, count: 64 << 10)
+            while true {
+                let r = read(readFD, &buffer, buffer.count)
+                if r > 0 { take(String(decoding: buffer[0..<r], as: UTF8.self)) }
+                else if r < 0 && errno == EINTR { continue }
+                else { break }                  // end of output (a terminal answers EIO once the tool has gone)
+            }
+            readerDone.signal()
+        }
+        reader.start()
         do { try p.run() } catch {
-            pipe.fileHandleForReading.readabilityHandler = nil
+            close(writeFD)
+            _ = readerDone.wait(timeout: .now() + 2)
+            close(readFD)
             return Encode(problem: "arrirawhde could not be started: \(error.localizedDescription)")
         }
+        close(writeFD)                          // the tool holds its own copy: its exit ends the reading
         running.with { $0 = p }
         if isCancelled { p.terminate() }
+        var reported: (UInt64, Int, String?)?
+        while p.isRunning {
+            Thread.sleep(forTimeInterval: 0.25)
+            let current = state.with { $0.current }
+            let written = current.flatMap { size(hdeFile(of: $0.path)) } ?? 0
+            let now = state.with { st -> (UInt64, Int, String?) in
+                if let c = st.current, c.path == current?.path, written > 0 {
+                    let ratio = st.rawDone > 0 ? min(1, max(0.3, Double(st.hdeDone) / Double(st.rawDone))) : 0.6
+                    // Short of the clip's end until the tool says it is done.
+                    st.share = max(st.share, min(c.size * 99 / 100, UInt64(Double(written) / ratio)))
+                }
+                return (st.done + st.share, st.clipsDone, st.current.map { ($0.path as NSString).lastPathComponent })
+            }
+            if reported.map({ $0 != now }) ?? true { reported = now; onProgress(now.0, now.1, now.2) }
+        }
         p.waitUntilExit()
         running.with { $0 = nil }
-        pipe.fileHandleForReading.readabilityHandler = nil
-        // What was still in the pipe.
-        let rest = pipe.fileHandleForReading.readDataToEndOfFile()
-        let st = state.with { st -> Parse in st.text += String(decoding: rest, as: UTF8.self); return st }
+        if readerDone.wait(timeout: .now() + 5) == .timedOut {
+            // Something the tool started still holds the output open: stop reading it.
+            close(readFD)
+            _ = readerDone.wait(timeout: .now() + 2)
+        } else {
+            close(readFD)
+        }
+        let st = state.get
         var out = Encode()
         out.version = st.version
         if isCancelled { return out }
@@ -391,6 +466,29 @@ public final class HDEOffloadEngine: CopyRunner {
             out.items[URL(fileURLWithPath: input).standardizedFileURL.path] = .init(output: output, status: (i["status"] as? String) ?? "")
         }
         return out
+    }
+
+    /// Where the tool writes its output: a pseudo-terminal, so that it flushes each line as it prints
+    /// it (on a pipe its output waits in a buffer, minutes on a card); a pipe if none can be opened.
+    /// (read end, write end), or nil.
+    static func outputChannel() -> (Int32, Int32)? {
+        var primary: Int32 = -1, replica: Int32 = -1
+        if openpty(&primary, &replica, nil, nil, nil) == 0 {
+            _ = fcntl(primary, F_SETFD, FD_CLOEXEC)
+            _ = fcntl(replica, F_SETFD, FD_CLOEXEC)
+            return (primary, replica)
+        }
+        var fds: [Int32] = [-1, -1]
+        guard pipe(&fds) == 0 else { return nil }
+        _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
+        return (fds[0], fds[1])
+    }
+
+    /// The name the transcoder gives the HDE of a clip: the codec letter `a` becomes `h`
+    /// (A_0001C001_240504_104800_a12NR.mxf → A_0001C001_240504_104800_h12NR.mxf).
+    static func hdeName(_ path: String) -> String {
+        path.replacingOccurrences(of: #"_[aA]([0-9A-Za-z]{4}\.[mM][xX][fF])$"#, with: "_h$1", options: .regularExpression)
     }
 
     /// The transcoder's version, from the usage it prints when run alone ("v.1.6.4.47 Oct  7 2025").

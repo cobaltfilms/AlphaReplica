@@ -120,6 +120,34 @@ final class HDEOffloadTests: XCTestCase {
         for d in dests { XCTAssertFalse(fm.fileExists(atPath: d.path)) }
     }
 
+    /// The progress follows the HDE as it is written (Paul, 2026-12-17: on a real card the speed chart
+    /// showed spikes of 20 GB/s and "0 of 79 files": the tool's output came in blocks, minutes apart),
+    /// and counts the files done.
+    func testProgressFollowsTheEncodeAndCountsFiles() throws {
+        setenv("FAKE_HDE_MODE", "slow", 1)
+        let dests = destinations(2)
+        var o = CopyOptions()
+        o.algorithms = [.md5]
+        let events = Locked([CopyProgress]())
+        let r = try HDEOffloadEngine(tool: tool, isARRIRAW: Self.isARRIRAW).run(CopyJobSpec(source: card, destinations: dests, options: o)) { e in
+            if case .progress(let p) = e, p.phase == .copying { events.with { $0.append(p) } }
+        }
+        XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
+        let copying = events.get
+        let first = UInt64(300_000)          // the first clip of the card
+        XCTAssertTrue(copying.contains { $0.sourceBytesRead > 0 && $0.sourceBytesRead < first },
+                      "no progress inside the first clip: \(copying.map(\.sourceBytesRead))")
+        XCTAssertEqual(copying.map(\.sourceBytesRead), copying.map(\.sourceBytesRead).sorted(), "progress went back")
+        XCTAssertTrue(copying.contains { $0.filesDone == 1 }, "the first clip done was not counted: \(copying.map(\.filesDone))")
+        XCTAssertEqual(copying.last?.filesDone, copying.last?.totalFiles)
+        XCTAssertEqual(copying.last?.sourceBytesRead, copying.last?.totalBytes)
+    }
+
+    func testHDEName() {
+        XCTAssertEqual(HDEOffloadEngine.hdeName("A_0001_12NR/A_0001C001_240504_104800_a12NR.mxf"), "A_0001_12NR/A_0001C001_240504_104800_h12NR.mxf")
+        XCTAssertEqual(HDEOffloadEngine.hdeName("x/A_0001_12NR_AVID.ale"), "x/A_0001_12NR_AVID.ale")
+    }
+
     /// With ARRI's real transcoder and a real card folder (kept out of the repository):
     /// `ALPHAREPLICA_HDE_CARD=/Volumes/<card> swift test --filter HDEOffloadTests`.
     func testRealTranscoder() throws {
@@ -128,9 +156,18 @@ final class HDEOffloadTests: XCTestCase {
         let dests = destinations(2)
         var o = CopyOptions()
         o.algorithms = [.xxh128, .md5]
+        let events = Locked([(Date, CopyProgress)]())
         let r = try HDEOffloadEngine(tool: URL(fileURLWithPath: "/usr/local/bin/arrirawhde"), isARRIRAW: Self.isARRIRAW)
-            .run(CopyJobSpec(source: URL(fileURLWithPath: path), destinations: dests, options: o))
+            .run(CopyJobSpec(source: URL(fileURLWithPath: path), destinations: dests, options: o)) { e in
+                if case .progress(let p) = e, p.phase == .copying { events.with { $0.append((Date(), p)) } }
+            }
         XCTAssertTrue(r.isSealed, "\(r.destinations.map(\.failures))")
+        let copying = events.get
+        XCTAssertEqual(copying.last?.1.filesDone, copying.last?.1.totalFiles)
+        let t0 = copying.first?.0 ?? Date()
+        for (t, p) in copying {
+            print(String(format: "%6.2f s  %14llu bytes  %d/%d files  %@", t.timeIntervalSince(t0), p.sourceBytesRead, p.filesDone, p.totalFiles, p.currentFile ?? "-"))
+        }
         XCTAssertFalse(r.transcoded.isEmpty)
         for d in dests { XCTAssertTrue(try MHLVerifier.verify(root: d).isClean) }
         print("HDE: \(r.sourceByteCount ?? 0) bytes of card → \(r.byteCount) bytes on each destination, \(r.transcoder ?? "")")
@@ -160,7 +197,17 @@ final class HDEOffloadTests: XCTestCase {
       echo "[$input] Transcoding file ($i/$n) $f to ${outs[0]}/$hname"
       printf '50%% done100%% done'
       size=$(stat -f %z "$f")
-      for o in "${outs[@]}"; do mkdir -p "$o"; head -c $((size / 2)) "$f" > "$o/$hname"; printf 'HDE' >> "$o/$hname"; last="$o/$hname"; done
+      if [ "$FAKE_HDE_MODE" = "slow" ]; then
+        # Like the real tool: the first output grows while the clip is encoded (each clip's size is chosen so that 4 × size/8 = size/2).
+        [ -t 1 ] || { echo "output is not a terminal"; exit 4; }
+        mkdir -p "${outs[0]}"; : > "${outs[0]}/$hname"
+        for k in 1 2 3 4; do head -c $((size / 8)) "$f" >> "${outs[0]}/$hname"; sleep 0.4; done
+        printf 'HDE' >> "${outs[0]}/$hname"
+        for o in "${outs[@]:1}"; do mkdir -p "$o"; cp "${outs[0]}/$hname" "$o/$hname"; done
+        last="${outs[${#outs[@]}-1]}/$hname"
+      else
+        for o in "${outs[@]}"; do mkdir -p "$o"; head -c $((size / 2)) "$f" > "$o/$hname"; printf 'HDE' >> "$o/$hname"; last="$o/$hname"; done
+      fi
       [ -n "$items" ] && items="$items,"
       items="$items{\"input\":\"$f\",\"output\":\"$last\",\"status\":\"done\"}"
     done
