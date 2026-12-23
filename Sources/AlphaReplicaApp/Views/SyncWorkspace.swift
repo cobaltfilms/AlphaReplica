@@ -175,9 +175,11 @@ private struct SyncPlanView: View {
                 Text(p).foregroundStyle(Theme.warn).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 10)
             }
             if let s = n.sheet {
+                let groups = s.groups(sync.show, sync.search), shown = groups.flatMap(\.lines), off = n.stale || n.work != nil
                 bar(s, n.stale)
-                header
-                list(s).disabled(n.stale || n.work != nil).opacity(n.stale ? 0.5 : 1)
+                if !s.picked.isEmpty { together(s, shown).disabled(off) }
+                header(s, shown).disabled(off)
+                list(s, groups).disabled(n.stale || n.work != nil).opacity(n.stale ? 0.5 : 1)
             } else if n.work == nil {
                 VStack(spacing: 8) {
                     Text(!n.there.a || !n.there.b ? "Waiting for \(n.there.a ? "B" : n.there.b ? "A" : "both folders")" : "Compare to see what would be done")
@@ -303,14 +305,34 @@ private struct SyncPlanView: View {
             }
             Spacer(minLength: 8)
             if stale { Text("Compare again: the settings or the files changed").font(Theme.ui(11)).foregroundStyle(Theme.warn).lineLimit(1) }
-            TextField("Find", text: $sync.search).textFieldStyle(.roundedBorder).frame(width: 130)
+            TextField("Find", text: $sync.search).textFieldStyle(.roundedBorder).frame(width: 130).help("A name or part of one. Several: Salt Harbour; Low Tide")
         }
         .lineLimit(1).padding(.horizontal, 14).padding(.bottom, 10)
     }
 
     static let action: CGFloat = 128, size: CGFloat = 70
-    private var header: some View {
+    /// One choice for all the ticked lines.
+    private func together(_ s: SyncSheet, _ shown: [Int]) -> some View {
+        let hidden = s.picked.subtracting(shown).count, n = s.picked.count
+        let size = s.picked.reduce(UInt64(0)) { $0 + max(s.item($1).sizeA ?? 0, s.item($1).sizeB ?? 0) }
+        return HStack(spacing: 10) {
+            Text("\(n) \(n == 1 ? "file" : "files") ticked, \(ByteCount.format(size))").font(Theme.ui(12, .semibold))
+            if hidden > 0 { Text("\(hidden) of them not shown here").font(Theme.ui(11)).foregroundStyle(Theme.warn) }
+            Spacer(minLength: 8)
+            Menu("Set all to…") {
+                ForEach(s.pickedChoices, id: \.title) { c in
+                    Button(c.count == n ? c.title : "\(c.title) (\(c.count) of \(n))") { sync.choose(c.title, s.picked.sorted(), task.id) }
+                }
+            }
+            .fixedSize()
+            Button("Untick") { sync.unpick(task.id) }.buttonStyle(ConsoleButtonStyle(small: true))
+        }
+        .lineLimit(1).padding(.horizontal, 14).padding(.bottom, 10)
+    }
+
+    private func header(_ s: SyncSheet, _ shown: [Int]) -> some View {
         HStack(spacing: 10) {
+            SyncTick(sheet: s, lines: shown, label: "Tick all the lines shown") { sync.pick(shown, task.id) }
             Caps("On A").frame(maxWidth: .infinity, alignment: .leading)
             Caps("Will do").frame(width: Self.action)
             Caps("On B").frame(maxWidth: .infinity, alignment: .leading)
@@ -321,17 +343,16 @@ private struct SyncPlanView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
     }
 
-    @ViewBuilder private func list(_ s: SyncSheet) -> some View {
-        let groups = s.groups(sync.show, sync.search)
+    @ViewBuilder private func list(_ s: SyncSheet, _ groups: [SyncSheet.Group]) -> some View {
         if groups.isEmpty {
             Text(s.groups.isEmpty ? "The two sides are the same." : "Nothing here.").foregroundStyle(Theme.t2).frame(maxHeight: .infinity)
         } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(groups) { g in
-                        SyncLine(sheet: s, lines: g.lines, open: open.contains(g.id), toggle: g.lines.count > 1 ? { if open.remove(g.id) == nil { open.insert(g.id) } } : nil) { sync.choose($0, g.lines, task.id) }
+                        SyncLine(sheet: s, lines: g.lines, pick: { sync.pick(g.lines, task.id) }, open: open.contains(g.id), toggle: g.lines.count > 1 ? { if open.remove(g.id) == nil { open.insert(g.id) } } : nil) { sync.choose($0, g.lines, task.id) }
                         if g.lines.count > 1, open.contains(g.id) {
-                            ForEach(g.lines, id: \.self) { i in SyncLine(sheet: s, lines: [i], inside: true) { sync.choose($0, [i], task.id) } }
+                            ForEach(g.lines, id: \.self) { i in SyncLine(sheet: s, lines: [i], pick: { sync.pick([i], task.id) }, inside: true) { sync.choose($0, [i], task.id) } }
                         }
                     }
                 }
@@ -340,10 +361,27 @@ private struct SyncPlanView: View {
     }
 }
 
+/// Whether lines are ticked: all, some or none.
+private struct SyncTick: View {
+    let sheet: SyncSheet
+    let lines: [Int]
+    let label: String
+    let pick: () -> Void
+    var body: some View {
+        let n = lines.reduce(0) { $0 + (sheet.picked.contains($1) ? 1 : 0) }, all = n > 0 && n == lines.count
+        Button(action: pick) {
+            Image(systemName: all ? "checkmark.square.fill" : n > 0 ? "minus.square.fill" : "square").font(.system(size: 13))
+                .foregroundStyle(n > 0 ? Theme.accent : Theme.t2).frame(width: 16, height: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(lines.isEmpty).help(label).accessibilityLabel(label).accessibilityValue(all ? "ticked" : n > 0 ? "some ticked" : "not ticked")
+    }
+}
+
 /// One line of the plan, or several that say the same of one folder.
 private struct SyncLine: View {
     let sheet: SyncSheet
     let lines: [Int]
+    let pick: () -> Void
     var inside = false
     var open = false
     var toggle: (() -> Void)?
@@ -355,6 +393,7 @@ private struct SyncLine: View {
         let after = lines.count == 1 ? sheet.choice(lines[0]).items.first ?? i : i
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 10) {
+                SyncTick(sheet: sheet, lines: lines, label: lines.count == 1 ? "Tick this line" : "Tick these \(lines.count) files", pick: pick)
                 HStack(spacing: 5) {
                     if let toggle {
                         Button(action: toggle) { Image(systemName: open ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).frame(width: 14, height: 20).contentShape(Rectangle()) }
@@ -367,7 +406,7 @@ private struct SyncLine: View {
                 path(after.b ?? i.b, .b, after.action).frame(maxWidth: .infinity, alignment: .leading)
                 Text(size).font(Theme.mono(10.5)).foregroundStyle(Theme.t2).frame(width: SyncPlanView.size, alignment: .trailing)
             }
-            if !inside, let w = why(i) { Text(w).font(Theme.ui(11)).foregroundStyle(Theme.t2.opacity(0.9)).padding(.leading, toggle == nil ? 0 : 19) }
+            if !inside, let w = why(i) { Text(w).font(Theme.ui(11)).foregroundStyle(Theme.t2.opacity(0.9)).padding(.leading, toggle == nil ? 26 : 45) }
         }
         .padding(.horizontal, 14).padding(.leading, inside ? 19 : 0).padding(.vertical, inside ? 5 : 8)
         .background(inside ? Theme.rgb(0x161616) : .clear)

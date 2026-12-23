@@ -8,12 +8,13 @@ struct SyncSheet {
     /// Consecutive lines that say the same of files of one folder, shown as one.
     struct Group: Identifiable, Equatable { var id: Int { lines[0] }; var lines: [Int] }
     enum Show: Int, CaseIterable {
-        case all, copies, places, changes, questions
-        var title: String { ["Everything", "Copies", "Other name or place", "Replaced and removed", "To decide"][rawValue] }
+        case all, copiesToA, copiesToB, places, changes, questions
+        var title: String { ["Everything", "Copies to A", "Copies to B", "Other name or place", "Replaced and removed", "To decide"][rawValue] }
         func takes(_ a: SyncDocument.Action) -> Bool {
             switch self {
             case .all: return true
-            case .copies: return [.copyAToB, .copyBToA].contains(a)
+            case .copiesToA: return a == .copyBToA
+            case .copiesToB: return a == .copyAToB
             case .places: return [.renameOnA, .renameOnB, .namedDifferently, .secondCopy, .folderOnA, .folderOnB].contains(a)
             case .changes: return [.replaceOnA, .replaceOnB, .removeOnA, .removeOnB, .emptyFolderOnA, .emptyFolderOnB].contains(a)
             case .questions: return a.isQuestion
@@ -30,6 +31,8 @@ struct SyncSheet {
     /// Line → the choice taken; absent: what the plan proposes.
     private(set) var chosen: [Int: Int] = [:]
     private(set) var toDecide = 0
+    /// Lines ticked, to be given one choice together.
+    var picked: Set<Int> = []
 
     init(_ d: SyncDocument, readOnly: SyncSide?, took: TimeInterval) {
         document = d; self.readOnly = readOnly; made = Date(); self.took = took
@@ -58,12 +61,22 @@ struct SyncSheet {
             toDecide += (all[n].isQuestion ? 1 : 0) - (was ? 1 : 0)
         }
     }
+    /// Ticks these lines, or unticks them when all are.
+    mutating func pick(_ lines: [Int]) { if picked.isSuperset(of: lines) { picked.subtract(lines) } else { picked.formUnion(lines) } }
+    /// What the ticked lines can be given, and to how many of them, in the order the lines give it.
+    var pickedChoices: [(title: String, count: Int)] {
+        var titles: [String] = [], count: [String: Int] = [:]
+        for i in picked.sorted() { for c in choices(i) { if count[c.title] == nil { titles.append(c.title) }; count[c.title, default: 0] += 1 } }
+        return titles.map { ($0, count[$0]!) }
+    }
+    /// - Parameter text: several names are told apart by semicolons: a line with any of them is shown.
     func groups(_ show: Show, _ text: String) -> [Group] {
-        guard show != .all || !text.isEmpty else { return groups }
+        let words = text.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard show != .all || !words.isEmpty else { return groups }
         return groups.compactMap { g in
             guard show.takes(item(g.lines[0]).action) else { return nil }
-            guard !text.isEmpty else { return g }
-            let l = g.lines.filter { i in [item(i).a, item(i).b].contains { $0?.localizedStandardContains(text) == true } }
+            guard !words.isEmpty else { return g }
+            let l = g.lines.filter { i in [item(i).a, item(i).b].contains { p in p.map { p in words.contains { p.localizedStandardContains($0) } } == true } }
             return l.isEmpty ? nil : Group(lines: l)
         }
     }
@@ -241,6 +254,8 @@ final class SyncModel: ObservableObject {
         }
     }
 
+    func pick(_ lines: [Int], _ id: String) { update(id) { $0.sheet?.pick(lines) } }
+    func unpick(_ id: String) { update(id) { $0.sheet?.picked = [] } }
     func choose(_ title: String, _ lines: [Int], _ id: String) { update(id) { $0.sheet?.choose(title, for: lines) } }
 
     /// Carries out the plan shown, with its decisions.

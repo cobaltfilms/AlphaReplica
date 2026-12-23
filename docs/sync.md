@@ -26,6 +26,12 @@ The first folder is A, the second B.
   The Mac is kept awake during a sync. Waking it for one needs an administrator: When gives the command.
 - Notifications: this Mac, ntfy, webhook, e-mail through your own SMTP server (Settings › Notifications).
 
+## Deciding many lines at once
+
+Tick lines, a folder, or with the box above the list all that is shown, then **Set all to…** gives them one choice
+(Skip, Keep A…). **Copies to A**, **Copies to B** and **Find** narrow what is shown; Find takes several names, apart by
+semicolons: `Salt Harbour; Low Tide`.
+
 ## Folder structure
 
 | | |

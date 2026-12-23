@@ -409,8 +409,17 @@ enum SelfTest {
         ok = check(s.task?.name == "A and B" && s.task?.schedule.enabled == false && s.state(id).there == (true, true), "a sync is added from two folders, and runs only by hand") && ok
         s.compare(id); idle()
         guard let sheet = s.state(id).sheet, let q = sheet.groups(.questions, "").first?.lines else { return check(false, "SYNC compares: \(s.state(id).message ?? "")") }
-        ok = check(sheet.toDecide == 1 && sheet.groups(.places, "").count == 1 && sheet.groups(.copies, "").count == 2 && text(b, "Films/Low Tide/tide.mov") != nil && text(a, "Films/Low Tide/tide.mov") == nil,
+        ok = check(sheet.toDecide == 1 && sheet.groups(.places, "").count == 1 && sheet.groups(.copiesToA, "").count == 1 && sheet.groups(.copiesToB, "").count == 1 && text(b, "Films/Low Tide/tide.mov") != nil && text(a, "Films/Low Tide/tide.mov") == nil,
                    "SYNC compares and writes nothing: two copies, one film recognised under two folder names, one question") && ok
+        let found = sheet.groups(.all, "low tide; NOTES.txt ;").flatMap(\.lines), some = sheet.groups(.copiesToA, "low tide; notes").flatMap(\.lines)
+        s.pick(found, id); s.pick(some, id)
+        let one = s.state(id).sheet?.picked
+        s.pick(found, id); s.choose("Skip", s.state(id).sheet?.picked.sorted() ?? [], id)
+        let two = s.state(id).sheet
+        ok = check(found.count == 2 && some.count == 1 && one == Set(q) && two?.picked == Set(found) && two?.pickedChoices.first { $0.title == "Skip" }?.count == 1
+                   && two?.choice(some[0]).title == "Skip" && two?.toDecide == 1, "several names found at once, lines ticked and set together, only those that take the choice") && ok
+        s.choose("Copy to A", some, id); s.unpick(id)
+        ok = check(s.state(id).sheet?.picked.isEmpty == true && s.state(id).sheet?.chosen.isEmpty == true, "set back to what the plan proposes") && ok
         s.choose("Keep A", q, id)
         ok = check(s.state(id).sheet?.toDecide == 0, "the question is decided on its line") && ok
         s.apply(id); idle()

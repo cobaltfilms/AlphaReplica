@@ -88,6 +88,7 @@ enum Snapshot {
         func kept(_ p: String, _ why: SyncArchive.Why, _ days: Double, _ size: UInt64) -> SyncArchive.Entry { .init(id: "\(days)/\(p)", side: .b, path: p, why: why, archived: now.addingTimeInterval(-days * 86400), size: size, modified: now.addingTimeInterval(-days * 2e5)) }
         m.demo(t.id, SyncDocument(p, a: t.url(.a), b: t.url(.b)), runs: [r, bad, c],
                archive: [kept("Films/Salt Harbour/Salt Harbour.srt", .replaced, 1, 94_000), kept("Films/Salt Flats (1962)/Salt Flats.mkv", .removed, 5, 2_310_000_000), kept("Films/Salt Harbour/Salt Harbour.srt", .replaced, 14, 93_000)])
+        if let lines = m.state(t.id).sheet?.groups(.copiesToA, "").flatMap(\.lines) { m.pick(lines, t.id) }
         return m
     }
 
