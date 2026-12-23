@@ -65,6 +65,9 @@ In this order:
    `Show/Season 1` is kept flat in `Show`. A new episode then goes into the folder that exists there.
 4. **Same name written differently**: case, accents, punctuation, dashes, spaces, invisible characters
    (`5 %` and `5%`, `A – B` and `A - B`).
+   Mac OS Extended (HFS+) takes two names that differ only by a joiner, a direction mark or a zero-width no-break
+   space for one. Two such files with the same contents on the other volume: it has it once, nothing is copied. With
+   other contents, the plan asks.
 5. **Names that only look alike**, with nothing in common to prove it: a letter or two in a long word
    (`popolo` / `populo`), a year on one side only, years one apart. Nothing is copied; the plan lists them
    to decide. `--copy-similar` copies them. Episodes, languages, resolutions and part numbers are never

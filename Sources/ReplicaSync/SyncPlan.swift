@@ -128,11 +128,11 @@ public struct SyncPlan: Sendable {
         // Names first, then the copies, worked out on the folders as the renames leave them.
         let trees: [SyncSide: SyncTree] = [.a: a, .b: b]
         var taken: [SyncSide: Set<String>] = [:]
-        for (s, t) in trees { taken[s] = Set(t.files.map { SyncPath.key($0.path) }).union(t.folders.keys) }
+        for (s, t) in trees { taken[s] = Set(t.files.map { t.key($0.path) }).union(t.ignoresInvisible ? t.folders.values.map(t.key) : Array(t.folders.keys)) }
         var moves: [SyncSide: [Int: String]] = [.a: [:], .b: [:]], list: [Move] = []
         func move(_ side: SyncSide, _ i: Int, to path: String) {
-            let f = trees[side]!.files[i], to = trees[side]!.spelled(path)
-            guard SyncPath.key(to) != SyncPath.key(f.path), !trees[side]!.isLeftOut(to), taken[side]!.insert(SyncPath.key(to)).inserted else { return }
+            let t = trees[side]!, f = t.files[i], to = t.spelled(path)
+            guard t.key(to) != t.key(f.path), !t.isLeftOut(to), taken[side]!.insert(t.key(to)).inserted else { return }
             moves[side]![i] = to
             list.append(Move(side: side, file: f, to: to))
         }
@@ -221,6 +221,8 @@ private final class SyncPlanner {
     private var subfolders: [SyncSide: [String: [String]]] = [:]
     private var pathIndex: [SyncSide: [String: Int]] = [:]
     private var inFolder: [SyncSide: [String: [Int]]] = [:]
+    /// By `SyncPath.seen`, for a volume that ignores invisible characters.
+    private var seenIndex: [SyncSide: [String: Int]] = [:]
 
     /// From this size on, equal contents are proof wherever the files are. Smaller ones (covers,
     /// sidecars, empty subtitles) can be alike in unrelated folders: they count only between folders
@@ -235,12 +237,15 @@ private final class SyncPlanner {
         for (s, t) in trees {
             left[s] = Set(t.files.indices)
             pathIndex[s] = Dictionary(t.files.enumerated().map { (SyncPath.key($1.path), $0) }, uniquingKeysWith: { x, _ in x })
+            if t.ignoresInvisible { seenIndex[s] = Dictionary(t.files.enumerated().map { (t.key($1.path), $0) }, uniquingKeysWith: { x, _ in x }) }
             inFolder[s] = Dictionary(grouping: t.files.indices) { SyncPath.key(SyncPath.parent(t.files[$0].path)) }
             subfolders[s] = Dictionary(grouping: t.folders.values.filter { !$0.isEmpty }) { SyncPath.key(SyncPath.parent($0)) }
         }
     }
 
     private func file(_ s: SyncSide, _ i: Int) -> SyncFile { trees[s]!.files[i] }
+    /// The file that a new one at `path` would meet.
+    private func at(_ s: SyncSide, _ path: String) -> Int? { pathIndex[s]![SyncPath.key(path)] ?? seenIndex[s]?[SyncPath.seen(path)] }
     private func folderKey(_ s: SyncSide, _ i: Int) -> String { SyncPath.key(SyncPath.parent(file(s, i).path)) }
     private func rest(_ s: SyncSide) -> [Int] { left[s]!.sorted { file(s, $0).path < file(s, $1).path } }
     private func settle(_ a: Int, _ b: Int) { left[.a]!.remove(a); left[.b]!.remove(b) }
@@ -563,7 +568,7 @@ private final class SyncPlanner {
         case .new(let p): folder = p
         case .there(let p):
             folder = p
-            if let j = pathIndex[o]![SyncPath.key(SyncPath.join(p, name))] {
+            if let j = at(o, SyncPath.join(p, name)) {
                 // The file there may already be the counterpart of another one here.
                 if left[o]!.contains(j) { return conflict(j, "same name in the same folder, different contents") }
                 if f.size > 0, f.size == file(o, j).size { read([(s, i), (o, j)]) }      // small ones settled by path were not
@@ -592,15 +597,15 @@ private final class SyncPlanner {
         let to = SyncPath.join(folder, name)
         var source = f
         // The model has no such file, but its folders say where it belongs.
-        if options.foldersFrom == o, SyncPath.key(to) != SyncPath.key(f.path) {
-            let here = trees[s]!.spelled(to), k = SyncPath.key(to)
-            if pathIndex[s]![k] == nil, trees[s]!.folders[k] == nil, !trees[s]!.isLeftOut(to), planned.insert("move" + k).inserted {
+        if options.foldersFrom == o, trees[s]!.key(to) != trees[s]!.key(f.path) {
+            let here = trees[s]!.spelled(to), k = trees[s]!.key(to)
+            if at(s, to) == nil, trees[s]!.folders[SyncPath.key(to)] == nil, !trees[s]!.isLeftOut(to), planned.insert("move" + k).inserted {
                 plan.moves.append(.init(side: s, file: f, to: here))
                 source.path = here.precomposedStringWithCanonicalMapping; source.disk = here
             }
         }
         if let only = options.only, only != s { return }
-        guard trees[o]!.folders[SyncPath.key(to)] == nil, planned.insert(o.rawValue + SyncPath.key(to)).inserted else {
+        guard trees[o]!.folders[SyncPath.key(to)] == nil, planned.insert(o.rawValue + trees[o]!.key(to)).inserted else {
             return hold(to, "that name is taken there")
         }
         plan.copies.append(.init(from: s, file: source, to: to))

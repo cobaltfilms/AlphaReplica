@@ -79,7 +79,7 @@ extension SyncDocument.Item {
             let s = lone, path = s == .a ? a : b, like = s == .a ? b : a
             if let path, s == .a ? onB : onA {
                 // Its own path there, or beside what has that name.
-                let taken = like.map { SyncPath.key($0) == SyncPath.key(path) } ?? false
+                let taken = like.map { SyncPath.seen($0) == SyncPath.seen(path) } ?? false
                 let to = taken ? Self.labelled(path, s.rawValue.uppercased()) : path
                 add("Copy to \(s.other.rawValue.uppercased())", [s == .a ? with(.copyAToB, a: path, b: to, from: .a) : with(.copyBToA, a: to, b: path, from: .b)])
             }

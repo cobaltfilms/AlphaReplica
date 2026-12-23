@@ -24,6 +24,10 @@ public struct SyncTree: Sendable {
     /// Files and folders that are there but not looked at (left out, links), by key: what is at the
     /// same place on the other side is not "missing here".
     public var leftOut: Set<String> = []
+    /// The volume takes two names that differ only by invisible characters for one (`SyncPath.seen`).
+    public var ignoresInvisible = false
+    /// What makes a place of its own on this volume.
+    func key(_ path: String) -> String { ignoresInvisible ? SyncPath.seen(path) : SyncPath.key(path) }
     func isLeftOut(_ path: String) -> Bool {
         guard !leftOut.isEmpty else { return false }
         var k = SyncPath.key(path)
@@ -63,7 +67,7 @@ public struct SyncTree: Sendable {
         let before = holding(files), after = holding(out)
         let kept = folders.filter { !before.contains($0.key) || after.contains($0.key) }
         var tree = SyncTree(files: out, folders: Array(kept.values))
-        tree.leftOut = leftOut
+        tree.leftOut = leftOut; tree.ignoresInvisible = ignoresInvisible
         return tree
     }
 
@@ -186,8 +190,16 @@ public struct SyncTree: Sendable {
         }
         walk("")
         var tree = SyncTree(files: files, folders: names)
-        tree.leftOut = out
+        tree.leftOut = out; tree.ignoresInvisible = isHFS(root)
         return tree
+    }
+
+    /// Mac OS Extended, unless it tells upper from lower case: that one compares names exactly.
+    static func isHFS(_ url: URL) -> Bool {
+        var fs = statfs()
+        guard statfs(url.path, &fs) == 0 else { return false }
+        let type = withUnsafeBytes(of: &fs.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return type == "hfs" && (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames != true
     }
 
     static func isLocal(_ url: URL) -> Bool {
@@ -233,6 +245,18 @@ enum SyncPath {
     static func name(_ p: String) -> String { p.lastIndex(of: "/").map { String(p[p.index(after: $0)...]) } ?? p }
     static func join(_ folder: String, _ name: String) -> String { folder.isEmpty ? name : folder + "/" + name }
     static func key(_ p: String) -> String { PathCollisions.key(p, caseInsensitive: true) }
+    /// `key` without the characters that Mac OS Extended ignores in names (joiners, direction marks, the
+    /// zero-width no-break space): measured on a volume, and as in Apple's TN1150.
+    static func seen(_ p: String) -> String {
+        func ignored(_ s: Unicode.Scalar) -> Bool {
+            switch s.value { case 0x200C...0x200F, 0x202A...0x202E, 0x206A...0x206F, 0xFEFF: return true; default: return false }
+        }
+        let k = key(p)
+        guard k.unicodeScalars.contains(where: ignored) else { return k }
+        var out = String.UnicodeScalarView()
+        out.append(contentsOf: k.unicodeScalars.filter { !ignored($0) })
+        return String(out).precomposedStringWithCanonicalMapping
+    }
 }
 
 /// Tells whether two files of one size hold the same thing.

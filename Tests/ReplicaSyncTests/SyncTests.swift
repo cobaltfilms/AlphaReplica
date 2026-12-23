@@ -42,6 +42,41 @@ final class SyncPlanTests: XCTestCase {
     }
     private func copies(_ p: SyncPlan) -> [String] { p.copies.map { "\($0.from.rawValue): \($0.file.path) > \($0.to)" } }
 
+    /// Mac OS Extended takes "S01E06\u{FEFF} x" and "S01E06 x" for one name; other volumes hold both.
+    func testNamesThatAVolumeTakesForOne() {
+        XCTAssertEqual(SyncPath.seen("Été/a\u{FEFF}\u{200E}\u{202A}\u{206F}B.srt"), SyncPath.key("été/ab.srt"))
+        for c in ["\u{200B}", "\u{00A0}", "\u{2060}", "\u{202F}"] { XCTAssertNotEqual(SyncPath.seen("a\(c)b"), "ab") }   // these count there too
+        let odd = "Show/E6\u{FEFF} (x).srt", plain = "Show/E6 (x).srt"
+        func plan(_ a: [String: String], _ b: [String: String], hfs: SyncSide? = .a, asA: Bool = false) -> SyncPlan {
+            var ta = tree(a), tb = tree(b), o = SyncOptions()
+            ta.ignoresInvisible = hfs == .a; tb.ignoresInvisible = hfs == .b
+            if asA { o.namesFrom = .a }
+            return SyncPlan.make(a: ta, b: tb, options: o) { side, f in (side == .a ? a : b)[f.path] }
+        }
+        for asA in [false, true] {
+            // The same contents: there already. Not copied, not a question.
+            for (a, b) in [(odd, plain), (plain, odd)] {
+                let p = plan([a: "sub"], [a: "sub", b: "sub"], asA: asA)
+                XCTAssertTrue(p.isIdle); XCTAssertEqual(p.toDecide, 0); XCTAssertEqual(p.same, 1)
+                XCTAssertEqual(p.duplicates.map(\.file.path), [b]); XCTAssertEqual(p.duplicates.map(\.like), [a])
+            }
+            // Other contents: a person decides, nothing is copied to a name that is taken.
+            let p = plan([odd: "sub"], [odd: "sub", plain: "another"], asA: asA)
+            XCTAssertTrue(p.isIdle); XCTAssertEqual(p.held.map(\.file.path), [plain])
+            // Both new: one goes, the other waits.
+            let q = plan(["Show/z": "z"], ["Show/z": "z", odd: "sub", plain: "another"], asA: asA)
+            XCTAssertEqual(q.copies.count, 1); XCTAssertEqual(q.held.count, 1)
+            // A volume that holds both gets both.
+            XCTAssertEqual(plan([odd: "sub"], [odd: "sub", plain: "sub"], hfs: nil, asA: asA).copies.map(\.to), [plain])
+        }
+        // Not renamed to what is the same name there.
+        XCTAssertTrue(plan([odd: "big1"], [plain: "big1"], hfs: .b, asA: true).isIdle)
+        XCTAssertEqual(plan([odd: "big1"], [plain: "big1"], hfs: nil, asA: true).moves.map(\.to), [odd])
+        // "Copy to A" of a second copy takes another name when that one is taken.
+        let line = SyncDocument(plan([odd: "sub"], [odd: "sub", plain: "sub"]), a: URL(fileURLWithPath: "/a"), b: URL(fileURLWithPath: "/b")).items[0]
+        XCTAssertEqual(line.choices().first { $0.title == "Copy to A" }?.items.first?.a, "Show/E6 (x) (B).srt")
+    }
+
     func testBothWays() {
         let p = plan(["x/1.mov": "big1", "x/both.mov": "big0"], ["x/both.mov": "big0", "y/2.mov": "big2"])
         XCTAssertEqual(copies(p), ["a: x/1.mov > x/1.mov", "b: y/2.mov > y/2.mov"])
