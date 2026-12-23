@@ -18,6 +18,7 @@ let package = Package(
         .library(name: "ReplicaEngine", targets: ["ReplicaEngine"]),
         .library(name: "ReplicaKit", targets: ["ReplicaKit"]),
         .library(name: "ReplicaBatch", targets: ["ReplicaBatch"]),
+        .library(name: "ReplicaSync", targets: ["ReplicaSync"]),
         .library(name: "ReplicaReports", targets: ["ReplicaReports"]),
         .library(name: "ReplicaTape", targets: ["ReplicaTape"]),
         .library(name: "ReplicaCockpit", targets: ["ReplicaCockpit"]),
@@ -36,6 +37,8 @@ let package = Package(
         // Batches of copies a script prepares in the app (docs/scripting.md): the manifest, its check
         // against the disks, and the folder where the command line and the app meet.
         .target(name: "ReplicaBatch", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit"]),
+        // Two folders completed from each other, names written differently taken into account (docs/sync.md).
+        .target(name: "ReplicaSync", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine"]),
         // TEST UNIT READY through IOKit: whether a drive holds a cartridge, without loading it.
         .target(name: "CTapeProbe", path: "Sources/CTapeProbe",
                 linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
@@ -56,7 +59,7 @@ let package = Package(
                           dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaBatch", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud", "ReplicaUpdate", "ReplicaFeedback"],
                           path: "Sources/AlphaReplicaApp",
                           linkerSettings: [.linkedFramework("NetFS")]),
-        .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaBatch", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud"]),
+        .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaBatch", "ReplicaSync", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud"]),
 
         .testTarget(name: "ReplicaHashTests", dependencies: ["ReplicaHash"]),
         .testTarget(name: "ReplicaMHLTests", dependencies: ["ReplicaMHL", "ReplicaHash"],
@@ -65,6 +68,7 @@ let package = Package(
         .testTarget(name: "ReplicaTapeTests", dependencies: ["ReplicaTape", "ReplicaCockpit", "ReplicaEngine", "ReplicaMHL", "ReplicaHash"],
                     resources: [.copy("Fixtures")]),
         .testTarget(name: "ReplicaBatchTests", dependencies: ["ReplicaBatch", "ReplicaEngine", "ReplicaHash"]),
+        .testTarget(name: "ReplicaSyncTests", dependencies: ["ReplicaSync", "ReplicaEngine"]),
         .testTarget(name: "ReplicaKitTests", dependencies: ["ReplicaKit"]),
         .testTarget(name: "ReplicaReportsTests", dependencies: ["ReplicaReports", "ReplicaEngine", "ReplicaKit", "ReplicaMHL", "ReplicaMedia"]),
         .testTarget(name: "ReplicaEngineTests", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash"]),

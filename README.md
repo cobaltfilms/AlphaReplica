@@ -24,6 +24,9 @@ copy certificate and a picture report. GPL-3.0.
 - **Scripting** — `replica batch`: a script or an AI agent describes copies in a JSON file; they appear
   in COPY, checked and ready, and the operator (Start) or the script (`replica batch start`) runs them
   ([docs/scripting.md](docs/scripting.md)).
+- **Two-way copy** — `replica sync`: two libraries completed from each other, files and folders named
+  or placed differently recognised instead of copied twice ([docs/sync.md](docs/sync.md)). Command line
+  only so far.
 - **M4 tape** — done; first real run on 2026-12-04 (LTO-8, two drives: format, write with
   read-back, report to a planner). TAPE workspace, drive picker, Format / Erase (Discovery and
   Netflix options, as Canister), catalogue,
@@ -123,6 +126,7 @@ replica catalog export ~/Library/Application\ Support/AlphaReplica/Export
 replica cloud add wasabi-cobalt wasabi endpoint=s3.eu-central-2.wasabisys.com   # keys asked without echo
 replica copy /Volumes/A012_SXS /Volumes/RAID/PEX/DAY04 --cloud wasabi-cobalt:rushes/PEX/DAY04
 replica batch add day04.json [--start]                          # several copies prepared in the app from a JSON file, for scripts and AI agents (docs/scripting.md)
+replica sync /Volumes/LIBRARY /Volumes/BACKUP --report ~/plan.tsv   # what each side misses, names written differently recognised; writes nothing without --apply (docs/sync.md)
 replica upload /Volumes/RAID/PEX/DAY04/A012_SXS gdrive:Rushes/PEX/DAY04 --transfers 8 --provider-check
 replica cloud config                                            # rclone's own setup, on AlphaReplica's accounts
 ```
@@ -153,6 +157,7 @@ Unicode forms) are refused before anything is written.
 | `ReplicaEngine` | copy engine, read-back, heal, seal, SQLite job journal |
 | `ReplicaKit` | card detection, folder templates, auto labels, presets |
 | `ReplicaBatch` | batches of copies a script prepares in the app: JSON manifest and schema, check against the disks, the folder where the CLI and the app meet |
+| `ReplicaSync` | two folders completed from each other: names compared, plan, renames and verified copies |
 | `ReplicaReports` | copy certificate + picture report: PDF, CSV, JSON; tape labels |
 | `ReplicaMedia` | clip metadata and stills (ffprobe/ffmpeg when installed, AVFoundation otherwise) |
 | `ReplicaTape` | tape catalogue, Canister import, planner, LTFS / simulated drivers, sessions, restore, reading a tape into the catalogue |

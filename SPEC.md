@@ -1338,6 +1338,17 @@ OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
 - Destinations are shared; each workspace has its own sources, transfers and Start button.
 - A working drive full of WAVs next to video is a drive (COPY), not a sound card.
 
+### 4b-bis. Two-way copy (Paul, 2026-12-23)
+
+`replica sync A B` completes two folders from each other and takes into account names written differently
+(typing, punctuation, accents, a year added, `Season N/` or flat). Rules, in docs/sync.md: contents decide
+before names; what only looks alike is held for a person; nothing is deleted or replaced; without `--apply`
+nothing is written. Code: `ReplicaSync` (`SyncNames`, `SyncPlan`, `SyncRun`), copies by
+`ReplicaEngine/VerifiedFileCopy`. No MHL and no journal: a run stopped is simply run again.
+Scriptable (Paul): the plan is a JSON document (`SyncDocument`, keys and actions only ever added) that a script
+edits and gives back with `--plan`; the schema and the reader are kept the same by a test.
+To do: its place in the app (COPY, or a workspace of its own), to be decided with Paul.
+
 ## 4c. Projects, preferences, tape in OFFLOAD (Paul, 2026-12-03)
 
 Not every use needs a project: only OFFLOAD has one.

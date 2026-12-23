@@ -69,3 +69,8 @@ yet (after `--timeout`): ask `status` again.
 - After the app is quit, an unfinished batch is listed again at the next launch. It never starts by itself.
 - No server, no port: the tool and the app meet in `~/Library/Application Support/AlphaReplica/batches`.
   Whoever can write there can prepare and start copies, with the rights of this user, as they could with `replica copy`.
+
+## Two-way copies
+
+`replica sync` completes two folders from each other, outside the app. Its plan is a JSON file a script can
+read, change and give back (`--json`, `--plan`, `replica sync schema`): see [sync.md](sync.md), "In a script".

@@ -36,6 +36,8 @@ USAGE
                             destination the source itself is sent.
         --json              print the result as JSON
 
+\(syncUsage)
+
   replica batch add <file.json> [--start] | check | start | status | stop | remove | list | schema | example
       Prepare several copies in the AlphaReplica app from a JSON file, for scripts and AI agents. The
       operator starts them there, or `replica batch start` does. See `replica batch help`.
@@ -194,7 +196,8 @@ struct Args {
     var renamed: [Int: String] = [:]
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
                                       "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
-                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives", "--as", "--timeout", "--library"]
+                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives", "--as", "--timeout", "--library",
+                                      "--only", "--names-from", "--ignore", "--report", "--parallel", "--plan"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -696,6 +699,9 @@ func main() -> Int32 {
                 print("\(job.spec.id.uuidString)  \(job.state.rawValue.padding(toLength: 11, withPad: " ", startingAt: 0)) \(f.string(from: job.updated))  \(t(job.spec.source.path)) → \(job.spec.destinations.count) dest")
             }
             return 0
+
+        case "sync":
+            return runSync(a)
 
         case "verify":
             guard let p = a.positional.first else { throw UsageError("verify needs a folder") }
@@ -1199,7 +1205,9 @@ final class SignalStops {
     private let lock = NSLock()
     private var count = 0
     private let pipe: sig_t?
-    init(stop: @escaping (String) -> Void) {
+    private let quitting: String
+    init(quitting: String = "Quitting now; the tape stays mounted.", stop: @escaping (String) -> Void) {
+        self.quitting = quitting
         var list: [DispatchSourceSignal] = []
         let box = Box()
         pipe = signal(SIGPIPE, SIG_IGN)
@@ -1219,7 +1227,7 @@ final class SignalStops {
         if sig == SIGHUP && count > 0 { lock.unlock(); return }
         count += 1; let n = count; lock.unlock()
         if n == 1 { stop(name); return }
-        stderr("\nQuitting now; the tape stays mounted.")
+        stderr("\n" + quitting)
         exit(128 + sig)
     }
     func cancel() {
