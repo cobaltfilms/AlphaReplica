@@ -229,7 +229,39 @@ private struct SyncPlanView: View {
         }
     }
 
-    private func working(_ w: SyncModel.Work, _ p: SyncModel.Progress) -> some View {
+    @ViewBuilder private func working(_ w: SyncModel.Work, _ p: SyncModel.Progress) -> some View {
+        // A copy and a check compare first.
+        if let l = p.looking, p.files == 0, p.bytes == 0 { looking(l, p.since) } else { moving(w, p) }
+    }
+
+    private func looking(_ l: SyncRun.Looking, _ since: Date) -> some View {
+        let listing = !l.a.done || !l.b.done
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(listing ? "Comparing: listing the files of both sides" : l.toRead > 0 ? "Comparing: reading the files that may be the same" : "Comparing").font(Theme.ui(12, .semibold))
+                Spacer()
+                Text(since, style: .timer).font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+            }
+            if listing {
+                ProgressView().progressViewStyle(.linear).controlSize(.small).tint(Theme.accent)
+                listed("A", Theme.raid, l.a); listed("B", Theme.nas, l.b)
+            } else {
+                if l.toRead > 0 { Bar(fraction: Double(l.read) / Double(l.toRead), color: Theme.accent) }
+                Text("\(l.read) of \(l.toRead) read · A \(l.a.files) files · B \(l.b.files) files").font(Theme.mono(10.5)).foregroundStyle(Theme.t2)
+            }
+        }
+        .padding(12).raised()
+    }
+    private func listed(_ side: String, _ color: Color, _ s: SyncRun.Looking.Side) -> some View {
+        HStack(spacing: 8) {
+            Text(side).foregroundStyle(color)
+            Text("\(s.files) files\(s.done ? ", all listed" : "")").fixedSize()
+            if !s.done { Text(s.folder).foregroundStyle(Theme.t2).lineLimit(1).truncationMode(.middle).help(s.folder) }
+        }
+        .font(Theme.mono(10.5))
+    }
+
+    private func moving(_ w: SyncModel.Work, _ p: SyncModel.Progress) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(w == .comparing ? "Comparing: reading names, then the files that may be the same" : w == .checking ? "Reading both sides whole" : "Copying and reading back").font(Theme.ui(12, .semibold))

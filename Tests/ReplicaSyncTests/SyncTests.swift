@@ -199,6 +199,32 @@ final class SyncPlanTests: XCTestCase {
 }
 
 final class SyncRunTests: XCTestCase {
+    /// However many folders are listed at once: the same tree, in the same order, and the count told.
+    func testListingSeveralAtOnce() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sync-list-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        for i in 0..<40 {
+            let d = root.appendingPathComponent("F\(i % 7)/S\(i % 5)/deep \(i)")
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            for n in 0..<(i % 4) { try Data("x".utf8).write(to: d.appendingPathComponent("\(n).txt")) }
+        }
+        final class Seen: @unchecked Sendable { let lock = NSLock(); var most = 0, folders = 0 }
+        let one = try SyncTree.scan(root, SyncFilter(leaveOut: ["F3"]), atOnce: 1)
+        XCTAssertEqual(one.files.map(\.path), one.files.map(\.path).sorted())
+        XCTAssertFalse(one.files.isEmpty)
+        for _ in 0..<20 {
+            let seen = Seen()
+            let many = try SyncTree.scan(root, SyncFilter(leaveOut: ["F3"]), atOnce: 8, listed: { n, _ in seen.lock.withLock { seen.most = max(n, seen.most); seen.folders += 1 } })
+            XCTAssertEqual(many.files, one.files); XCTAssertEqual(many.folders, one.folders); XCTAssertEqual(many.leftOut, one.leftOut)
+            XCTAssertEqual(seen.most, one.files.count); XCTAssertEqual(seen.folders, one.folders.count)
+        }
+        XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8, cancelled: { true }))
+        // A folder that cannot be listed stops it all: what it holds would look missing.
+        let shut = root.appendingPathComponent("F1/S1/deep 1")
+        XCTAssertEqual(chmod(shut.path, 0), 0); defer { chmod(shut.path, 0o755) }
+        XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8))
+    }
+
     private var root: URL!
     private var a: URL { root.appendingPathComponent("A") }
     private var b: URL { root.appendingPathComponent("B") }

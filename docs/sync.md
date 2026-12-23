@@ -15,6 +15,8 @@ The first folder is A, the second B.
 
 - **New sync…**, or drop two folders. **Compare** only reads. The plan lists what would be done, line by line;
   the button in the middle changes what is done with a line, or with a whole folder. **Sync** carries it out.
+  While it compares, it shows the folder being listed on each side and the files found so far: a folder that
+  takes hours (a media server's library, a system backup) shows, and can be left out in Filter.
 - What only a person can tell is under **To decide** and is left out until decided.
 - **Rules**: direction (two ways, one way, mirror), folder structure, what happens to changes.
   **Filter**: patterns to leave out, rules on name, folder, extension, size, dates, tag, permissions; filters

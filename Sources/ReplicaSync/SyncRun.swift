@@ -44,6 +44,23 @@ public final class SyncRun: @unchecked Sendable {
         return [a, b].contains { p.hasPrefix(PathCollisions.key($0.path, caseInsensitive: true) + "/") }
     }
 
+    /// Where a comparison is: first both sides are listed, then files that may be the same are read.
+    public struct Looking: Sendable, Equatable {
+        public struct Side: Sendable, Equatable { public var files = 0, folder = "", done = false }
+        public var a = Side(), b = Side()
+        /// Files read, and to read, once both sides are listed.
+        public var read = 0, toRead = 0
+        public init() {}
+    }
+    private var looking = Looking()
+    private var tell: (@Sendable (Looking) -> Void)?
+    /// Called from several threads, for every folder listed and every file read.
+    public func onLooking(_ f: (@Sendable (Looking) -> Void)?) { lock.withLock { tell = f } }
+    private func look(_ change: (inout Looking) -> Void) {
+        let (f, l) = lock.withLock { () -> ((@Sendable (Looking) -> Void)?, Looking) in change(&looking); return (tell, looking) }
+        f?(l)
+    }
+
     public func cancel() { lock.withLock { stopped = true } }
     public var isCancelled: Bool { lock.withLock { stopped } }
 
@@ -67,10 +84,17 @@ public final class SyncRun: @unchecked Sendable {
         if let p = options.problem { throw SyncError(p) }
         if let p = filter.problems.first { throw SyncError("filter: \(p)") }
         // Both sides at once: they are two volumes.
+        look { $0 = Looking() }
         var trees: [Result<SyncTree, Error>?] = [nil, nil]
         let box = NSLock()
         DispatchQueue.concurrentPerform(iterations: 2) { i in
-            let r = Result { try SyncTree.scan(i == 0 ? a : b, filter, cancelled: { self.isCancelled }) }
+            let side: WritableKeyPath<Looking, Looking.Side> & Sendable = i == 0 ? \.a : \.b
+            let r = Result {
+                try SyncTree.scan(i == 0 ? a : b, filter, cancelled: { self.isCancelled }, listed: { n, folder in
+                    self.look { $0[keyPath: side].files = max(n, $0[keyPath: side].files); $0[keyPath: side].folder = folder }
+                })
+            }
+            look { $0[keyPath: side].done = true }
             box.withLock { trees[i] = r }
         }
         let ta = try trees[0]!.get(), tb = try trees[1]!.get()
@@ -84,7 +108,7 @@ public final class SyncRun: @unchecked Sendable {
         let read: @Sendable (SyncSide, SyncFile, Bool) -> String? = { [self] side, f, full in
             isCancelled ? nil : try? SyncDigest.of(url(side).appendingPathComponent(f.disk), size: f.size, full: full)
         }
-        let plan = SyncPlan.make(a: ta, b: tb, options: options, baseline: baseline, whole: { read($0, $1, true) }, digest: { read($0, $1, full) })
+        let plan = SyncPlan.make(a: ta, b: tb, options: options, baseline: baseline, whole: { read($0, $1, true) }, digest: { read($0, $1, full) }, reading: { n, all in self.look { $0.read = n; $0.toRead = all } })
         if isCancelled { throw CopyError.cancelled }
         return plan
     }

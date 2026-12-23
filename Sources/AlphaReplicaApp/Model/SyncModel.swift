@@ -91,7 +91,7 @@ struct SyncSheet {
 @MainActor
 final class SyncModel: ObservableObject {
     enum Work: String { case comparing = "Comparing", copying = "Copying", checking = "Checking" }
-    struct Progress: Equatable { var bytes: UInt64 = 0, total: UInt64 = 0, files = 0, count = 0, since = Date() }
+    struct Progress: Equatable { var bytes: UInt64 = 0, total: UInt64 = 0, files = 0, count = 0, since = Date(), looking: SyncRun.Looking? }
     /// What is known of a sync beyond what is saved.
     struct Now {
         var work: Work?
@@ -200,7 +200,11 @@ final class SyncModel: ObservableObject {
             let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Sync")
             defer { ProcessInfo.processInfo.endActivity(awake) }
             do {
-                let job = try SyncJob(t, store)
+                let job = try SyncJob(t, store), last = Ticker()
+                job.run.onLooking { l in
+                    guard last.due() || l.toRead > 0 && l.read == l.toRead else { return }
+                    Task { @MainActor in if self.state(id).work != nil { self.update(id) { $0.progress.looking = l } } }
+                }
                 await MainActor.run { self.update(id) { $0.job = job } }
                 let end = try body(job)
                 await MainActor.run { self.finish(id); end(self) }

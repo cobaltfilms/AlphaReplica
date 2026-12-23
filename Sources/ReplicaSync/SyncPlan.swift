@@ -113,7 +113,8 @@ public struct SyncPlan: Sendable {
     ///     Both are called from several threads.
     public static func make(a: SyncTree, b: SyncTree, options given: SyncOptions = SyncOptions(), baseline: SyncBaseline? = nil,
                             whole: (@Sendable (SyncSide, SyncFile) -> String?)? = nil,
-                            digest: @escaping @Sendable (SyncSide, SyncFile) -> String?) -> SyncPlan {
+                            digest: @escaping @Sendable (SyncSide, SyncFile) -> String?,
+                            reading: (@Sendable (_ read: Int, _ of: Int) -> Void)? = nil) -> SyncPlan {
         var options = given
         if let m = options.mirror { options.foldersFrom = m; options.sameNames = true; options.copySimilar = true }
         // The second pass asks for the same files again.
@@ -121,6 +122,7 @@ public struct SyncPlan: Sendable {
         let ask: @Sendable (SyncSide, SyncFile) -> String? = { s, f in known.get(s, f.disk) { digest(s, f) } }
         let askWhole: @Sendable (SyncSide, SyncFile) -> String? = { s, f in knownWhole.get(s, f.disk) { (whole ?? digest)(s, f) } }
         let first = SyncPlanner(a, b, options, baseline, ask, askWhole)
+        first.reading = reading                                      // the second pass has them all
         var plan = first.run()
 
         // Names first, then the copies, worked out on the folders as the renames leave them.
@@ -201,6 +203,8 @@ private final class SyncPlanner {
     let baseline: SyncBaseline?
     let digest: @Sendable (SyncSide, SyncFile) -> String?
     let whole: @Sendable (SyncSide, SyncFile) -> String?
+    var reading: (@Sendable (Int, Int) -> Void)?
+    private let readSoFar = Tally()
     var plan = SyncPlan()
     /// Files found on the other side, by index in `files`.
     var pairs: [(a: Int, b: Int)] = []
@@ -286,8 +290,11 @@ private final class SyncPlanner {
         let sized = look.indices.filter { file(.a, look[$0].i).size == file(.b, look[$0].j).size }
         let equal = Results(), next = Counter(), whole = self.whole
         let files = sized.map { (file(.a, look[$0].i), file(.b, look[$0].j)) }
+        let tally = readSoFar, reading = self.reading
+        tally.add(files.count)
         DispatchQueue.concurrentPerform(iterations: min(8, sized.count)) { _ in
             while let k = next.take(below: files.count) {
+                defer { tally.one(reading) }
                 guard let x = whole(.a, files[k].0), let y = whole(.b, files[k].1) else { continue }
                 equal.set(k, x == y ? "same" : "other")
             }
@@ -356,9 +363,17 @@ private final class SyncPlanner {
     private func read(_ wanted: [(SyncSide, Int)]) {
         let work = wanted.filter { digests[$0.0]![$0.1] == nil && !unreadable[$0.0]!.contains($0.1) }
         let files = work.map { file($0.0, $0.1) }, digest = self.digest
-        let next = Counter(), found = Results()
-        DispatchQueue.concurrentPerform(iterations: min(8, work.count)) { _ in
-            while let k = next.take(below: work.count) { found.set(k, digest(work[k].0, files[k])) }
+        let found = Results(), tally = readSoFar, reading = self.reading
+        tally.add(work.count)
+        // Half of the readers start with each side: they are two volumes, and neither waits for the other.
+        let mine = [SyncSide.a, .b].map { s in work.indices.filter { work[$0].0 == s } }, next = [Counter(), Counter()]
+        DispatchQueue.concurrentPerform(iterations: min(8, work.count)) { n in
+            for s in [n % 2, 1 - n % 2] {
+                while let x = next[s].take(below: mine[s].count) {
+                    let k = mine[s][x]
+                    found.set(k, digest(work[k].0, files[k])); tally.one(reading)
+                }
+            }
         }
         for (k, w) in work.enumerated() {
             if let d = found.get(k) { digests[w.0]![w.1] = d } else { unreadable[w.0]!.insert(w.1) }
@@ -596,6 +611,16 @@ final class Counter: @unchecked Sendable {
     private var n = 0
     private let lock = NSLock()
     func take(below end: Int) -> Int? { lock.withLock { guard n < end else { return nil }; n += 1; return n - 1 } }
+}
+
+private final class Tally: @unchecked Sendable {
+    private var done = 0, all = 0
+    private let lock = NSLock()
+    func add(_ n: Int) { lock.withLock { all += n } }
+    func one(_ tell: (@Sendable (Int, Int) -> Void)?) {
+        let (d, a) = lock.withLock { () -> (Int, Int) in done += 1; return (done, all) }
+        tell?(d, a)
+    }
 }
 
 private final class Results: @unchecked Sendable {

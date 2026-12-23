@@ -110,6 +110,7 @@ private func syncCommand(_ a: Args) throws -> Int32 {
     if let d = document { (plan, done) = run.remaining(d.plan) }
     else {
         stderr("Comparing \(t(run.a.path)) (A) and \(t(run.b.path)) (B)…")
+        showLooking(run)
         plan = try run.plan(options, ignore: a.options["--ignore"] ?? [])
         document = SyncDocument(plan, a: run.a, b: run.b)
     }
@@ -244,6 +245,7 @@ private func savedSync(_ a: Args) throws -> Int32? {
         var task = try store.task(words[1])
         if let n = try count("--remove-limit", 0...Int(Int32.max)) { task.removeLimit = n }
         let job = try SyncJob(task, store)
+        showLooking(job.run)
         return try stopping(job.cancel) {
             stderr("Comparing \(t(job.run.a.path)) (A) and \(t(job.run.b.path)) (B)…")
             guard a.flags.contains("--apply") else {
@@ -361,3 +363,19 @@ private func syncTable(_ d: SyncDocument) -> String {
     return ([["action", "a", "b", "sizeA", "sizeB", "why"]] + rows)
         .map { $0.map { $0.replacingOccurrences(of: "[\t\n\r]", with: " ", options: .regularExpression) }.joined(separator: "\t") + "\n" }.joined()
 }
+
+/// In a terminal: where the comparison is, on one line that is written over.
+private func showLooking(_ run: SyncRun) {
+    guard isatty(STDERR_FILENO) == 1 else { return }
+    let lock = NSLock(), last = LastTime()
+    run.onLooking { l in
+        lock.withLock {
+            guard l.toRead > 0 && l.read == l.toRead || Date().timeIntervalSince(last.at) > 0.5 else { return }
+            last.at = Date()
+            let folder = !l.b.done ? "B: " + l.b.folder : !l.a.done ? "A: " + l.a.folder : ""
+            let text = l.toRead > 0 ? "  \(l.read) of \(l.toRead) files read" : "  A \(l.a.files) files, B \(l.b.files) files  \(t(String(folder.suffix(50))))"
+            FileHandle.standardError.write(Data(("\r\u{1B}[2K" + text + (l.toRead > 0 && l.read == l.toRead ? "\r\u{1B}[2K" : "")).utf8))
+        }
+    }
+}
+private final class LastTime: @unchecked Sendable { var at = Date.distantPast }
