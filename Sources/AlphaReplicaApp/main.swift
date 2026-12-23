@@ -72,6 +72,7 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
 // `--pane 1`: the right-hand pane's second tab (OFFLOAD's Project, COPY's Settings).
 // `--writing` (with --tape): a session part-way through, for the progress bar.
 // `--failed`: the demo's sealed copy ends NOT SEALED on one destination instead (the Try again button).
+// `--batch` (with --copy): batches prepared from the command line, waiting for Start.
 // `--report-building`: the demo's sealed copy is still writing its picture report (no Certificate button yet).
 // `--tape-demo spread|duplicate|restore|browse|search|unknown` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
@@ -79,6 +80,7 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     MainActor.assumeIsolated {
         Snapshot.writing = args.contains("--writing")
         Snapshot.failed = args.contains("--failed")
+        Snapshot.batches = args.contains("--batch")
         Snapshot.reportBuilding = args.contains("--report-building")
         Snapshot.tapeDemo = args.firstIndex(of: "--tape-demo").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         Snapshot.tapeLeft = args.firstIndex(of: "--left").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 0

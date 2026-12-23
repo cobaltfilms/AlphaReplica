@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import ReplicaHash
 import ReplicaEngine
+import ReplicaBatch
 import ReplicaKit
 import ReplicaReports
 import ReplicaMedia
@@ -209,6 +210,12 @@ final class OffloadModel: ObservableObject {
     /// Cards found failing or worn, recognised when they are inserted again.
     @Published var failingCards = FailingCards() { didSet { if failingCards != oldValue, let f = settingsFolder, persist { failingCards.save(to: f) } } }
     let journal: Journal?
+    /// Batches prepared from the command line and not over (Batches.swift).
+    @Published var batches: [PreparedBatch] = []
+    var batchStore: BatchStore?
+    var batchPresence: BatchStore.Presence?
+    var knownBatches: Set<String> = []
+    var batchTimer: Timer?
     private var watchers: [UUID: FolderWatcher] = [:]
     private var settle: [UUID: SettleTracker] = [:]
     private var settleTimer: Timer?
@@ -244,6 +251,7 @@ final class OffloadModel: ObservableObject {
         unreadableMonitor.onChange = { [weak self] cards in self?.unreadableCardsChanged(cards) }
         unreadableMonitor.start()
         rebuildFolderWatchers()
+        if persist && batchStore == nil { startBatches(BatchStore(root: BatchStore.defaultRoot)) }
         reconnectTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.reconnectShares() }
         }
@@ -1237,8 +1245,7 @@ final class OffloadModel: ObservableObject {
         meters[job.mode]?.finish(job: job.id)
         let rule = job.ruleID.flatMap { id in settings.rules.first { $0.id == id } }
         let wantsEject = rule?.ejectWhenSealed ?? (job.mode == .offload && job.preset.ejectWhenSealed)
-        if ok, wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable,
-           !jobs.contains(where: { $0.sourceID == s.id && $0.isActive }) {
+        if ok, wantsEject, let s = sources.first(where: { $0.id == job.sourceID }), s.isEjectable, !isBeingRead(s) {
             eject(s, force: true)
         }
         runNext()
@@ -1353,6 +1360,23 @@ final class OffloadModel: ObservableObject {
         for j in jobs where j.state == .queued { j.state = .interrupted; j.append("Not started", .warning) }
     }
 
+    /// Stops these copies only (journal ids), queued or running.
+    func stop(jobs ids: Set<UUID>) {
+        for j in jobs where ids.contains(j.spec.id) {
+            if j.state == .queued { j.state = .interrupted; j.append("Not started", .warning) } else { engines[j.id]?.cancel() }
+        }
+    }
+
+    /// Copies were queued from elsewhere (a batch).
+    func resumeQueue() { runNext() }
+
+    /// A copy reads from this source: its own, or a batch's from inside it.
+    private func isBeingRead(_ s: SourceItem) -> Bool {
+        jobs.contains { j in
+            j.isActive && (j.sourceID == s.id || j.spec.allSources.contains { $0.path == s.url.path || $0.path.hasPrefix(s.url.path + "/") })
+        }
+    }
+
     /// What a certificate names: the card's project, or for COPY only the operator who signs.
     func certificateProject(for job: TransferJob) -> ProjectInfo {
         job.project ?? ProjectInfo(name: "", shootDay: "", operatorName: settings.preferences.operatorName, cameraLetter: "", nextCounter: 0)
@@ -1387,7 +1411,10 @@ final class OffloadModel: ObservableObject {
         runNext()
     }
 
-    func clearFinished(_ mode: SourceMode) { jobs.removeAll { !$0.isActive && !$0.cloud.contains(where: \.isActive) && $0.mode == mode } }
+    func clearFinished(_ mode: SourceMode) {
+        refreshBatches()                     // how they ended is written before they go
+        jobs.removeAll { !$0.isActive && !$0.cloud.contains(where: \.isActive) && $0.mode == mode }
+    }
 
     // MARK: Eject
 
@@ -1464,7 +1491,7 @@ final class OffloadModel: ObservableObject {
     }
 
     func requestEject(_ s: SourceItem) {
-        if jobs.contains(where: { $0.sourceID == s.id && $0.isActive }) {
+        if isBeingRead(s) {
             lastError = "\(s.label) is still being copied. Stop the transfer first."
             return
         }

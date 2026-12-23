@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ReplicaEngine
+import ReplicaBatch
 import ReplicaKit
 import ReplicaHash
 import ReplicaTape
@@ -34,6 +35,7 @@ enum Snapshot {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         let model = demoModel()
         if let pane, let mode = workspace.mode { model.paneTab[mode] = pane }
+        if batches { model.batches = demoBatches() }
         let tape = demoTape(model)
         let host = NSHostingView(rootView: RootView(workspace: workspace, tapeTabs: (tapeLeft, pane ?? 0)).environmentObject(model).environmentObject(tape)
             .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
@@ -357,6 +359,26 @@ enum Snapshot {
     /// `--failed` (with --snapshot): the demo's copy ends not sealed on one destination.
     static var failed = false
     static var reportBuilding = false
+
+    /// `--batch` (with --copy): one batch waiting for Start, one that found a drive gone.
+    static var batches = false
+    static func demoBatches() -> [PreparedBatch] {
+        func one(_ json: String, _ sizes: [(Int, UInt64)], warn: String? = nil) -> PreparedBatch? {
+            guard let b = try? Batch(manifest: Data(json.utf8)) else { return nil }
+            let jobs = zip(b.jobs, sizes).map { j, s in
+                BatchPlan.Job(id: j.id, from: j.from, label: j.label, format: "", files: s.0, bytes: s.1, destinations: [], warnings: j.id == "luts" ? [warn].compactMap { $0 } : [])
+            }
+            let plan = BatchPlan(ok: true, name: b.name, files: jobs.reduce(0) { $0 + $1.files }, bytes: jobs.reduce(0) { $0 + $1.bytes }, jobs: jobs, problems: [])
+            let store = BatchStore(root: FileManager.default.temporaryDirectory.appendingPathComponent("replica-snapshot-batches-\(UUID().uuidString)"))
+            defer { try? FileManager.default.removeItem(at: store.root) }
+            return (try? store.add(b, plan: plan)).map { PreparedBatch(batch: b, plan: plan, status: $0) }
+        }
+        let a = one(Batch.example, [(1284, 96_400_000_000), (12, 4_800_000_000), (31, 42_000_000)],
+                    warn: "/Volumes/SHUTTLE/PEX/LUTS already holds 1 file of the same name and another size (show.cube…): AlphaReplica never replaces them, and that copy will not be sealed")
+        var b = one(#"{"name": "VFX delivery", "jobs": [{"id": "plates", "from": "/Volumes/RAID/PEX/VFX/OUT", "label": "PEX_VFX_0412", "to": "/Volumes/CLIENT_01"}]}"#, [(840, 212_000_000_000)])
+        b?.status.problems = [BatchProblem(job: "plates", field: "to", "the volume /Volumes/CLIENT_01 is not mounted")]
+        return [a, b].compactMap { $0 }
+    }
 
     static func demoModel() -> OffloadModel {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo", isDirectory: true)

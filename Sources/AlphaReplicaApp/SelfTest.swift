@@ -2,6 +2,7 @@ import AppKit
 import ReplicaKit
 import ReplicaMHL
 import ReplicaEngine
+import ReplicaBatch
 import ReplicaMedia
 import ReplicaCloud
 import ReplicaTape
@@ -99,6 +100,7 @@ enum SelfTest {
         }
         ok = automation(tmp: tmp, check: check) && ok
         ok = tryAgainFlow(tmp: tmp, check: check) && ok
+        ok = batchFlow(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = cockpitLiveFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok
@@ -378,6 +380,118 @@ enum SelfTest {
     static func wait(_ m: OffloadModel, seconds: TimeInterval, until done: () -> Bool) {
         let deadline = Date().addingTimeInterval(seconds)
         while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+
+    /// Batches prepared from the command line: shown and not started, started on request, stopped by a
+    /// problem said, gone on with, removed. The store is in the test folder.
+    static func batchFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fm = FileManager.default
+        let base = tmp.appendingPathComponent("BATCH")
+        let raid = base.appendingPathComponent("RAID"), nas = base.appendingPathComponent("NAS")
+        for d in [raid, nas] { try? fm.createDirectory(at: d, withIntermediateDirectories: true) }
+        for card in ["C1", "C2"] {
+            let d = base.appendingPathComponent(card + "/Clip")
+            try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+            for i in 1...3 { try? Data(repeating: UInt8(i), count: 200_000 + i).write(to: d.appendingPathComponent("\(card)_\(i).mxf")) }
+        }
+        let journal = try? Journal(url: base.appendingPathComponent("journal.sqlite"))
+        func model() -> OffloadModel {
+            let m = OffloadModel(settings: AppSettings(), persist: false, journal: journal)
+            m.reportsFolder = base.appendingPathComponent("Reports")
+            return m
+        }
+        let store = BatchStore(root: base.appendingPathComponent("lib"))
+        func add(_ json: String) -> String? {
+            do { let b = try Batch(manifest: Data(json.utf8)); return try store.add(b, plan: BatchPlan.make(b)).id }
+            catch { _ = check(false, "batch: \(error)"); return nil }
+        }
+        let m = model()
+        m.startBatches(store)
+        guard let id = add("""
+        {"name": "Selftest", "defaults": {"to": ["\(raid.path)", "\(nas.path)"], "hash": "md5"},
+         "jobs": [{"id": "one", "from": "\(base.path)/C1"}, {"id": "two", "from": "\(base.path)/C2", "label": "SUB/C2", "include": ["Clip/C2_1.mxf"]}]}
+        """) else { return false }
+        wait(m, seconds: 5) { !m.batches.isEmpty }
+        wait(m, seconds: 1.5) { false }
+        ok = check(m.batches.first?.id == id && m.jobs.isEmpty && (try? store.status(id).state) == .prepared, "a batch from the command line is shown, and waits") && ok
+        try? store.ask(.start, id)
+        wait(m, seconds: 30) { (try? store.status(id).state) == .done }
+        let s = try? store.status(id)
+        ok = check(s?.state == .done && s?.sealed == true && s?.jobs.allSatisfy { $0.destinations.allSatisfy { $0.state == "sealed" && $0.mhl != nil } } == true,
+                   "started on request: sealed on both destinations, and said (\(s?.state.rawValue ?? "none"))") && ok
+        ok = check(fm.fileExists(atPath: nas.path + "/SUB/C2/Clip/C2_1.mxf") && !fm.fileExists(atPath: nas.path + "/SUB/C2/Clip/C2_2.mxf"), "only what the batch selects is copied") && ok
+        ok = check(m.jobs.allSatisfy { $0.spec.options.algorithms == [.md5] && $0.certificate != nil } && m.history.count == 2, "with the batch's checksum, a certificate and a HISTORY entry") && ok
+        ok = check(m.batches.isEmpty, "a finished batch leaves the list") && ok
+
+        // The command line itself, as an agent runs it, against this app.
+        let tool = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("replica")
+        if fm.isExecutableFile(atPath: tool.path) {
+            func replica(_ args: [String]) -> (code: Int32, json: [String: Any]) {
+                let p = Process(), out = Pipe()
+                p.executableURL = tool; p.standardOutput = out
+                p.arguments = ["batch"] + args + ["--json", "--library", store.root.path]
+                guard (try? p.run()) != nil else { return (-1, [:]) }
+                wait(m, seconds: 40) { !p.isRunning }
+                if p.isRunning { p.terminate() }
+                let d = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                return (p.terminationStatus, (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] ?? [:])
+            }
+            let file = base.appendingPathComponent("cli.json")
+            try? Data(#"{"name": "CLI", "jobs": [{"from": "\#(base.path)/C1", "label": "CLI", "to": "\#(raid.path)"}]}"#.utf8).write(to: file)
+            let added = replica(["add", file.path])
+            let cli = added.json["id"] as? String ?? "none"
+            ok = check(added.code == 0 && added.json["state"] as? String == "prepared", "replica batch add prepares it") && ok
+            let early = replica(["status", cli, "--wait", "--timeout", "1"])
+            ok = check(early.code == 5, "replica batch status --wait gives up in time, with 5 (\(early.code))") && ok
+            let run = replica(["start", cli, "--wait"])
+            ok = check(run.code == 0 && run.json["sealed"] as? Bool == true, "replica batch start --wait: sealed, 0 (\(run.code))") && ok
+            ok = check(replica(["start", cli]).code == 1, "a finished batch is not started again") && ok
+            try? Data(#"{"jobs": [{"from": "\#(base.path)/NONE", "to": "\#(raid.path)"}]}"#.utf8).write(to: file)
+            let wrong = replica(["add", file.path, "--start"])
+            ok = check(wrong.code == 2 && (wrong.json["problems"] as? [Any])?.count == 1, "a batch that cannot work is refused with its problem, 2") && ok
+        } else { print("- replica not built beside the app: its batch commands were not run") }
+
+        // A file in the way: not sealed, said; out of the way, starting again finishes it.
+        let blocked = raid.appendingPathComponent("C1b/Clip/C1_2.mxf")
+        try? fm.createDirectory(at: blocked.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("another file".utf8).write(to: blocked)
+        guard let bad = add("""
+        {"jobs": [{"id": "x", "from": "\(base.path)/C1", "label": "C1b", "to": "\(raid.path)"}]}
+        """) else { return false }
+        wait(m, seconds: 5) { !m.batches.isEmpty }
+        m.startBatch(bad)
+        wait(m, seconds: 30) { (try? store.status(bad).state) == .failed }
+        let f = try? store.status(bad)
+        ok = check(f?.state == .failed && f?.jobs[0].destinations[0].failures.first?.kind == "conflict" && (try? Data(contentsOf: blocked)) == Data("another file".utf8),
+                   "a different file in the way is kept, and the batch says why it is not sealed") && ok
+        try? fm.removeItem(at: blocked)
+        m.startBatch(bad)
+        wait(m, seconds: 30) { (try? store.status(bad).state) == .done }
+        ok = check((try? store.status(bad).sealed) == true, "started again once it is gone, the batch is sealed") && ok
+
+        // A source gone since the batch was prepared; then the app quits and comes back.
+        guard let gone = add("""
+        {"name": "Gone", "jobs": [{"id": "x", "from": "\(base.path)/C2", "label": "C2c", "to": "\(raid.path)"}]}
+        """) else { return false }
+        wait(m, seconds: 5) { !m.batches.isEmpty }
+        try? fm.moveItem(at: base.appendingPathComponent("C2"), to: base.appendingPathComponent("AWAY"))
+        try? store.ask(.start, gone)
+        wait(m, seconds: 10) { (try? store.status(gone).problems.isEmpty) == false }
+        ok = check((try? store.status(gone).state) == .prepared && (try? store.status(gone).problems.first?.field) == "from", "a source gone since is said, nothing starts") && ok
+        try? fm.moveItem(at: base.appendingPathComponent("AWAY"), to: base.appendingPathComponent("C2"))
+        m.batchTimer?.invalidate(); m.batchPresence = nil; m.batchStore = nil
+        if var w = try? store.saved(gone) { w.state = .running; w.jobs[0].state = .running; try? store.save(w) }
+        let again = model()
+        again.startBatches(store)
+        ok = check(again.batches.map(\.id) == [gone] && again.batches.first?.status.state == .interrupted && again.jobs.isEmpty,
+                   "after a restart an unfinished batch is there again and does not start by itself") && ok
+        try? store.ask(.remove, gone)
+        wait(again, seconds: 5) { again.batches.isEmpty }
+        ok = check((try? store.status(gone).state) == .removed, "removed on request, and said") && ok
+        again.batchTimer?.invalidate(); again.batchPresence = nil; again.batchStore = nil
+        return ok
     }
 
     /// Settings migration, COPY mode, drive rule (incremental shuttle) and folder rule.

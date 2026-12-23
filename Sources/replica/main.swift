@@ -36,6 +36,10 @@ USAGE
                             destination the source itself is sent.
         --json              print the result as JSON
 
+  replica batch add <file.json> [--start] | check | start | status | stop | remove | list | schema | example
+      Prepare several copies in the AlphaReplica app from a JSON file, for scripts and AI agents. The
+      operator starts them there, or `replica batch start` does. See `replica batch help`.
+
   replica upload <folder> <account:folder>... [options]
       Sends <folder> into each <account:folder>/<label> with rclone, downloads every file
       back and compares it (read-back), and seals the cloud folder with an ASC MHL generation.
@@ -190,7 +194,7 @@ struct Args {
     var renamed: [Int: String] = [:]
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
                                       "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
-                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives", "--as"]
+                                      "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives", "--as", "--timeout", "--library"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
@@ -675,6 +679,9 @@ func main() -> Int32 {
 
         case "cloud":
             return try runCloud(a)
+
+        case "batch":
+            return runBatch(a)
 
         case "resume":
             guard let s = a.positional.first, let id = UUID(uuidString: s) else { throw UsageError("resume needs a job id") }

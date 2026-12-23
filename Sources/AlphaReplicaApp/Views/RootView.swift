@@ -108,7 +108,8 @@ struct TopBar: View {
             HStack(spacing: 2) {
                 ForEach(Workspace.allCases, id: \.self) { w in
                     Button { workspace = w } label: {
-                        Text(w.rawValue.uppercased()).font(.system(size: 10.5, weight: .semibold)).tracking(0.95)
+                        let waiting = w == .copy ? model.batches.filter(\.status.state.canStart).count : 0
+                        Text(w.rawValue.uppercased() + (waiting > 0 ? " · \(waiting)" : "")).font(.system(size: 10.5, weight: .semibold)).tracking(0.95)
                             .foregroundStyle(workspace == w ? Theme.t1 : Theme.t3)
                             .padding(.horizontal, 14).frame(height: 44)
                             .overlay(alignment: .bottom) {
@@ -116,6 +117,7 @@ struct TopBar: View {
                             }
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain)
+                    .help(w == .copy && !model.batches.isEmpty ? "Batches prepared from the command line are waiting here" : "")
                 }
             }
             Spacer(minLength: 8)

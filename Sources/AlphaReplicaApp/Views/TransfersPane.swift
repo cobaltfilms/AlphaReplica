@@ -15,11 +15,13 @@ struct TransfersPane: View {
             let finished = mine.filter { !$0.isActive }.count
             PaneHeader(tabs: ["Transfers"], selected: $tab, note: "\(running) running · \(finished) finished")
             ThroughputStrip(mode: mode)
-            if mine.isEmpty {
+            let batches = mode == .copy ? model.batches : []
+            if mine.isEmpty && batches.isEmpty {
                 EmptyTransfers(mode: mode)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
+                        ForEach(batches) { BatchCard(prepared: $0) }
                         ForEach(mine) { JobRow(job: $0) }
                     }
                 }
@@ -160,7 +162,8 @@ struct Lane: View {
         HStack(spacing: 12) {
             HStack(spacing: 7) {
                 RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 8, height: 8)
-                Text(destination?.name ?? "—").lineLimit(1)
+                // A batch may copy to a folder that is not one of the destinations: its path says where.
+                Text(destination?.name ?? job.spec.destinations[safe: index]?.deletingLastPathComponent().path ?? "—").lineLimit(1).truncationMode(.middle)
             }
             .frame(width: 150, alignment: .leading).foregroundStyle(Theme.t2)
             Bar(fraction: job.state == .queued ? 0 : Double(done) / Double(total),

@@ -55,6 +55,9 @@ scripts/release.sh <version> --notes f.md  # release for the updater (local; --p
   `alphasub-discord-webhook`) is Paul's call each release. Never post, never read the webhook from the
   Keychain or print it; `--dry-run` needs neither.
 
+- **Batches** (docs/scripting.md): scripts read the JSON of `replica batch`; keys, states and exit codes are only
+  ever added. `Batch.schema` and the reader are kept the same (a test compares them).
+
 ## Dependencies
 
 Zero external packages so far (xxHash vendored). AlphaShared may now be used (open source) — planned
