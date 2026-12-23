@@ -72,39 +72,70 @@ public struct SyncTree: Sendable {
     public static func scan(_ root: URL, ignore: [String] = []) throws -> SyncTree { try scan(root, SyncFilter(leaveOut: ignore)) }
 
     /// Several folders are listed at a time: over a network each one costs an answer to wait for.
-    /// - Parameter listed: the files found so far, and the folder just listed; from several threads.
-    public static func scan(_ root: URL, _ filter: SyncFilter, now: Date = Date(), atOnce: Int? = nil,
+    /// - Parameters:
+    ///   - memory: what a network volume held last time; not used for a disk of this Mac, listed in no time.
+    ///   - listed: the files found so far, and the folder just listed; from several threads.
+    public static func scan(_ root: URL, _ filter: SyncFilter, now: Date = Date(), atOnce: Int? = nil, memory: SyncMemory? = nil,
                             cancelled: @escaping @Sendable () -> Bool = { false }, listed: (@Sendable (_ files: Int, _ folder: String) -> Void)? = nil) throws -> SyncTree {
         // `ascmhl/` folders are files like others here (a sealed folder goes with its history).
         let patterns = MHLIgnore([".DS_Store", "Icon\r", SyncArchive.folderName] + MHLIgnore.volumeNoise + filter.leaveOut)
-        let more = filter.needsMore
-        let keys: Set<URLResourceKey> = {
-            var k: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
-            if more { k.formUnion([.tagNamesKey, .isUserImmutableKey, .isHiddenKey]) }
-            return k
-        }()
+        let more = filter.needsMore, moreKeys: Set<URLResourceKey> = more ? [.tagNamesKey, .isUserImmutableKey, .isHiddenKey] : []
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
+
+        /// Everything in a folder, asked from the volume.
+        let list: @Sendable (URL) throws -> [(SyncMemory.Item, URL)] = { dir in
+            try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys.union(moreKeys)), options: []).map { url in
+                let v = try url.resourceValues(forKeys: keys)
+                let kind: SyncMemory.Kind = v.isSymbolicLink == true ? .other : v.isDirectory == true ? .folder : v.isRegularFile == true ? .file : .other
+                return (SyncMemory.Item(name: url.lastPathComponent, kind: kind, size: UInt64(max(0, v.fileSize ?? 0)),
+                                        modified: v.contentModificationDate?.timeIntervalSince1970 ?? 0, created: v.creationDate?.timeIntervalSince1970 ?? 0), url)
+            }
+        }
+        /// The same from what is known, each file asked about; nil when it no longer holds.
+        let recall: @Sendable (URL, String, [SyncMemory.Item]) -> [(SyncMemory.Item, URL)]? = { dir, rel, items in
+            var out: [(SyncMemory.Item, URL)] = []
+            for i in items {
+                let url = dir.appendingPathComponent(i.name, isDirectory: i.kind == .folder)
+                guard i.kind == .file, !patterns.isIgnored(relativePath: SyncPath.join(rel, i.name), isDirectory: false) else { out.append((i, url)); continue }
+                if cancelled() { return nil }
+                guard let now = SyncMemory.Item.ask(dir.path + "/" + i.name, name: i.name), now.kind == .file else { return nil }
+                out.append((now, url))
+            }
+            return out
+        }
         let look: @Sendable (String) throws -> Listing.Folder = { rel in
             let dir = rel.isEmpty ? root : root.appendingPathComponent(rel, isDirectory: true)
-            var found = Listing.Folder()
-            let items = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [])
-            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let path = SyncPath.join(rel, url.lastPathComponent)
-                let v = try url.resourceValues(forKeys: keys), isFolder = v.isDirectory == true
-                if v.isSymbolicLink == true || (!isFolder && v.isRegularFile != true) || patterns.isIgnored(relativePath: path, isDirectory: isFolder) {
+            var found = Listing.Folder(), items: [(SyncMemory.Item, URL)]
+            if let memory {
+                let date = SyncMemory.date(of: dir.path)
+                if let known = memory.items(rel, date: date), let still = recall(dir, rel, known) {
+                    items = still
+                    memory.learn(rel, date: date, items: items.map(\.0), listed: false)
+                } else {
+                    if cancelled() { throw CopyError.cancelled }
+                    items = try list(dir)
+                    memory.learn(rel, date: date, items: items.map(\.0), listed: true)
+                }
+            } else { items = try list(dir) }
+
+            for (i, url) in items.sorted(by: { $0.0.name < $1.0.name }) {
+                let path = SyncPath.join(rel, i.name)
+                if i.kind == .other || patterns.isIgnored(relativePath: path, isDirectory: i.kind == .folder) {
                     found.out.append(SyncPath.key(path)); continue
                 }
-                if isFolder { found.items.append(.folder(path)); continue }
-                let size = UInt64(v.fileSize ?? 0)
+                if i.kind == .folder { found.items.append(.folder(path)); continue }
+                let modified = Date(timeIntervalSince1970: i.modified)
                 if !filter.rules.isEmpty {
-                    var f = SyncFilter.Facts(path: path, size: size, modified: v.contentModificationDate, created: v.creationDate, now: now)
+                    var f = SyncFilter.Facts(path: path, size: i.size, modified: modified, created: Date(timeIntervalSince1970: i.created), now: now)
                     if more {
+                        let v = try url.resourceValues(forKeys: moreKeys)
                         var st = stat()
                         f.permissions = lstat(url.path, &st) == 0 ? Int(st.st_mode) : 0
                         f.tags = v.tagNames ?? []; f.locked = v.isUserImmutable == true; f.hidden = v.isHidden == true
                     }
                     guard filter.rules.accepts(f) else { found.out.append(SyncPath.key(path)); continue }
                 }
-                found.items.append(.file(SyncFile(path: path, size: size, modified: v.contentModificationDate)))
+                found.items.append(.file(SyncFile(path: path, size: i.size, modified: modified)))
             }
             return found
         }
@@ -130,12 +161,13 @@ public struct SyncTree: Sendable {
             t.start()
         }
         done.wait()
-        let folders = try listing.result()
+        let folders: [PathBytes: Listing.Folder]
+        do { folders = try listing.result(); memory?.finish(whole: true) } catch { memory?.finish(whole: false); throw error }
 
         // In the order one walk would give, whichever answered first.
         var files: [SyncFile] = [], names: [String] = [], out: Set<String> = []
         func walk(_ folder: String) {
-            guard let f = folders[folder] else { return }
+            guard let f = folders[PathBytes(folder)] else { return }
             out.formUnion(f.out)
             for x in f.items {
                 switch x {
@@ -150,7 +182,7 @@ public struct SyncTree: Sendable {
         return tree
     }
 
-    private static func isLocal(_ url: URL) -> Bool {
+    static func isLocal(_ url: URL) -> Bool {
         var fs = statfs()
         return statfs(url.path, &fs) == 0 && fs.f_flags & UInt32(MNT_LOCAL) != 0
     }
@@ -161,7 +193,7 @@ private final class Listing: @unchecked Sendable {
     enum Item { case file(SyncFile), folder(String) }
     struct Folder { var items: [Item] = [], out: [String] = [] }
     private let lock = NSCondition()
-    private var waiting = [""], busy = 0, files = 0, found: [String: Folder] = [:], error: Error?
+    private var waiting = [""], busy = 0, files = 0, found: [PathBytes: Folder] = [:], error: Error?
 
     /// Waits while others may still find folders; nil when all is listed, or something failed.
     func next() -> String? {
@@ -173,7 +205,7 @@ private final class Listing: @unchecked Sendable {
     }
     func add(_ folder: String, _ f: Folder) -> Int {
         lock.lock(); defer { lock.unlock() }
-        found[folder] = f
+        found[PathBytes(folder)] = f
         for x in f.items.reversed() { if case .folder(let p) = x { waiting.append(p) } else { files += 1 } }
         busy -= 1
         lock.broadcast()
@@ -185,7 +217,7 @@ private final class Listing: @unchecked Sendable {
         busy -= 1
         lock.broadcast()
     }
-    func result() throws -> [String: Folder] { if let error { throw error }; return found }
+    func result() throws -> [PathBytes: Folder] { if let error { throw error }; return found }
 }
 
 enum SyncPath {

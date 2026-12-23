@@ -1351,6 +1351,7 @@ edits and gives back with `--plan`; the schema and the reader are kept the same 
 reproduce the folders of one side). Replacing and removing only through an archive on the same side (5 versions,
 90 days, then deleted), and asking before any removal; mirror and "remove on the other" are chosen in Rules, and a run
 by itself stops above 50 removals. `SyncBaseline` is the state after the last sync, per pair of volumes and paths;
+`SyncMemory` remembers the folders of a network share (listing them is what takes the time over SMB: docs/sync.md);
 `SyncStore` keeps the saved syncs for the app (`SyncModel`) and the command line alike. Left out, with Paul:
 bootable backups, an agent on the other machine. Not built: APFS snapshot of the source (needs an entitlement from
 Apple), waking the Mac (administrator: the app gives the `pmset` command).

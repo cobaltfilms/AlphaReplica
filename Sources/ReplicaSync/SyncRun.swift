@@ -79,8 +79,10 @@ public final class SyncRun: @unchecked Sendable {
         try plan(options, SyncFilter(leaveOut: ignore), baseline: nil, fullRead: fullRead)
     }
 
-    /// - Parameter baseline: the state of the last sync; it must be of these two volumes (`volumes`).
-    public func plan(_ options: SyncOptions, _ filter: SyncFilter, baseline: SyncBaseline?, fullRead: Bool = false) throws -> SyncPlan {
+    /// - Parameters:
+    ///   - baseline: the state of the last sync; it must be of these two volumes (`volumes`).
+    ///   - memory: what each network volume held when it was last listed; learns from this one, even stopped half way.
+    public func plan(_ options: SyncOptions, _ filter: SyncFilter, baseline: SyncBaseline?, memory: [SyncSide: SyncMemory] = [:], fullRead: Bool = false) throws -> SyncPlan {
         if let p = options.problem { throw SyncError(p) }
         if let p = filter.problems.first { throw SyncError("filter: \(p)") }
         // Both sides at once: they are two volumes.
@@ -90,7 +92,7 @@ public final class SyncRun: @unchecked Sendable {
         DispatchQueue.concurrentPerform(iterations: 2) { i in
             let side: WritableKeyPath<Looking, Looking.Side> & Sendable = i == 0 ? \.a : \.b
             let r = Result {
-                try SyncTree.scan(i == 0 ? a : b, filter, cancelled: { self.isCancelled }, listed: { n, folder in
+                try SyncTree.scan(i == 0 ? a : b, filter, memory: memory[i == 0 ? .a : .b], cancelled: { self.isCancelled }, listed: { n, folder in
                     self.look { $0[keyPath: side].files = max(n, $0[keyPath: side].files); $0[keyPath: side].folder = folder }
                 })
             }

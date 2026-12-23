@@ -153,6 +153,22 @@ like the original, and only then given its name, by a rename that refuses to rep
 session is tried again. A file that changed since the comparison is refused. Stop with Ctrl-C and run the
 command again: what is done is recognised. No MHL is written: `replica copy` is the tool for a sealed copy.
 
+## Network shares
+
+macOS lists the folders of an SMB share one after the other, some 30 a second on the share this was measured on,
+however many are asked for at once: at that pace, 12,500 folders take about 7 minutes. Asking about a file whose path is known went a
+hundred times faster. So a **saved** sync remembers what each folder of a share held:
+
+- The first comparison lists everything. The next ones list only the folders whose date changed; every file
+  is still asked its size and date.
+- A comparison that is stopped, or cut off, keeps what it listed.
+- Folders are listed again every one to two weeks whatever their date, and by **Check both sides** and **Read files
+  whole**. A server found not to date its folders is always listed in full.
+- Leave out what is not to be kept the same (a media server's library, system backups): it can hold more
+  folders than all the rest.
+
+The disks of this Mac need none of this, nor do two bare folders on the command line use it.
+
 ## Limits
 
 - No frozen copy (snapshot) of the source: a file that changes while it is copied fails and is taken next time.

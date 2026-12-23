@@ -184,6 +184,24 @@ public final class SyncStore: @unchecked Sendable {
         try s.data().write(to: stateFile(id, run), options: .atomic)
     }
 
+    /// What a side held when it was last listed: only for a network volume.
+    private func memoryFile(_ id: String, _ run: SyncRun, _ s: SyncSide) -> URL {
+        let key = run.volumes[s == .a ? 0 : 1] + "\0" + run.url(s).path
+        return folder(id).appendingPathComponent("tree-\(s.rawValue)-\(HashAlgorithm.xxh64.digest(of: Data(key.utf8))).bin")
+    }
+    func memory(_ id: String, _ run: SyncRun, relist: Bool, all: Bool = false) -> [SyncSide: SyncMemory] {
+        var out: [SyncSide: SyncMemory] = [:]
+        for s in [SyncSide.a, .b] where all || !SyncTree.isLocal(run.url(s)) {
+            out[s] = (try? Data(contentsOf: memoryFile(id, run, s))).flatMap { SyncMemory(data: $0, relist: relist) } ?? SyncMemory(relist: relist)
+        }
+        return out
+    }
+    /// Not kept: the next comparison only takes longer.
+    func save(_ m: [SyncSide: SyncMemory], _ id: String, _ run: SyncRun) {
+        guard fm.fileExists(atPath: folder(id).appendingPathComponent("task.json").path) else { return }
+        for (s, x) in m { try? x.data().write(to: memoryFile(id, run, s), options: .atomic) }
+    }
+
     // MARK: Runs
 
     public func runs(_ id: String) -> [SyncRecord] {
@@ -221,9 +239,16 @@ public final class SyncJob: @unchecked Sendable {
     }
     public func cancel() { run.cancel() }
 
-    public func compare() throws -> SyncPlan {
+    /// Tests: disks of this Mac are remembered too.
+    var remembersAll = false
+
+    /// - Parameter relist: lists every folder, also those of a network volume that did not change.
+    public func compare(relist: Bool = false) throws -> SyncPlan {
         var state = try store.state(task.id, run)
-        let plan = try run.plan(task.options, task.filter, baseline: state)
+        let memory = store.memory(task.id, run, relist: relist || task.readWhole, all: remembersAll)
+        // Stopped or failed too: the folders listed so far need not be again.
+        defer { store.save(memory, task.id, run) }
+        let plan = try run.plan(task.options, task.filter, baseline: state, memory: memory)
         var new = state ?? SyncBaseline()
         run.learn(plan, into: &new)
         if new != state { state = new; try store.save(new, task.id, run) }
@@ -281,7 +306,7 @@ public final class SyncJob: @unchecked Sendable {
     public func check(progress: @escaping @Sendable (_ bytes: UInt64, _ files: Int) -> Void = { _, _ in }) throws -> SyncRun.Check {
         let start = Date()
         do {
-            let c = run.check(try compare(), progress: progress)
+            let c = run.check(try compare(relist: true), progress: progress)
             var r = SyncRecord(kind: .check, start: start, end: Date())
             r.copied = c.files; r.bytes = c.bytes; r.failed = c.different.count + c.unreadable.count; r.stopped = c.stopped; r.toDecide = c.notOnBoth
             r.details = (c.different.map { "Not the same: \($0)" } + c.unreadable.map { "Could not be read: \($0)" }).prefix(20).map { $0 }
