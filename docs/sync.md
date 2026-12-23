@@ -155,9 +155,9 @@ command again: what is done is recognised. No MHL is written: `replica copy` is 
 
 ## Network shares
 
-macOS lists the folders of an SMB share one after the other, some 30 a second on the share this was measured on,
-however many are asked for at once: at that pace, 12,500 folders take about 7 minutes. Asking about a file whose path is known went a
-hundred times faster. So a **saved** sync remembers what each folder of a share held:
+macOS is slow to list the folders of an SMB share: some 100 a second on the share this was measured on, one at a
+time, and only 9 a second when eight were asked for at once. So the folders of a share are listed one by one.
+Asking about a file whose path is known went over thirty times faster. So a **saved** sync remembers what each folder of a share held:
 
 - The first comparison lists everything. The next ones list only the folders whose date changed; every file
   is still asked its size and date.

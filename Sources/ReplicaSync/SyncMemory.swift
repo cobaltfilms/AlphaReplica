@@ -3,8 +3,8 @@ import ReplicaHash
 
 /// What the folders of a network volume held when they were last listed.
 ///
-/// macOS lists the folders of a share one after the other, some 30 a second, however many are asked for
-/// at once; asking about a path that is known goes a hundred times faster. A folder whose date did not
+/// macOS lists some 100 folders of a share a second, and no more by asking for several at once; asking about
+/// a path that is known goes over thirty times faster. A folder whose date did not
 /// change holds the same names: only its files are asked about, each time, since a file can change
 /// without its folder's date changing. A folder that changed is listed again.
 ///

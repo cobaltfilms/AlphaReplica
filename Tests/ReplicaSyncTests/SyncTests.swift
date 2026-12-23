@@ -212,17 +212,19 @@ final class SyncRunTests: XCTestCase {
         let one = try SyncTree.scan(root, SyncFilter(leaveOut: ["F3"]), atOnce: 1)
         XCTAssertEqual(one.files.map(\.path), one.files.map(\.path).sorted())
         XCTAssertFalse(one.files.isEmpty)
-        for _ in 0..<20 {
+        for i in 0..<20 {
             let seen = Seen()
-            let many = try SyncTree.scan(root, SyncFilter(leaveOut: ["F3"]), atOnce: 8, listed: { n, _ in seen.lock.withLock { seen.most = max(n, seen.most); seen.folders += 1 } })
+            let many = try SyncTree.scan(root, SyncFilter(leaveOut: ["F3"]), atOnce: 8, oneByOne: i % 2 == 0, listed: { n, _ in seen.lock.withLock { seen.most = max(n, seen.most); seen.folders += 1 } })
             XCTAssertEqual(many.files, one.files); XCTAssertEqual(many.folders, one.folders); XCTAssertEqual(many.leftOut, one.leftOut)
             XCTAssertEqual(seen.most, one.files.count); XCTAssertEqual(seen.folders, one.folders.count)
         }
-        XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8, cancelled: { true }))
+        for x in [true, false] { XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8, oneByOne: x, cancelled: { true })) }
         // A folder that cannot be listed stops it all: what it holds would look missing.
         let shut = root.appendingPathComponent("F1/S1/deep 1")
         XCTAssertEqual(chmod(shut.path, 0), 0); defer { chmod(shut.path, 0o755) }
-        XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8))
+        // Twice: the first leaves no lock behind.
+        for _ in 0..<2 { XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8, oneByOne: true)) }
+        XCTAssertThrowsError(try SyncTree.scan(root, SyncFilter(), atOnce: 8, oneByOne: false))
     }
 
     private var root: URL!

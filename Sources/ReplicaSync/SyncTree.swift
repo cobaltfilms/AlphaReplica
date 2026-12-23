@@ -71,11 +71,16 @@ public struct SyncTree: Sendable {
     /// would look missing.
     public static func scan(_ root: URL, ignore: [String] = []) throws -> SyncTree { try scan(root, SyncFilter(leaveOut: ignore)) }
 
-    /// Several folders are listed at a time: over a network each one costs an answer to wait for.
+    /// macOS listing several folders of a share at once slows to a crawl after some hundreds of them (measured on
+    /// SMB: 9 folders a second with eight at once, a steady 105 one by one). One at a time, for the whole app.
+    private static let networkListing = NSLock()
+
+    /// Several folders are looked at together, but those of a network volume are listed one by one: only
+    /// questions about files already known are asked there several at a time.
     /// - Parameters:
     ///   - memory: what a network volume held last time; not used for a disk of this Mac, listed in no time.
     ///   - listed: the files found so far, and the folder just listed; from several threads.
-    public static func scan(_ root: URL, _ filter: SyncFilter, now: Date = Date(), atOnce: Int? = nil, memory: SyncMemory? = nil,
+    public static func scan(_ root: URL, _ filter: SyncFilter, now: Date = Date(), atOnce: Int? = nil, oneByOne: Bool? = nil, memory: SyncMemory? = nil,
                             cancelled: @escaping @Sendable () -> Bool = { false }, listed: (@Sendable (_ files: Int, _ folder: String) -> Void)? = nil) throws -> SyncTree {
         // `ascmhl/` folders are files like others here (a sealed folder goes with its history).
         let patterns = MHLIgnore([".DS_Store", "Icon\r", SyncArchive.folderName] + MHLIgnore.volumeNoise + filter.leaveOut)
@@ -83,8 +88,11 @@ public struct SyncTree: Sendable {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
 
         /// Everything in a folder, asked from the volume.
+        let gate = oneByOne ?? !isLocal(root) ? networkListing : nil
         let list: @Sendable (URL) throws -> [(SyncMemory.Item, URL)] = { dir in
-            try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys.union(moreKeys)), options: []).map { url in
+            gate?.lock(); defer { gate?.unlock() }
+            if cancelled() { throw CopyError.cancelled }
+            return try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys.union(moreKeys)), options: []).map { url in
                 let v = try url.resourceValues(forKeys: keys)
                 let kind: SyncMemory.Kind = v.isSymbolicLink == true ? .other : v.isDirectory == true ? .folder : v.isRegularFile == true ? .file : .other
                 return (SyncMemory.Item(name: url.lastPathComponent, kind: kind, size: UInt64(max(0, v.fileSize ?? 0)),
