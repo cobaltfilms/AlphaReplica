@@ -85,6 +85,7 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
         Snapshot.reportBuilding = args.contains("--report-building")
         Snapshot.tapeDemo = args.firstIndex(of: "--tape-demo").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         Snapshot.tapeLeft = args.firstIndex(of: "--left").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 0
+        Snapshot.syncLeft = args.contains("--proposal")
         Snapshot.syncMiddle = args.firstIndex(of: "--middle").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 0
         Snapshot.run(to: URL(fileURLWithPath: args[i + 1]), workspace: Workspace.allCases.first { args.contains("--" + $0.rawValue.lowercased()) } ?? .offload,
                      size: Snapshot.size(from: args), pane: pane)

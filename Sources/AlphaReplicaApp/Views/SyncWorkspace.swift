@@ -117,6 +117,7 @@ private struct SyncList: View {
             if let w = n.work { return (w.rawValue, Theme.accent) }
             if t.a.isEmpty || t.b.isEmpty { return ("Choose folders", Theme.warn) }
             if !n.there.a || !n.there.b { return ("Waiting for \(!n.there.a && !n.there.b ? "both" : n.there.a ? "B" : "A")", Theme.t2) }
+            if n.proposal != nil { return ("Plan to look at", Theme.accent) }
             if let q = n.sheet?.toDecide, q > 0 { return ("\(q) to decide", Theme.warn) }
             guard let r = n.runs.first else { return ("Never run", Theme.t2) }
             return r.stopped ? ("Stopped", Theme.warn) : r.failed > 0 || !r.details.isEmpty ? ("Failed", Theme.error) : ("Done", Theme.ok)
@@ -174,6 +175,7 @@ private struct SyncPlanView: View {
             if let p = task.problems.first, !task.a.isEmpty, !task.b.isEmpty {
                 Text(p).foregroundStyle(Theme.warn).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.bottom, 10)
             }
+            if let p = n.proposal { waiting(p, shown: n.sheet?.proposal != nil).disabled(n.work != nil).padding(.horizontal, 14).padding(.bottom, 10) }
             if let s = n.sheet {
                 let groups = s.groups(sync.show, sync.search), shown = groups.flatMap(\.lines), off = n.stale || n.work != nil
                 bar(s, n.stale)
@@ -191,6 +193,23 @@ private struct SyncPlanView: View {
                 .frame(maxHeight: .infinity)
             } else { Spacer() }
         }
+    }
+
+    /// The plan a script left.
+    private func waiting(_ p: SyncProposal, shown: Bool) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Plan left by a script, \(SyncModel.day.string(from: p.made)): \(p.lines) \(p.lines == 1 ? "line" : "lines")").font(Theme.ui(12, .semibold))
+                if !p.note.isEmpty { Text(p.note).textSelection(.enabled) }
+                Text(shown ? "Only these lines are done, when you press Sync. The rest of the two folders was not compared." : "It waits while the comparison is shown.").foregroundStyle(Theme.t2)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if !shown { Button("Show it") { sync.showProposal(task.id) }.buttonStyle(ConsoleButtonStyle(small: true)) }
+            Button("Discard") { sync.discardProposal(task.id) }.buttonStyle(ConsoleButtonStyle(small: true)).help("Takes this plan away. No file is touched.")
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading).raised()
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.accent.opacity(0.6)))
     }
 
     private var arrow: String {
@@ -563,6 +582,8 @@ private struct SyncRunsView: View {
 struct SyncTopButtons: View {
     @EnvironmentObject var sync: SyncModel
     @State private var confirming = false
+    /// The plan the question is about.
+    @State private var asked: Date?
     var body: some View {
         if let t = sync.task {
             let n = sync.state(t.id), ready = n.there.a && n.there.b && t.problems.isEmpty
@@ -575,11 +596,11 @@ struct SyncTopButtons: View {
                     .keyboardShortcut("r", modifiers: .command)
             }
             let q = n.sheet?.toDecide ?? 0
-            Button(q > 0 ? "Sync, leave out \(q)" : "Sync") { if (n.sheet?.removals ?? 0) > 0 { confirming = true } else { sync.apply(t.id) } }
+            Button(q > 0 ? "Sync, leave out \(q)" : "Sync") { if (n.sheet?.removals ?? 0) > 0 { asked = n.sheet?.made; confirming = true } else { sync.apply(t.id) } }
                 .buttonStyle(ConsoleButtonStyle(primary: true)).keyboardShortcut(.return, modifiers: .command)
                 .disabled(n.work != nil || n.sheet == nil || n.stale || !ready)
                 .confirmationDialog("Remove \(n.sheet?.removals ?? 0) \(n.sheet?.removals == 1 ? "file" : "files")?", isPresented: $confirming) {
-                    Button("Sync and Remove", role: .destructive) { sync.apply(t.id) }
+                    Button("Sync and Remove", role: .destructive) { sync.apply(t.id, made: asked) }
                 } message: { Text("They go to the archive of their side, where they can be put back until their time is up (Safety).") }
         }
     }
@@ -590,7 +611,7 @@ struct SyncStatusBar: View {
     var body: some View {
         HStack(spacing: 16) {
             if let t = sync.task, let d = sync.state(t.id).sheet?.document {
-                Text("\(d.same ?? 0) files already the same")
+                if let same = d.same, sync.state(t.id).sheet?.proposal == nil { Text("\(same) files already the same") }
                 let r = d.items.filter { $0.action == .namedDifferently }.count
                 if r > 0 { Text("\(r) recognised under another name or folder") }
             }

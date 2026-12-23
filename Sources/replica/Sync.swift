@@ -35,6 +35,10 @@ let syncUsage = """
   replica sync list [--json] | show <NAME>   the saved ones | one of them as JSON, to edit and save back
   replica sync run <NAME> [--apply] [--remove-limit N] [--json] [--progress]
       What needs a decision is left out. Refused if it would remove more than its limit (default 50).
+  replica sync propose <NAME> <plan.json|-> [--note TEXT] [--json]
+      Leave a plan in the app's SYNC, where somebody looks at it, changes it and presses Sync. Nothing is
+      done before that. Every file it names must be there, as the plan says; it replaces the one that waits.
+  replica sync proposal <NAME> [--json] | withdraw <NAME>   the plan that waits and the last run | take it away
   replica sync check <NAME> | check <A> <B> [--json]    read both sides whole and compare; changes nothing
   replica sync archive <NAME> [--find TEXT] [--json]    files replaced or removed
   replica sync restore <NAME> <archive id> [--to original | other | FOLDER]
@@ -43,6 +47,11 @@ let syncUsage = """
       was done, 4 stopped.
 """
 
+/// Whether a plan waits in the app, and what the last run did.
+private struct ProposalAnswer: Encodable {
+    var waiting: Bool, id: String?, made: Date?, note: String?, lines: Int?, lastRun: SyncRecord?
+    init(_ p: SyncProposal?, _ r: SyncRecord?) { waiting = p != nil; id = p?.id; made = p?.made; note = p?.note; lines = p?.lines; lastRun = r }
+}
 private struct SyncAnswer: Encodable { var error: String; var problems: [SyncDocument.Problem] }
 
 func runSync(_ a: Args) -> Int32 {
@@ -176,10 +185,10 @@ private func syncOptions(_ a: Args) throws -> SyncOptions {
 
 // MARK: - Saved syncs
 
-/// `replica sync save | list | show | run | check | archive | restore | forget`. Nil: none of them.
+/// `replica sync save | list | show | run | propose | proposal | withdraw | check | archive | restore | forget`. Nil: none of them.
 private func savedSync(_ a: Args) throws -> Int32? {
     let words = a.positional, json = a.flags.contains("--json"), store = SyncStore(root: SyncStore.defaultRoot)
-    guard let verb = words.first, ["save", "list", "show", "run", "check", "archive", "restore", "forget"].contains(verb) else { return nil }
+    guard let verb = words.first, ["save", "list", "show", "run", "propose", "proposal", "withdraw", "check", "archive", "restore", "forget"].contains(verb) else { return nil }
     func only(_ allowed: Set<String>, _ counts: ClosedRange<Int>) throws {
         if let odd = a.flags.union(a.options.keys).subtracting(allowed).sorted().first { throw UsageError("sync \(verb) does not take \(odd)") }
         guard counts.contains(words.count - 1) else { throw UsageError("sync \(verb): see replica help") }
@@ -228,6 +237,7 @@ private func savedSync(_ a: Args) throws -> Int32? {
         for x in all {
             print("\(t(x.name))  [\(x.direction.rawValue)]  \(x.id)\n  A  \(t(x.a))\n  B  \(t(x.b))")
             if let r = store.runs(x.id).first { print("  last: \(syncDate(r.end)), \(r.summary)") }
+            if let p = store.proposal(x) { print("  plan to look at in the app: \(p.lines) \(p.lines == 1 ? "line" : "lines"), \(syncDate(p.made))") }
             if let n = x.schedule.next(after: Date()) { print("  next: \(syncDate(n)), while AlphaReplica is open") }
         }
         return 0
@@ -240,6 +250,25 @@ private func savedSync(_ a: Args) throws -> Int32? {
         let held = try store.lock(x.id)                         // not while it runs
         try withExtendedLifetime(held) { try store.remove(x.id) }
         print("\(t(x.name)) is forgotten. Its folders were not touched."); return 0
+    case "propose":
+        try only(["--note", "--json"], 2...2)
+        let x = try store.task(words[1]), data: Data
+        do { data = words[2] == "-" ? FileHandle.standardInput.readDataToEndOfFile() : try Data(contentsOf: syncFolder(words[2])) }
+        catch { throw UsageError("\(words[2]) cannot be read: \(error.localizedDescription)") }
+        let p = try store.propose(SyncDocument(json: data), x, note: a.value("--note") ?? "")
+        if json { print(try SyncStore.text(ProposalAnswer(p, nil))) }
+        else { print("\(p.lines == 1 ? "1 line waits" : "\(p.lines) lines wait") in the app, under SYNC › \(t(x.name)). Nothing is done until somebody presses Sync there.") }
+        return 0
+    case "proposal":
+        try only(["--json"], 1...1)
+        let x = try store.task(words[1]), answer = ProposalAnswer(store.proposal(x), store.runs(x.id).first)
+        if json { print(try SyncStore.text(answer)); return 0 }
+        print(answer.waiting ? "\(answer.lines == 1 ? "1 line waits" : "\(answer.lines ?? 0) lines wait") in the app since \(syncDate(answer.made ?? Date()))." : "No plan waits.")
+        if let r = answer.lastRun { print("Last run: \(syncDate(r.end)), \(r.summary)") }
+        return 0
+    case "withdraw":
+        try only([], 1...1)
+        print(try store.withdraw(store.task(words[1]).id) ? "The plan is taken away. No file was touched." : "No plan waits."); return 0
     case "run":
         try only(["--apply", "--remove-limit", "--json", "--progress"], 1...1)
         var task = try store.task(words[1])

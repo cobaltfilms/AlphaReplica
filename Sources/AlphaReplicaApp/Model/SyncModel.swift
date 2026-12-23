@@ -27,6 +27,8 @@ struct SyncSheet {
     let made: Date
     /// How long it took: one that was quick is made again when a setting changes.
     let took: TimeInterval
+    /// Set when a script left this plan: it was not compared here.
+    let proposal: SyncProposal?
     private(set) var groups: [Group] = []
     /// Line → the choice taken; absent: what the plan proposes.
     private(set) var chosen: [Int: Int] = [:]
@@ -34,8 +36,10 @@ struct SyncSheet {
     /// Lines ticked, to be given one choice together.
     var picked: Set<Int> = []
 
-    init(_ d: SyncDocument, readOnly: SyncSide?, took: TimeInterval) {
-        document = d; self.readOnly = readOnly; made = Date(); self.took = took
+    /// A plan that a script left.
+    init(_ p: SyncProposal, readOnly: SyncSide?) { self.init(p.document, readOnly: readOnly, took: .infinity, proposal: p) }
+    init(_ d: SyncDocument, readOnly: SyncSide?, took: TimeInterval, proposal: SyncProposal? = nil) {
+        document = d; self.readOnly = readOnly; made = Date(); self.took = took; self.proposal = proposal
         // Questions first, then what is written, then what is only told.
         func rank(_ a: SyncDocument.Action) -> Int { a.isQuestion ? 0 : a.isDone ? 1 : 2 }
         func folder(_ p: String?) -> String { p.flatMap { $0.lastIndex(of: "/").map { String(p![..<$0]) } } ?? "" }
@@ -118,6 +122,9 @@ final class SyncModel: ObservableObject {
         var runs: [SyncRecord] = []
         var archive: [SyncArchive.Entry]?
         var there = (a: false, b: false)
+        /// The plan a script left, on screen or not.
+        var proposal: SyncProposal?
+        fileprivate var proposalStamp: String?
         fileprivate var job: SyncJob?
     }
 
@@ -166,8 +173,34 @@ final class SyncModel: ObservableObject {
         for id in now.keys where !all.contains(where: { $0.id == id }) && now[id]?.work == nil { now[id] = nil }
         for t in all {
             let there = (a: Self.isThere(t.path(.a)), b: Self.isThere(t.path(.b))), runs = store.runs(t.id), n = state(t.id)
-            if n.there != there || n.runs != runs || now[t.id] == nil { update(t.id) { $0.there = there; $0.runs = runs } }
+            let isNew = now[t.id] == nil
+            if n.there != there || n.runs != runs || isNew { update(t.id) { $0.there = there; $0.runs = runs } }
+            lookForProposal(t, quiet: isNew)
         }
+    }
+
+    /// Shows the plan a script left, unless a comparison is on screen: then a line says that it waits.
+    private func lookForProposal(_ t: SyncTask, quiet: Bool) {
+        let stamp = store.proposalStamp(t.id), n = state(t.id), readOnly = t.direction.readOnly
+        if stamp != n.proposalStamp {
+            let p = stamp == nil ? nil : store.proposal(t)
+            update(t.id) { $0.proposal = p; $0.proposalStamp = stamp }
+            if let p, !quiet { tell(t.id, "A plan is ready to look at: \(p.lines) \(p.lines == 1 ? "line" : "lines").", failure: false, always: false) }
+        }
+        guard n.work == nil else { return }
+        let p = state(t.id).proposal, shown = n.sheet?.proposal
+        if let shown, shown != p { update(t.id) { $0.sheet = nil; $0.failed = false; $0.message = p == nil ? "The plan that a script left was withdrawn." : "A newer plan took the place of the one that was here." } }
+        if let p, state(t.id).sheet == nil { update(t.id) { $0.sheet = SyncSheet(p, readOnly: readOnly); $0.stale = false } }
+    }
+    func showProposal(_ id: String) {
+        guard let t = tasks.first(where: { $0.id == id }), let p = state(id).proposal, state(id).work == nil else { return }
+        update(id) { $0.sheet = SyncSheet(p, readOnly: t.direction.readOnly); $0.stale = false; $0.message = nil; $0.failed = false; $0.failures = [] }
+    }
+    func discardProposal(_ id: String) {
+        guard let p = state(id).proposal, state(id).work == nil else { return }
+        do { try store.withdraw(id, only: p.id) } catch { app.lastError = "The plan could not be taken away: \(error.localizedDescription)"; return }
+        update(id) { $0.proposal = nil; $0.proposalStamp = nil; if $0.sheet?.proposal != nil { $0.sheet = nil } }
+        reload()
     }
     private static func isThere(_ path: String) -> Bool {
         var dir: ObjCBool = false
@@ -189,7 +222,13 @@ final class SyncModel: ObservableObject {
         // Only what changes the plan makes it old.
         if let old, old.options != t.options || old.filter != t.filter || old.a != t.a || old.b != t.b {
             let quick = (state(t.id).sheet?.took ?? 99) < 2 && old.a == t.a && old.b == t.b && t.problems.isEmpty
-            update(t.id) { $0.stale = true; $0.message = nil; if old.a != t.a || old.b != t.b { $0.sheet = nil; $0.archive = nil } }
+            let moved = old.a != t.a || old.b != t.b, left = state(t.id).sheet?.proposal
+            update(t.id) {
+                $0.message = nil
+                // A plan that a script left does not come from these settings; which side is only read still counts.
+                if let left { $0.sheet = SyncSheet(left, readOnly: t.direction.readOnly) } else { $0.stale = true }
+                if moved { $0.sheet = nil; $0.archive = nil; $0.proposal = nil; $0.proposalStamp = nil }
+            }
             if quick && state(t.id).work == nil { compare(t.id) }
         }
         reload()
@@ -259,8 +298,9 @@ final class SyncModel: ObservableObject {
     func choose(_ title: String, _ lines: [Int], _ id: String) { update(id) { $0.sheet?.choose(title, for: lines) } }
 
     /// Carries out the plan shown, with its decisions.
-    func apply(_ id: String) {
-        guard let sheet = state(id).sheet, !state(id).stale, state(id).work == nil else { return }
+    /// - Parameter made: the plan the person said yes to, when they were asked: not one that came meanwhile.
+    func apply(_ id: String, made: Date? = nil) {
+        guard let sheet = state(id).sheet, !state(id).stale, state(id).work == nil, made == nil || made == sheet.made else { return }
         let decided: (document: SyncDocument, leave: [(a: String, b: String)], leaveOut: [String])
         do { decided = try sheet.decided() }
         catch let e as SyncDocument.Refused {
@@ -271,9 +311,11 @@ final class SyncModel: ObservableObject {
         let show = progress(id, plan.bytes(from: .a) + plan.bytes(from: .b), plan.copies.count + plan.replaces.count)
         start(id, .copying) { job in
             try job.leave(leave)
-            let o = try job.apply(plan, toDecide: asked, progress: show)
+            let o = try sheet.proposal.map { try job.apply($0, decided.document, toDecide: asked, progress: show) } ?? job.apply(plan, toDecide: asked, progress: show)
+            // What is left of a script's plan stays on screen, decisions included.
+            let left = sheet.proposal != nil && (o.stopped || !o.failures.isEmpty)
             return { m in
-                m.update(id) { $0.message = Self.said(o); $0.failed = !o.failures.isEmpty || o.stopped; $0.failures = o.failures; $0.sheet = nil; $0.archive = nil }
+                m.update(id) { $0.message = Self.said(o); $0.failed = !o.failures.isEmpty || o.stopped; $0.failures = o.failures; $0.sheet = left ? sheet : nil; $0.archive = nil }
                 if !out.isEmpty, var t = m.tasks.first(where: { $0.id == id }) {
                     t.filter.leaveOut += out.map(SyncFilter.pattern).filter { !t.filter.leaveOut.contains($0) }
                     m.save(t)

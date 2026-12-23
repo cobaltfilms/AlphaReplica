@@ -55,6 +55,8 @@ enum Snapshot {
     }
 
     static var syncMiddle = 0
+    /// The plan on screen is one that a script left.
+    static var syncLeft = false
     /// Three syncs of invented libraries; the first one compared, with a line of every kind.
     static func demoSync(_ app: OffloadModel) -> SyncModel {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-sync", isDirectory: true)
@@ -88,6 +90,17 @@ enum Snapshot {
         func kept(_ p: String, _ why: SyncArchive.Why, _ days: Double, _ size: UInt64) -> SyncArchive.Entry { .init(id: "\(days)/\(p)", side: .b, path: p, why: why, archived: now.addingTimeInterval(-days * 86400), size: size, modified: now.addingTimeInterval(-days * 2e5)) }
         m.demo(t.id, SyncDocument(p, a: t.url(.a), b: t.url(.b)), runs: [r, bad, c],
                archive: [kept("Films/Salt Harbour/Salt Harbour.srt", .replaced, 1, 94_000), kept("Films/Salt Flats (1962)/Salt Flats.mkv", .removed, 5, 2_310_000_000), kept("Films/Salt Harbour/Salt Harbour.srt", .replaced, 14, 93_000)])
+        if syncLeft {
+            var q = SyncPlan()
+            for (name, old, why) in [("Low Tide (1974)", "Low Tide.avi", "720x400, 88 min. A 1920x1080 one stays, the same length"), ("Salt Flats (1962)", "Salt Flats.mp4", "656x480, 102 min. A 988x720 one stays"), ("Paper Boats copy", "Paper Boats.mkv", "the same contents as in Series/Paper Boats")] {
+                let u = t.url(.b).appendingPathComponent("Films/\(name)/\(old)")
+                try? FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true); try? Data(count: 1).write(to: u)
+                q.removes.append(.init(side: .b, file: SyncFile(path: "Films/\(name)/\(old)", size: 1, modified: nil), why: why))
+            }
+            try? store.propose(SyncDocument(q, a: t.url(.a), b: t.url(.b)), t, note: "Older versions and duplicates. Everything goes to the archive of B.")
+            m.reload(); m.showProposal(t.id); m.selected = t.id
+            return m
+        }
         if let lines = m.state(t.id).sheet?.groups(.copiesToA, "").flatMap(\.lines) { m.pick(lines, t.id) }
         return m
     }

@@ -147,6 +147,27 @@ give it back with `replica sync save --task task.json`. An unknown key is refuse
 in `~/Library/Application Support/AlphaReplica/syncs`; a change made on one side shows on the other. Two runs of one
 sync at once are refused.
 
+### Leaving a plan in the app
+
+`replica sync --plan … --apply` does it at once. To have somebody look first, leave the plan in the app:
+
+```bash
+replica sync propose Library agreed.json --note "Older versions, better ones exist" --json
+replica sync proposal Library --json     # {"waiting": true, "lines": 44, "lastRun": …}
+replica sync withdraw Library            # takes it away; no file is touched
+```
+
+It shows in SYNC, on that sync, with its note, and each line's `why` under the line. The person changes or skips
+lines, then presses **Sync**: only those lines are done, nothing else is compared or copied. **Discard** takes the
+plan away. Nothing is ever done without them; what is removed or replaced goes to the archive, as always.
+
+- Every file of the plan must be there with its size (and `modified`, if given), and no line may write on a side
+  that the sync only reads. Else it is refused whole, exit status 2, every problem said by its place in `items`.
+- One plan waits per sync: a new one takes its place. It waits as long as needed, also when the app is not open,
+  and beside a comparison on screen. The sync's own schedule does not carry it out.
+- A file that changed since then is not touched. After a stop or a failure the plan stays, and Sync does what is left.
+- `proposal` says `"waiting": false` once it is done or discarded; `lastRun` says what the last run did.
+
 The programs set in When › Script get `REPLICA_SYNC` (its name), `REPLICA_SYNC_ID`, `REPLICA_SYNC_A`, `REPLICA_SYNC_B`;
 the one after also `REPLICA_SYNC_COPIED`, `_REPLACED`, `_REMOVED`, `_MOVED`, `_FAILED`, `_TO_DECIDE`.
 

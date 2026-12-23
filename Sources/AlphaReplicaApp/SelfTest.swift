@@ -442,6 +442,33 @@ enum SelfTest {
         if let kept { s.restore(kept, id, to: .whereItWas); idle() }
         ok = check(text(b, "Films/Low Tide/tide.mov") == "only on B", "and comes back from it") && ok
 
+        // A plan left by a script: shown, waiting beside a comparison, done only as decided here.
+        func leave(_ paths: [String]) -> SyncProposal? {
+            let items = paths.map { ["action": "remove-on-b", "b": $0, "sizeB": text(b, $0)?.utf8.count ?? 0, "why": "an older version"] as [String: Any] }
+            guard let t = s.task, let d = try? JSONSerialization.data(withJSONObject: ["version": 1, "a": a.path, "b": b.path, "items": items] as [String: Any]) else { return nil }
+            return try? s.store.propose(SyncDocument(json: d), t, note: "Older versions")
+        }
+        put(b, "old 1.mov", "an old one"); put(b, "old 2.mov", "another old one"); put(b, "untouched.txt", "not in the plan")
+        s.compare(id); idle()
+        let left = leave(["old 1.mov", "old 2.mov"])
+        s.reload()
+        let waits = left != nil && s.state(id).proposal == left && s.state(id).sheet?.proposal == nil
+        s.showProposal(id)
+        ok = check(waits && s.state(id).sheet?.proposal == left && s.state(id).sheet?.removals == 2 && text(b, "old 1.mov") != nil, "a plan left by a script waits beside the comparison, then is shown; nothing is done") && ok
+        let seen = s.state(id).sheet?.made
+        let newer = leave(["old 2.mov", "old 1.mov"])
+        s.reload()
+        s.apply(id, made: seen); idle()
+        ok = check(newer != nil && s.state(id).sheet?.proposal == newer && text(b, "old 1.mov") != nil && text(b, "old 2.mov") != nil, "a yes to a plan that was replaced meanwhile does nothing") && ok
+        s.choose("Skip", [0], id)
+        s.apply(id, made: s.state(id).sheet?.made); idle()
+        ok = check(text(b, "old 1.mov") == nil && text(b, "old 2.mov") != nil && text(a, "untouched.txt") == nil && s.state(id).message?.hasPrefix("Done: 1 removed") == true
+                   && s.state(id).proposal == nil && s.state(id).sheet == nil && s.store.proposalStamp(id) == nil, "it is done as decided, those lines only, once (\(s.state(id).message ?? ""))") && ok
+        _ = leave(["old 2.mov"]); s.reload()
+        let again = s.state(id).sheet?.proposal != nil
+        s.discardProposal(id)
+        ok = check(again && s.state(id).proposal == nil && s.state(id).sheet == nil && s.store.proposalStamp(id) == nil && text(b, "old 2.mov") != nil, "discarded: no file is touched") && ok
+
         s.change { $0.schedule = SyncSchedule(); $0.schedule.whenFilesChange = true; $0.schedule.settle = 5; $0.schedule.enabled = true }
         s.tick(); idle()
         put(a, "new.txt", "while nobody looks")

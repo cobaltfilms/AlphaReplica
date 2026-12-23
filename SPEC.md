@@ -1352,7 +1352,9 @@ reproduce the folders of one side). Replacing and removing only through an archi
 90 days, then deleted), and asking before any removal; mirror and "remove on the other" are chosen in Rules, and a run
 by itself stops above 50 removals. `SyncBaseline` is the state after the last sync, per pair of volumes and paths;
 `SyncMemory` remembers the folders of a network share (listing them is what takes the time over SMB: docs/sync.md);
-`SyncStore` keeps the saved syncs for the app (`SyncModel`) and the command line alike. Left out, with Paul:
+`SyncStore` keeps the saved syncs for the app (`SyncModel`) and the command line alike.
+`replica sync propose` leaves a plan (`SyncProposal`) in the app, as `replica batch add` does for COPY: a person looks at it
+and presses Sync; no script can carry it out from there. Left out, with Paul:
 bootable backups, an agent on the other machine. Not built: APFS snapshot of the source (needs an entitlement from
 Apple), waking the Mac (administrator: the app gives the `pmset` command).
 

@@ -339,6 +339,74 @@ final class SyncTaskTests: XCTestCase {
         XCTAssertEqual(files(b), ["x"])
     }
 
+    // MARK: Plans left by a script
+
+    private func plan(_ items: [[String: Any]], a x: String? = nil) throws -> SyncDocument {
+        try SyncDocument(json: JSONSerialization.data(withJSONObject: ["version": 1, "a": x ?? a.path, "b": b.path, "items": items]))
+    }
+
+    func testAPlanLeftIsCarriedOutOnceAndOnlyItsLines() throws {
+        for p in ["Film/new.mkv", "Film/old.avi", "Film/other.avi"] { try put(b, p, p) }
+        let size = "Film/old.avi".utf8.count
+        try store.propose(plan([["action": "remove-on-b", "b": "Film/old.avi", "sizeB": size, "why": "an older version"]]), task, note: "Tidying")
+        let p = try XCTUnwrap(store.proposal(task))
+        XCTAssertEqual(p.lines, 1); XCTAssertEqual(p.note, "Tidying"); XCTAssertEqual(p.document.task, task.id)
+        XCTAssertEqual(p.document.items[0].modified, 1_600_000_000, "a date left out is filled in")
+        XCTAssertEqual(files(b), ["Film/new.mkv", "Film/old.avi", "Film/other.avi"], "leaving a plan does nothing")
+        let job = try SyncJob(task, store), o = try job.apply(p, p.document, retryPause: 0)
+        XCTAssertEqual(o.removed, 1); XCTAssertEqual(o.copied, 0)
+        XCTAssertEqual(files(b), ["Film/new.mkv", "Film/other.avi"]); XCTAssertEqual(files(a), [])
+        XCTAssertEqual(SyncArchive(side: .b, root: b).list().map(\.path), ["Film/old.avi"])
+        XCTAssertNil(store.proposal(task)); XCTAssertNil(store.proposalStamp(task.id))
+        XCTAssertThrowsError(try job.apply(p, p.document, retryPause: 0), "it is done once")
+    }
+
+    func testAPlanThatDoesNotFitIsRefusedWhole() throws {
+        try put(b, "x.mkv", "x"); try put(a, "y.mkv", "y")
+        func refused(_ items: [[String: Any]], _ t: SyncTask? = nil, line: UInt = #line) -> [Int?] {
+            do { try store.propose(plan(items), t ?? task); XCTFail("taken", line: line); return [] }
+            catch let e as SyncDocument.Refused { return e.problems.map(\.item) } catch { return [] }
+        }
+        let good: [String: Any] = ["action": "remove-on-b", "b": "x.mkv", "sizeB": 1]
+        XCTAssertEqual(refused([good, ["action": "remove-on-b", "b": "gone.mkv", "sizeB": 1], ["action": "remove-on-b", "b": "X.MKV ", "sizeB": 1]]), [1, 2])
+        XCTAssertEqual(refused([["action": "remove-on-b", "b": "x.mkv", "sizeB": 2]]), [0], "another size")
+        XCTAssertEqual(refused([["action": "remove-on-b", "b": "x.mkv", "sizeB": 1, "modified": 5]]), [0], "another date")
+        var oneWay = task; oneWay.direction = .bToA
+        XCTAssertEqual(refused([good, ["action": "copy-a-to-b", "a": "y.mkv", "b": "y.mkv", "sizeA": 1]], oneWay), [0, 1], "B is only read")
+        XCTAssertEqual(refused([]), [])
+        XCTAssertThrowsError(try store.propose(plan([good], a: "/elsewhere"), task))
+        XCTAssertNil(store.proposalStamp(task.id), "nothing was left")
+        // The same folder written another way.
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: a)
+        XCTAssertEqual(try store.propose(plan([good], a: link.path), task).document.a, try SyncRun(a: a, b: b).a.path)
+        // Of other folders than the sync has now.
+        try store.propose(plan([good]), task)
+        var moved = task; moved.a = root.path
+        XCTAssertNil(store.proposal(moved)); XCTAssertNotNil(store.proposal(task))
+    }
+
+    func testAPlanLeftWaitsUntilAllOfItIsDone() throws {
+        try put(b, "one.mkv", "1"); try put(b, "two.mkv", "2")
+        let d = try plan(["one.mkv", "two.mkv"].map { ["action": "remove-on-b", "b": $0, "sizeB": 1] })
+        let first = try store.propose(d, task)
+        try put(b, "two.mkv", "changed since")
+        var o = try SyncJob(task, store).apply(first, first.document, retryPause: 0)
+        XCTAssertEqual(o.removed, 1); XCTAssertEqual(o.failures.map(\.path), ["two.mkv"]); XCTAssertEqual(text(b, "two.mkv"), "changed since")
+        XCTAssertNotNil(store.proposal(task))
+        try put(b, "two.mkv", "2")
+        o = try SyncJob(task, store).apply(first, first.document, retryPause: 0)
+        XCTAssertEqual(o.removed, 1); XCTAssertEqual(o.failures.count, 0); XCTAssertNil(store.proposal(task))
+        // Replaced meanwhile: the one the person looked at is not carried out, and the new one stays.
+        try put(b, "three.mkv", "3")
+        let three = try plan([["action": "remove-on-b", "b": "three.mkv", "sizeB": 1]])
+        let old = try store.propose(three, task), new = try store.propose(three, task)
+        XCTAssertThrowsError(try SyncJob(task, store).apply(old, old.document, retryPause: 0))
+        XCTAssertFalse(try store.withdraw(task.id, only: old.id)); XCTAssertEqual(store.proposal(task)?.id, new.id)
+        XCTAssertEqual(text(b, "three.mkv"), "3")
+        XCTAssertTrue(try store.withdraw(task.id)); XCTAssertFalse(try store.withdraw(task.id))
+    }
+
     func testOneRunAtATime() throws {
         let job = try SyncJob(task, store)
         XCTAssertThrowsError(try SyncJob(task, store))

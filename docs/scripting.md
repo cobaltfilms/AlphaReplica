@@ -74,3 +74,4 @@ yet (after `--timeout`): ask `status` again.
 
 `replica sync` keeps two folders the same. The syncs of the app's SYNC run from a script too (`replica sync run NAME --apply`). Its plan is a JSON file a script can
 read, change and give back (`--json`, `--plan`, `replica sync schema`): see [sync.md](sync.md), "In a script".
+`replica sync propose NAME plan.json` leaves it in the app instead, as `batch add` does for COPY: somebody looks at it there and presses Sync.
