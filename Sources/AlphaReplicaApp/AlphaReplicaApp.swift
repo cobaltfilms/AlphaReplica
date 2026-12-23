@@ -7,6 +7,7 @@ struct AlphaReplicaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model: OffloadModel
     @StateObject private var tape: TapeModel
+    @StateObject private var sync: SyncModel
     @StateObject private var updater = UpdateManager(feed: .alphaReplica)
     @StateObject private var reportProblem = ReportProblem()
 
@@ -16,10 +17,12 @@ struct AlphaReplicaApp: App {
         let tape = TapeModel(app: m)
         tape.logFolder = LTFSDriver.logFolder
         _tape = StateObject(wrappedValue: tape)
+        _sync = StateObject(wrappedValue: SyncModel(app: m))
     }
 
     /// Installing an update quits the app: never while anything is being copied, sent or written to tape.
-    static func installBlocker(_ model: OffloadModel, _ tape: TapeModel) -> String? {
+    static func installBlocker(_ model: OffloadModel, _ tape: TapeModel, _ sync: SyncModel) -> String? {
+        if let b = sync.busyText { return "A sync is at work (\(b)). Install the update once it is done (or stopped): installing quits AlphaReplica." }
         if model.jobs.contains(where: { $0.isActive }) {
             return "Copies are running or queued. Install the update once they are done (or stopped): installing quits AlphaReplica."
         }
@@ -34,9 +37,9 @@ struct AlphaReplicaApp: App {
     /// while the window is closed and AlphaReplica keeps watching from the menu bar.
     private func startUpdates() {
         updater.channel = model.settings.updates.channel
-        updater.installBlocker = { [weak model, weak tape] in
-            guard let model, let tape else { return nil }
-            return Self.installBlocker(model, tape)
+        updater.installBlocker = { [weak model, weak tape, weak sync] in
+            guard let model, let tape, let sync else { return nil }
+            return Self.installBlocker(model, tape, sync)
         }
         guard delegate.updateTimer == nil else { return }
         let tick = { [weak model, weak updater] in
@@ -55,12 +58,15 @@ struct AlphaReplicaApp: App {
             RootView()
                 .environmentObject(model)
                 .environmentObject(tape)
+                .environmentObject(sync)
                 .environmentObject(updater)
                 .frame(minWidth: 1180, minHeight: 700)
                 // Only files: no URL scheme is registered, and nothing else is opened.
                 .onOpenURL { url in if url.isFileURL { model.openProjectFile(url) } }
                 .onAppear {
                     model.startMonitoring()
+                    sync.startSchedules()
+                    delegate.sync = sync
                     delegate.keepRunning = { [weak model] in model?.settings.keepRunningInMenuBar ?? false }
                     startUpdates()
                 }
@@ -112,9 +118,9 @@ struct AlphaReplicaApp: App {
         }
 
         MenuBarExtra {
-            MenuBarContent().environmentObject(model)
+            MenuBarContent().environmentObject(model).environmentObject(sync)
         } label: {
-            Image(systemName: model.isRunning ? "arrow.triangle.2.circlepath" : "checkmark.shield")
+            Image(systemName: model.isRunning || sync.isBusy ? "arrow.triangle.2.circlepath" : "checkmark.shield")
         }
     }
 }
@@ -122,6 +128,7 @@ struct AlphaReplicaApp: App {
 /// What is running, what was sealed, and a way back to the window.
 struct MenuBarContent: View {
     @EnvironmentObject var model: OffloadModel
+    @EnvironmentObject var sync: SyncModel
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
@@ -140,6 +147,16 @@ struct MenuBarContent: View {
         let queued = model.jobs.filter { $0.state == .queued }.count
         if queued > 0 { Text("\(queued) queued") }
         Text("\(model.sealedToday) sealed today")
+        if !sync.tasks.isEmpty {
+            Menu("Syncs") {
+                ForEach(sync.tasks) { t in
+                    let n = sync.state(t.id)
+                    if n.work != nil { Button("Stop \(t.name)") { sync.stop(t.id) } }
+                    else { Button("Run \(t.name) now") { sync.runNow(t.id) }.disabled(!n.there.a || !n.there.b || !t.problems.isEmpty) }
+                }
+            }
+            if let b = sync.busyText { Text(b) }
+        }
         let rules = model.settings.rules.filter(\.enabled).count
         Text(rules == 0 ? "No watch rule" : "\(rules) watch rule\(rules == 1 ? "" : "s") active")
         Divider()
@@ -167,6 +184,18 @@ import ReplicaEngine
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var keepRunning: () -> Bool = { false }
     var updateTimer: Timer?
+    weak var sync: SyncModel?
+
+    /// A sync at work ends the file it is on cleanly: nothing half done stays behind.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let sync, sync.isBusy else { return .terminateNow }
+        sync.stopAll()
+        Task { @MainActor in
+            for _ in 0..<100 where sync.isBusy { try? await Task.sleep(for: .milliseconds(100)) }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.regular)

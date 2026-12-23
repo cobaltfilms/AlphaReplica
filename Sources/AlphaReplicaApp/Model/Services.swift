@@ -60,6 +60,12 @@ enum Notifier {
         if let req = webhookRequest(title: title, body: body, settings: settings) {
             URLSession.shared.dataTask(with: req).resume()
         }
+        if !settings.mailTo.isEmpty, Mailer.problem(settings) == nil {
+            Task.detached(priority: .utility) {
+                do { try Mailer.send(title: title, body: body, settings: settings, password: Keychain.get(Mailer.account) ?? "") }
+                catch { NSLog("AlphaReplica: e-mail not sent: \(error)") }
+            }
+        }
     }
 
     /// The webhook address: in the keychain since the security review; an address saved by an earlier
@@ -109,7 +115,14 @@ enum Notifier {
                 lines.append((200..<300).contains(code) ? "\(name): sent" : "\(name): server answered \(code)")
             } catch { lines.append("\(name): \(error.localizedDescription)") }
         }
-        return lines.isEmpty ? "Nothing to test: fill in an ntfy topic or a webhook." : lines.joined(separator: " · ")
+        if let p = Mailer.problem(s) { lines.append("E-mail: not sent — \(p)") }
+        else if !s.mailTo.isEmpty {
+            lines.append(await Task.detached {
+                do { try Mailer.send(title: "AlphaReplica test", body: "Notifications reach this address.", settings: s, password: Keychain.get(Mailer.account) ?? ""); return "E-mail: sent" }
+                catch { return "E-mail: \(error)" }
+            }.value)
+        }
+        return lines.isEmpty ? "Nothing to test: fill in an ntfy topic, a webhook or an e-mail address." : lines.joined(separator: " · ")
     }
 }
 

@@ -6,7 +6,7 @@ import ReplicaHash
 import ReplicaKit
 
 enum Workspace: String, CaseIterable {
-    case offload = "Offload", copy = "Copy", tape = "Tape", history = "History", automation = "Automation"
+    case offload = "Offload", copy = "Copy", sync = "Sync", tape = "Tape", history = "History", automation = "Automation"
     var mode: SourceMode? { self == .offload ? .offload : self == .copy ? .copy : nil }
 }
 
@@ -15,7 +15,10 @@ struct RootView: View {
     @State private var workspace: Workspace
     /// Snapshots: TAPE's left and right tabs.
     private let tapeTabs: (Int, Int)
-    init(workspace: Workspace = .offload, tapeTabs: (Int, Int) = (0, 0)) { _workspace = State(initialValue: workspace); self.tapeTabs = tapeTabs }
+    private let syncTabs: (Int, Int)
+    init(workspace: Workspace = .offload, tapeTabs: (Int, Int) = (0, 0), syncTabs: (Int, Int) = (0, 0)) {
+        _workspace = State(initialValue: workspace); self.tapeTabs = tapeTabs; self.syncTabs = syncTabs
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,13 +27,14 @@ struct RootView: View {
                 switch workspace {
                 case .offload: TransferWorkspace(mode: .offload)
                 case .copy: TransferWorkspace(mode: .copy)
+                case .sync: SyncWorkspace(middle: syncTabs.0, right: syncTabs.1)
                 case .tape: TapeWorkspace(leftTab: tapeTabs.0, rightTab: tapeTabs.1)
                 case .history: HistoryView()
                 case .automation: AutomationView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if workspace == .tape { TapeStatusBar() } else { StatusBar() }
+            if workspace == .tape { TapeStatusBar() } else if workspace == .sync { SyncStatusBar() } else { StatusBar() }
         }
         .background(Theme.b1)
         .foregroundStyle(Theme.t1)
@@ -124,10 +128,12 @@ struct TopBar: View {
             if workspace == .tape {
                 TapeStatusStrip()
                 TapeStartStop()
+            } else if workspace == .sync {
+                SyncTopButtons()
             } else {
             StatusStrip(destinations: workspace == .offload ? model.settings.destinations(for: .offload) : model.settings.destinations)
             }
-            if model.isRunning && workspace != .tape {
+            if model.isRunning && workspace != .tape && workspace != .sync {
                 Button("Stop") { model.stop() }.buttonStyle(ConsoleButtonStyle())
             }
             if let mode = workspace.mode {

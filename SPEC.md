@@ -1342,12 +1342,18 @@ OFFLOAD, COPY and TAPE are separate workspaces, plus HISTORY and AUTOMATION.
 
 `replica sync A B` completes two folders from each other and takes into account names written differently
 (typing, punctuation, accents, a year added, `Season N/` or flat). Rules, in docs/sync.md: contents decide
-before names; what only looks alike is held for a person; nothing is deleted or replaced; without `--apply`
+before names; what only looks alike is held for a person; without `--apply`
 nothing is written. Code: `ReplicaSync` (`SyncNames`, `SyncPlan`, `SyncRun`), copies by
 `ReplicaEngine/VerifiedFileCopy`. No MHL and no journal: a run stopped is simply run again.
 Scriptable (Paul): the plan is a JSON document (`SyncDocument`, keys and actions only ever added) that a script
 edits and gives back with `--plan`; the schema and the reader are kept the same by a test.
-To do: its place in the app (COPY, or a workspace of its own), to be decided with Paul.
+**SYNC, a workspace of its own** (Paul, 2026-12-23: ChronoSync's features, the recognition above, and the option to
+reproduce the folders of one side). Replacing and removing only through an archive on the same side (5 versions,
+90 days, then deleted), and asking before any removal; mirror and "remove on the other" are chosen in Rules, and a run
+by itself stops above 50 removals. `SyncBaseline` is the state after the last sync, per pair of volumes and paths;
+`SyncStore` keeps the saved syncs for the app (`SyncModel`) and the command line alike. Left out, with Paul:
+bootable backups, an agent on the other machine. Not built: APFS snapshot of the source (needs an entitlement from
+Apple), waking the Mac (administrator: the app gives the `pmset` command).
 
 ## 4c. Projects, preferences, tape in OFFLOAD (Paul, 2026-12-03)
 

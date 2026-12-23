@@ -56,7 +56,7 @@ let package = Package(
         .target(name: "ReplicaFeedback"),
         .target(name: "ReplicaReports", dependencies: ["ReplicaHash", "ReplicaEngine", "ReplicaMHL", "ReplicaKit", "ReplicaMedia", "ReplicaCloud"]),
         .executableTarget(name: "AlphaReplica",
-                          dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaBatch", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud", "ReplicaUpdate", "ReplicaFeedback"],
+                          dependencies: ["ReplicaSync", "ReplicaHash", "ReplicaMHL", "ReplicaEngine", "ReplicaKit", "ReplicaBatch", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud", "ReplicaUpdate", "ReplicaFeedback"],
                           path: "Sources/AlphaReplicaApp",
                           linkerSettings: [.linkedFramework("NetFS")]),
         .executableTarget(name: "replica", dependencies: ["ReplicaEngine", "ReplicaMHL", "ReplicaHash", "ReplicaKit", "ReplicaBatch", "ReplicaSync", "ReplicaReports", "ReplicaTape", "ReplicaCockpit", "ReplicaMedia", "ReplicaCloud"]),

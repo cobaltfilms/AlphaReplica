@@ -9,6 +9,7 @@ import ReplicaCockpit
 import ReplicaCloud
 import ReplicaUpdate
 import ReplicaMHL
+import ReplicaSync
 
 /// Renders RootView with a realistic, partly real state: the sealed job is a
 /// genuine copy of a small generated card (engine, MHL, certificate), the
@@ -37,7 +38,8 @@ enum Snapshot {
         if let pane, let mode = workspace.mode { model.paneTab[mode] = pane }
         if batches { model.batches = demoBatches() }
         let tape = demoTape(model)
-        let host = NSHostingView(rootView: RootView(workspace: workspace, tapeTabs: (tapeLeft, pane ?? 0)).environmentObject(model).environmentObject(tape)
+        let host = NSHostingView(rootView: RootView(workspace: workspace, tapeTabs: (tapeLeft, pane ?? 0), syncTabs: (syncMiddle, pane ?? 0)).environmentObject(model).environmentObject(tape)
+            .environmentObject(demoSync(model))
             .environmentObject(UpdateManager(feed: .alphaReplica, currentVersion: ReplicaVersion.string, defaults: nil)))
         host.frame = CGRect(origin: .zero, size: size)
         let win = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -50,6 +52,43 @@ enum Snapshot {
         host.cacheDisplay(in: host.bounds, to: rep)
         try? rep.representation(using: .png, properties: [:])?.write(to: url)
         print(url.path)
+    }
+
+    static var syncMiddle = 0
+    /// Three syncs of invented libraries; the first one compared, with a line of every kind.
+    static func demoSync(_ app: OffloadModel) -> SyncModel {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-demo-sync", isDirectory: true)
+        try? FileManager.default.removeItem(at: root)
+        func dir(_ p: String) -> String {
+            let u = root.appendingPathComponent(p); try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true); return u.path
+        }
+        let store = SyncStore(root: root.appendingPathComponent("syncs"))
+        var t = SyncTask(name: "Library and backup", a: dir("LIBRARY"), b: dir("NAS/BACKUP"))
+        t.schedule.times = [.init(every: .day, at: "02:00"), .init(every: .week, at: "18:30", weekdays: [2, 6]), .init(every: .month, at: "03:00", weekdays: [1], nth: -1)]
+        t.filter = SyncFilter(leaveOut: ["*.db", "System_Backups"], rules: .init(.all, [.init(.extension, .is, "mov, mkv, mp4, srt"), .init(.size, .under, "200 GB")], groups: [.init(.none, [.init(.name, .contains, "draft")])]))
+        t.created = Date(timeIntervalSince1970: 1)
+        var u = SyncTask(name: "Laptop projects", a: dir("Projects"), b: dir("RAID/Projects")); u.schedule.whenFilesChange = true; u.created = Date(timeIntervalSince1970: 2)
+        var v = SyncTask(name: "Shuttle to edit", a: "/Volumes/SHUTTLE_07", b: dir("RAID/IN")); v.schedule.whenBothAppear = true; v.created = Date(timeIntervalSince1970: 3)
+        for x in [t, u, v] { try? store.save(x) }
+        let nl = "Series/Northern Line", nb = "Series/Northern Line (2019)", date = 1_790_000_000.0
+        func file(_ p: String, _ gb: Double) -> SyncFile { SyncFile(path: p, size: UInt64(gb * 1e9), modified: Date(timeIntervalSince1970: date)) }
+        var p = SyncPlan(); p.same = 110_285
+        p.conflicts = [.init(a: file("Films/Salt Harbour/Salt Harbour.srt", 0.000096), b: file("Films/Salt Harbour/Salt Harbour.srt", 0.000094), why: "changed on both sides since the last sync")]
+        p.gone = (1...12).map { .init(side: .b, file: file("Series/Paper Boats/S01E\(String(format: "%02d", $0)).mkv", 1.1), was: "Series/Paper Boats/S01E\(String(format: "%02d", $0)).mkv", why: "removed on A since the last sync") }
+        p.held = [.init(side: .a, file: file("Films/The Gardner (2008)/The Gardner.mkv", 4.1), like: "Films/The Gardener (2008)", why: "folder: the names differ by a letter or two")]
+        p.copies = [.init(from: .a, file: file(nl + "/Season 3/S03E01.mov", 1.24), to: nb + "/S03E01.mov"), .init(from: .b, file: file("Films/Low Tide (1974)/Low Tide.mkv", 0.86), to: "Films/Low Tide (1974)/Low Tide.mkv")]
+        p.replaces = [.init(from: .a, file: file("Catalogue.xlsx", 0.0012), target: file("Catalogue.xlsx", 0.0011), why: "changed on A since the last sync")]
+        p.removes = [.init(side: .b, file: file("Trailers/old cut.mov", 0.4), why: "removed on A since the last sync")]
+        p.renamed = (1...48).map { .init(a: file(nl + "/Season 1/S01E\($0).mov", 0.45), b: file(nb + "/S01E\($0).mov", 0.45)) }
+        p.duplicates = [.init(side: .b, file: file("Series/Baltic (1978)/Baltic.mp4", 0.78), like: "Films/Baltic (1978)/Baltic.mp4", why: "the other side has it once")]
+        let m = SyncModel(app: app, store: store), now = Date()
+        var r = SyncRecord(start: now.addingTimeInterval(-36_000), end: now.addingTimeInterval(-35_400)); r.copied = 14; r.replaced = 3; r.bytes = 21_600_000_000; r.toDecide = 3
+        var bad = SyncRecord(start: now.addingTimeInterval(-122_400), end: now.addingTimeInterval(-122_000)); bad.copied = 2; bad.failed = 1; bad.details = ["B: Films/Low Tide (1974)/Low Tide.mkv: not copied: the file changed since the comparison"]
+        var c = SyncRecord(kind: .check, start: now.addingTimeInterval(-900_000), end: now.addingTimeInterval(-800_000)); c.copied = 111_440; c.bytes = 13_200_000_000_000
+        func kept(_ p: String, _ why: SyncArchive.Why, _ days: Double, _ size: UInt64) -> SyncArchive.Entry { .init(id: "\(days)/\(p)", side: .b, path: p, why: why, archived: now.addingTimeInterval(-days * 86400), size: size, modified: now.addingTimeInterval(-days * 2e5)) }
+        m.demo(t.id, SyncDocument(p, a: t.url(.a), b: t.url(.b)), runs: [r, bad, c],
+               archive: [kept("Films/Salt Harbour/Salt Harbour.srt", .replaced, 1, 94_000), kept("Films/Salt Flats (1962)/Salt Flats.mkv", .removed, 5, 2_310_000_000), kept("Films/Salt Harbour/Salt Harbour.srt", .replaced, 14, 93_000)])
+        return m
     }
 
     static func renderBrowser(to url: URL) {

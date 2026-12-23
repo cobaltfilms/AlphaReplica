@@ -72,5 +72,5 @@ yet (after `--timeout`): ask `status` again.
 
 ## Two-way copies
 
-`replica sync` completes two folders from each other, outside the app. Its plan is a JSON file a script can
+`replica sync` keeps two folders the same. The syncs of the app's SYNC run from a script too (`replica sync run NAME --apply`). Its plan is a JSON file a script can
 read, change and give back (`--json`, `--plan`, `replica sync schema`): see [sync.md](sync.md), "In a script".

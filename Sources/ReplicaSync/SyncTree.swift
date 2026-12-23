@@ -21,6 +21,15 @@ public struct SyncTree: Sendable {
     public private(set) var files: [SyncFile]
     /// Folders by `PathCollisions.key` → the path as the volume spells it.
     public private(set) var folders: [String: String] = ["": ""]
+    /// Files and folders that are there but not looked at (left out, links), by key: what is at the
+    /// same place on the other side is not "missing here".
+    public var leftOut: Set<String> = []
+    func isLeftOut(_ path: String) -> Bool {
+        guard !leftOut.isEmpty else { return false }
+        var k = SyncPath.key(path)
+        while !k.isEmpty { if leftOut.contains(k) { return true }; k = SyncPath.parent(k) }
+        return false
+    }
 
     public init(files: [SyncFile], folders: [String] = []) {
         self.files = files
@@ -53,20 +62,49 @@ public struct SyncTree: Sendable {
         }
         let before = holding(files), after = holding(out)
         let kept = folders.filter { !before.contains($0.key) || after.contains($0.key) }
-        return SyncTree(files: out, folders: Array(kept.values))
+        var tree = SyncTree(files: out, folders: Array(kept.values))
+        tree.leftOut = leftOut
+        return tree
     }
 
     /// Reads a folder's names, sizes and dates. A folder that cannot be read stops it: what it holds
     /// would look missing.
-    public static func scan(_ root: URL, ignore: [String] = []) throws -> SyncTree {
+    public static func scan(_ root: URL, ignore: [String] = []) throws -> SyncTree { try scan(root, SyncFilter(leaveOut: ignore)) }
+
+    public static func scan(_ root: URL, _ filter: SyncFilter, now: Date = Date(), cancelled: () -> Bool = { false }) throws -> SyncTree {
         // `ascmhl/` folders are files like others here (a sealed folder goes with its history).
-        let patterns = MHLIgnore([".DS_Store", "Icon\r"] + MHLIgnore.volumeNoise + ignore)
-        var files: [SyncFile] = [], folders: [String] = []
-        try FileScan.walk(root: root, ignore: patterns) { rel, isFolder, v in
-            if isFolder { folders.append(rel) }
-            else { files.append(SyncFile(path: rel, size: UInt64(v.fileSize ?? 0), modified: v.contentModificationDate)) }
+        let patterns = MHLIgnore([".DS_Store", "Icon\r", SyncArchive.folderName] + MHLIgnore.volumeNoise + filter.leaveOut)
+        var keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey]
+        let more = filter.needsMore
+        if more { keys.formUnion([.tagNamesKey, .isUserImmutableKey, .isHiddenKey]) }
+        var files: [SyncFile] = [], folders: [String] = [], out: Set<String> = []
+        func look(_ dir: URL, _ rel: String) throws {
+            if cancelled() { throw CopyError.cancelled }
+            let items = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [])
+            for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let path = SyncPath.join(rel, url.lastPathComponent)
+                let v = try url.resourceValues(forKeys: keys), isFolder = v.isDirectory == true
+                if v.isSymbolicLink == true || (!isFolder && v.isRegularFile != true) || patterns.isIgnored(relativePath: path, isDirectory: isFolder) {
+                    out.insert(SyncPath.key(path)); continue
+                }
+                if isFolder { folders.append(path); try look(url, path); continue }
+                let size = UInt64(v.fileSize ?? 0)
+                if !filter.rules.isEmpty {
+                    var f = SyncFilter.Facts(path: path, size: size, modified: v.contentModificationDate, created: v.creationDate, now: now)
+                    if more {
+                        var st = stat()
+                        f.permissions = lstat(url.path, &st) == 0 ? Int(st.st_mode) : 0
+                        f.tags = v.tagNames ?? []; f.locked = v.isUserImmutable == true; f.hidden = v.isHidden == true
+                    }
+                    guard filter.rules.accepts(f) else { out.insert(SyncPath.key(path)); continue }
+                }
+                files.append(SyncFile(path: path, size: size, modified: v.contentModificationDate))
+            }
         }
-        return SyncTree(files: files, folders: folders)
+        try look(root, "")
+        var tree = SyncTree(files: files, folders: folders)
+        tree.leftOut = out
+        return tree
     }
 }
 

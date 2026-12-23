@@ -169,6 +169,7 @@ struct NotificationSettingsView: View {
     @State private var ntfyToken = Keychain.get("ntfy-token") ?? ""
     /// The webhook address is a secret (whoever has it can post): kept in the keychain.
     @State private var webhook = ""
+    @State private var mailPassword = Keychain.get(Mailer.account) ?? ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -203,8 +204,20 @@ struct NotificationSettingsView: View {
                     .font(Theme.ui(10.5)).foregroundStyle(Theme.warn).padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
             }
             if let why = SecureURL.problem(Notifier.webhookURL(model.settings.notifications)) { problem(why) }
+            SectionLabel(title: "E-mail", note: "your own SMTP server")
+            field("Server", text: $model.settings.notifications.mailServer, prompt: "mail.example.com, or mail.example.com:587")
+            field("User", text: $model.settings.notifications.mailUser, prompt: "often the address itself")
+            HStack {
+                Text("Password").font(Theme.ui(11.5)).foregroundStyle(Theme.t2).frame(width: 70, alignment: .leading)
+                SecureField("kept in the keychain", text: $mailPassword).textFieldStyle(.roundedBorder)
+                    .onChange(of: mailPassword) { _, v in Keychain.set(v, account: Mailer.account) }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 3)
+            field("From", text: $model.settings.notifications.mailFrom, prompt: "replica@example.com")
+            field("To", text: $model.settings.notifications.mailTo, prompt: "you@example.com")
+            if let why = Mailer.problem(model.settings.notifications) { problem(why) }
             SectionLabel(title: "Send when")
-            Toggle("A card or drive is sealed", isOn: $model.settings.notifications.onSealed).toggleStyle(.checkbox).padding(.horizontal, 12)
+            Toggle("A card or drive is sealed, or a sync is done", isOn: $model.settings.notifications.onSealed).toggleStyle(.checkbox).padding(.horizontal, 12)
             Toggle("Something fails or stops", isOn: $model.settings.notifications.onFailure).toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 3)
             HStack {
                 Button("Send a test") {

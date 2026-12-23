@@ -1,34 +1,93 @@
 import Foundation
 
-public struct SyncOptions: Sendable {
+public struct SyncOptions: Sendable, Equatable {
     /// Copy only from this side to the other. Nil: both ways.
     public var only: SyncSide?
-    /// Give the other side's files the names and folders they have on this side. Nil: names are left.
-    public var namesFrom: SyncSide?
+    /// This side is the model: the other one becomes the same, what it has more is removed.
+    public var mirror: SyncSide?
+    /// Arrange the other side's folders as on this side, empty ones too. Nil: each side keeps its own.
+    public var foldersFrom: SyncSide?
+    /// With `foldersFrom`: files recognised on both sides take their names there too.
+    public var sameNames = false
+    /// Both at once.
+    public var namesFrom: SyncSide? {
+        get { sameNames ? foldersFrom : nil }
+        set { foldersFrom = newValue; sameNames = newValue != nil }
+    }
     /// Copy also what only looks like something on the other side.
     public var copySimilar = false
     /// Files at one path with one size are read and compared too.
     public var checkSame = false
+
+    public enum Once: String, Codable, Sendable, CaseIterable { case ask, replace }
+    public enum Both: String, Codable, Sendable, CaseIterable { case ask, newer, a, b }
+    public enum Removed: String, Codable, Sendable, CaseIterable { case ask, remove, copyBack = "copy-back" }
+    /// Changed on one side since the last sync.
+    public var changedOnce = Once.ask
+    /// Changed on both, or two versions at one path with no last sync to tell which changed.
+    public var changedBoth = Both.ask
+    /// On both sides at the last sync, now on one.
+    public var removed = Removed.ask
     public init() {}
+
+    /// What cannot be asked together.
+    public var problem: String? {
+        let model = mirror ?? only
+        if let m = mirror, let o = only, m != o { return "a mirror of \(m.rawValue.uppercased()) cannot copy the other way" }
+        if let model, let f = foldersFrom, f != model {
+            return "\(model.rawValue.uppercased()) is only read in this direction: its folders cannot be arranged as on \(f.rawValue.uppercased())"
+        }
+        return nil
+    }
+    /// The side nothing is written on, if any.
+    var readOnly: SyncSide? { mirror ?? only }
 }
 
-/// What a two-way copy will do, and what it leaves for a person to decide. Nothing in it deletes or
-/// replaces a file.
+/// What a sync will do, and what it leaves for a person to decide. What it replaces or removes goes to
+/// that side's archive.
 public struct SyncPlan: Sendable {
     /// One thing under two names or in two places.
-    public struct Pair: Sendable, Equatable { public var a: SyncFile; public var b: SyncFile; public var why = "" }
+    public struct Pair: Sendable, Equatable { public var a: SyncFile; public var b: SyncFile; public var why = ""
+        public init(a: SyncFile, b: SyncFile, why: String = "") { self.a = a; self.b = b; self.why = why }
+    }
     public struct Copy: Sendable, Equatable {
         public var from: SyncSide
         public var file: SyncFile
         /// Relative path on the other side: in the folder that corresponds there, whatever its name.
         public var to: String
+        public init(from: SyncSide, file: SyncFile, to: String) { self.from = from; self.file = file; self.to = to }
         public var elsewhere: Bool { SyncPath.key(to) != SyncPath.key(file.path) }
     }
     public struct Move: Sendable, Equatable { public var side: SyncSide; public var file: SyncFile; public var to: String }
     /// A file not copied, and what it is held against on the other side.
-    public struct Held: Sendable, Equatable { public var side: SyncSide; public var file: SyncFile; public var like: String; public var why: String }
+    public struct Held: Sendable, Equatable { public var side: SyncSide; public var file: SyncFile; public var like: String; public var why: String
+        public init(side: SyncSide, file: SyncFile, like: String, why: String) { self.side = side; self.file = file; self.like = like; self.why = why }
+    }
+
+    /// `file` takes the place of `target` on the other side.
+    public struct Replace: Sendable, Equatable { public var from: SyncSide; public var file: SyncFile; public var target: SyncFile; public var why = ""
+        public init(from: SyncSide, file: SyncFile, target: SyncFile, why: String = "") { self.from = from; self.file = file; self.target = target; self.why = why }
+    }
+    public struct Remove: Sendable, Equatable { public var side: SyncSide; public var file: SyncFile; public var why = ""
+        public init(side: SyncSide, file: SyncFile, why: String = "") { self.side = side; self.file = file; self.why = why }
+    }
+    /// Still on `side`; the other side had it, at `was`, at the last sync.
+    public struct Gone: Sendable, Equatable { public var side: SyncSide; public var file: SyncFile; public var was: String; public var why: String
+        public init(side: SyncSide, file: SyncFile, was: String, why: String) { self.side = side; self.file = file; self.was = was; self.why = why }
+    }
+    public struct Folder: Sendable, Equatable { public var side: SyncSide; public var path: String }
+
+    public init() {}
 
     public var same = 0
+    public var replaces: [Replace] = []
+    public var removes: [Remove] = []
+    public var gone: [Gone] = []
+    /// Folders to make, and folders to take away if they are empty by then.
+    public var newFolders: [Folder] = []
+    public var oldFolders: [Folder] = []
+    /// Every pair known to be one thing, where it will be once the moves are done.
+    public var matched: [Pair] = []
     public var moves: [Move] = []
     public var copies: [Copy] = []
     /// The same contents under another name or in another folder: not copied.
@@ -40,35 +99,96 @@ public struct SyncPlan: Sendable {
     /// Looks like something on the other side, or could not be compared: not copied.
     public var held: [Held] = []
 
-    public func bytes(from side: SyncSide) -> UInt64 { copies.reduce(0) { $0 + ($1.from == side ? $1.file.size : 0) } }
+    public func bytes(from side: SyncSide) -> UInt64 { 
+        copies.reduce(0) { $0 + ($1.from == side ? $1.file.size : 0) } + replaces.reduce(0) { $0 + ($1.from == side ? $1.file.size : 0) }
+    }
+    public var isIdle: Bool { moves.isEmpty && copies.isEmpty && replaces.isEmpty && removes.isEmpty && newFolders.isEmpty && oldFolders.isEmpty }
+    /// What waits for a person. Two names of one thing are only told.
+    public var toDecide: Int { conflicts.count + held.count + gone.count }
 
-    /// - Parameter digest: the contents of a file, comparable between the sides; nil when unreadable.
-    ///   Called from several threads.
-    public static func make(a: SyncTree, b: SyncTree, options: SyncOptions = SyncOptions(),
+    /// - Parameters:
+    ///   - baseline: what the sides held at the last sync, if known.
+    ///   - whole: like `digest`, but always of the whole file: for one changed without changing size.
+    ///   - digest: the contents of a file, comparable between the sides; nil when unreadable.
+    ///     Both are called from several threads.
+    public static func make(a: SyncTree, b: SyncTree, options given: SyncOptions = SyncOptions(), baseline: SyncBaseline? = nil,
+                            whole: (@Sendable (SyncSide, SyncFile) -> String?)? = nil,
                             digest: @escaping @Sendable (SyncSide, SyncFile) -> String?) -> SyncPlan {
-        let first = SyncPlanner(a, b, options, digest)
+        var options = given
+        if let m = options.mirror { options.foldersFrom = m; options.sameNames = true; options.copySimilar = true }
+        // The second pass asks for the same files again.
+        let known = Remembered(), knownWhole = Remembered()
+        let ask: @Sendable (SyncSide, SyncFile) -> String? = { s, f in known.get(s, f.disk) { digest(s, f) } }
+        let askWhole: @Sendable (SyncSide, SyncFile) -> String? = { s, f in knownWhole.get(s, f.disk) { (whole ?? digest)(s, f) } }
+        let first = SyncPlanner(a, b, options, baseline, ask, askWhole)
         var plan = first.run()
-        guard let reference = options.namesFrom else { return plan }
 
         // Names first, then the copies, worked out on the folders as the renames leave them.
-        let side = reference.other, tree = side == .a ? a : b
-        var taken = Set(tree.files.map { SyncPath.key($0.path) }).union(tree.folders.keys)
-        var moves: [Int: String] = [:], list: [Move] = []
-        for (ia, ib) in first.pairs.sorted(by: { $0.a < $1.a }) {
-            let i = side == .a ? ia : ib
-            let to = tree.spelled((reference == .a ? a.files[ia] : b.files[ib]).path)
-            guard taken.insert(SyncPath.key(to)).inserted else { continue }       // stays listed as renamed
-            moves[i] = to
-            list.append(Move(side: side, file: tree.files[i], to: to))
+        let trees: [SyncSide: SyncTree] = [.a: a, .b: b]
+        var taken: [SyncSide: Set<String>] = [:]
+        for (s, t) in trees { taken[s] = Set(t.files.map { SyncPath.key($0.path) }).union(t.folders.keys) }
+        var moves: [SyncSide: [Int: String]] = [.a: [:], .b: [:]], list: [Move] = []
+        func move(_ side: SyncSide, _ i: Int, to path: String) {
+            let f = trees[side]!.files[i], to = trees[side]!.spelled(path)
+            guard SyncPath.key(to) != SyncPath.key(f.path), !trees[side]!.isLeftOut(to), taken[side]!.insert(SyncPath.key(to)).inserted else { return }
+            moves[side]![i] = to
+            list.append(Move(side: side, file: f, to: to))
         }
-        let moved = tree.moving(moves)
+        if let reference = options.foldersFrom {
+            let side = reference.other
+            for (ia, ib) in first.pairs.sorted(by: { $0.a < $1.a }) {
+                let i = side == .a ? ia : ib, model = trees[reference]!.files[reference == .a ? ia : ib].path
+                move(side, i, to: options.sameNames ? model : SyncPath.join(SyncPath.parent(model), SyncPath.name(trees[side]!.files[i].disk)))
+            }
+        } else {
+            // A file moved on one side since the last sync follows on the other.
+            for f in first.follows where f.side != options.readOnly { move(f.side, f.file, to: f.to) }
+        }
+        guard !list.isEmpty || options.foldersFrom != nil else { return plan }
+        let moved = [SyncSide.a: a.moving(moves[.a]!), .b: b.moving(moves[.b]!)]
         // Read where they are now, not where they will be.
-        let now = Dictionary(moves.map { (moved.files[$0.key].path, tree.files[$0.key]) }, uniquingKeysWith: { x, _ in x })
-        plan = SyncPlanner(side == .a ? moved : a, side == .b ? moved : b, options, { s, f in
-            digest(s, s == side ? now[f.path] ?? f : f)
-        }).run()
-        plan.moves = list
+        var now: [SyncSide: [String: SyncFile]] = [:]
+        for (s, m) in moves { now[s] = Dictionary(m.map { (moved[s]!.files[$0.key].path, trees[s]!.files[$0.key]) }, uniquingKeysWith: { x, _ in x }) }
+        let places = now
+        var after = baseline
+        for m in list { after?.moved(m.side, from: m.file.path, to: m.to) }
+        let second = SyncPlanner(moved[.a]!, moved[.b]!, options, after, { s, f in ask(s, places[s]![f.path] ?? f) }, { s, f in askWhole(s, places[s]![f.path] ?? f) })
+        second.votes = first.votes
+        plan = second.run()
+        plan.moves = list + plan.moves
+        plan.arrangeFolders(options, trees: trees)
         return plan
+    }
+
+    /// The empty folders the model has, and those the other side is left with.
+    private mutating func arrangeFolders(_ options: SyncOptions, trees: [SyncSide: SyncTree]) {
+        guard let model = options.foldersFrom else { return }
+        let side = model.other, there = trees[side]!
+        var has = Set(there.folders.keys)
+        func add(_ path: String) {
+            var p = SyncPath.key(SyncPath.parent(path))
+            while !p.isEmpty, has.insert(p).inserted { p = SyncPath.parent(p) }
+        }
+        for c in copies where c.from == model { add(c.to) }
+        for m in moves where m.side == side { add(m.to) }
+        for (key, path) in trees[model]!.folders.sorted(by: { $0.key > $1.key }) where !has.contains(key) && !there.isLeftOut(path) {
+            newFolders.append(Folder(side: side, path: path))          // the deepest first: it makes those above
+            has.insert(key); add(path)
+        }
+        guard options.mirror != nil else { return }
+        oldFolders = there.folders.filter { trees[model]!.folders[$0.key] == nil && !trees[model]!.isLeftOut($0.value) }
+            .sorted { $0.key > $1.key }.map { Folder(side: side, path: $0.value) }
+    }
+}
+
+private final class Remembered: @unchecked Sendable {
+    private var found: [SyncSide: [String: String?]] = [.a: [:], .b: [:]]
+    private let lock = NSLock()
+    func get(_ s: SyncSide, _ path: String, _ make: () -> String?) -> String? {
+        if let known = lock.withLock({ found[s]![path] }) { return known }
+        let v = make()
+        lock.withLock { found[s]!.updateValue(v, forKey: path) }
+        return v
     }
 }
 
@@ -78,13 +198,19 @@ public struct SyncPlan: Sendable {
 private final class SyncPlanner {
     let trees: [SyncSide: SyncTree]
     let options: SyncOptions
+    let baseline: SyncBaseline?
     let digest: @Sendable (SyncSide, SyncFile) -> String?
+    let whole: @Sendable (SyncSide, SyncFile) -> String?
     var plan = SyncPlan()
     /// Files found on the other side, by index in `files`.
     var pairs: [(a: Int, b: Int)] = []
+    /// Files whose counterpart was moved since the last sync, and where to.
+    var follows: [(side: SyncSide, file: Int, to: String)] = []
+    /// Files whose counterpart at the last sync is not there any more.
+    private var was: [SyncSide: [Int: (path: String, changed: Bool)]] = [.a: [:], .b: [:]]
     private var left: [SyncSide: Set<Int>] = [:]
     /// Folder → folders of the other side that hold the same files → how much says so. By key.
-    private var votes: [SyncSide: [String: [String: Int]]] = [.a: [:], .b: [:]]
+    var votes: [SyncSide: [String: [String: Int]]] = [.a: [:], .b: [:]]
     private var digests: [SyncSide: [Int: String]] = [.a: [:], .b: [:]]
     private var unreadable: [SyncSide: Set<Int>] = [.a: [], .b: []]
     private var places: [SyncSide: [String: Place]] = [.a: [:], .b: [:]]
@@ -99,8 +225,9 @@ private final class SyncPlanner {
 
     private enum Place { case there(String), new(String), held(like: String, why: String) }
 
-    init(_ a: SyncTree, _ b: SyncTree, _ options: SyncOptions, _ digest: @escaping @Sendable (SyncSide, SyncFile) -> String?) {
-        trees = [.a: a, .b: b]; self.options = options; self.digest = digest
+    init(_ a: SyncTree, _ b: SyncTree, _ options: SyncOptions, _ baseline: SyncBaseline?,
+         _ digest: @escaping @Sendable (SyncSide, SyncFile) -> String?, _ whole: @escaping @Sendable (SyncSide, SyncFile) -> String?) {
+        trees = [.a: a, .b: b]; self.options = options; self.baseline = baseline; self.digest = digest; self.whole = whole
         for (s, t) in trees {
             left[s] = Set(t.files.indices)
             pathIndex[s] = Dictionary(t.files.enumerated().map { (SyncPath.key($1.path), $0) }, uniquingKeysWith: { x, _ in x })
@@ -114,12 +241,90 @@ private final class SyncPlanner {
     private func rest(_ s: SyncSide) -> [Int] { left[s]!.sorted { file(s, $0).path < file(s, $1).path } }
     private func settle(_ a: Int, _ b: Int) { left[.a]!.remove(a); left[.b]!.remove(b) }
 
+    private func match(_ a: Int, _ b: Int) { plan.matched.append(.init(a: file(.a, a), b: file(.b, b))); settle(a, b) }
+
     func run() -> SyncPlan {
+        // What the other side has but leaves out is not missing there.
+        for s in [SyncSide.a, .b] where !trees[s.other]!.leftOut.isEmpty {
+            for i in left[s]! where trees[s.other]!.isLeftOut(file(s, i).path) { left[s]!.remove(i) }
+        }
+        matchBaseline()
         matchPaths()
         matchContents()
         for s in [SyncSide.a, .b] { for i in rest(s) where left[s]!.contains(i) { decide(s, i) } }
+        plan.moves.sort { ($0.side.rawValue, $0.to) < ($1.side.rawValue, $1.to) }
         plan.copies.sort { ($0.from.rawValue, $0.to) < ($1.from.rawValue, $1.to) }
         return plan
+    }
+
+    // MARK: Since the last sync
+
+    private func matchBaseline() {
+        guard let baseline else { return }
+        var look: [(i: Int, j: Int, a: Bool, b: Bool)] = []
+        for e in baseline.entries {
+            let i = pathIndex[.a]![SyncPath.key(e.a.path)].flatMap { left[.a]!.contains($0) ? $0 : nil }
+            let j = pathIndex[.b]![SyncPath.key(e.b.path)].flatMap { left[.b]!.contains($0) ? $0 : nil }
+            switch (i, j) {
+            case let (i?, j?):
+                let ca = !e.a.isStill(file(.a, i)), cb = !e.b.isStill(file(.b, j))
+                if ca || cb { look.append((i, j, ca, cb)); left[.a]!.remove(i); left[.b]!.remove(j) }
+                else if e.differs { if options.mirror == nil { plan.same += 1; match(i, j) } }
+                else if options.checkSame { continue }                    // compared again below, like the others
+                else if e.onePlace { plan.same += 1; match(i, j) }
+                else { accept(i, j) }
+            case let (i?, nil):
+                if trees[.b]!.isLeftOut(e.b.path) { left[.a]!.remove(i) }
+                else { was[.a]![i] = (e.b.path, !e.a.isStill(file(.a, i))) }
+            case let (nil, j?):
+                if trees[.a]!.isLeftOut(e.a.path) { left[.b]!.remove(j) }
+                else { was[.b]![j] = (e.a.path, !e.b.isStill(file(.b, j))) }
+            case (nil, nil): break
+            }
+        }
+        // Another date and the same size: read whole, a change may be anywhere in it.
+        let sized = look.indices.filter { file(.a, look[$0].i).size == file(.b, look[$0].j).size }
+        let equal = Results(), next = Counter(), whole = self.whole
+        let files = sized.map { (file(.a, look[$0].i), file(.b, look[$0].j)) }
+        DispatchQueue.concurrentPerform(iterations: min(8, sized.count)) { _ in
+            while let k = next.take(below: files.count) {
+                guard let x = whole(.a, files[k].0), let y = whole(.b, files[k].1) else { continue }
+                equal.set(k, x == y ? "same" : "other")
+            }
+        }
+        var answer: [Int: String] = [:]
+        for (k, n) in sized.enumerated() { answer[n] = equal.get(k) ?? "unread" }
+        for (n, l) in look.enumerated() {
+            switch answer[n] {
+            case "same"?:
+                if SyncPath.key(file(.a, l.i).path) == SyncPath.key(file(.b, l.j).path) { plan.same += 1; match(l.i, l.j) } else { accept(l.i, l.j) }
+            case "unread"?:
+                plan.held.append(.init(side: .a, file: file(.a, l.i), like: file(.b, l.j).path, why: "could not be read to compare it"))
+            default:
+                clash(l.i, l.j, l.a && l.b ? "changed on both sides since the last sync" : "changed on \(l.a ? "A" : "B") since the last sync",
+                      changed: l.a && l.b ? nil : l.a ? .a : .b)
+            }
+        }
+    }
+
+    /// Two contents for one thing. `changed`: the only side it changed on, when known.
+    private func clash(_ i: Int, _ j: Int, _ why: String, changed: SyncSide? = nil, onePlace: Bool = true) {
+        settle(i, j)
+        let a = file(.a, i), b = file(.b, j)
+        var winner = options.mirror
+        if winner == nil, let changed { winner = options.changedOnce == .replace ? changed : nil }
+        else if winner == nil, onePlace {
+            switch options.changedBoth {
+            case .ask: break
+            case .a: winner = .a
+            case .b: winner = .b
+            case .newer:
+                if let x = a.modified, let y = b.modified, abs(x.timeIntervalSince(y)) > 2 { winner = x > y ? .a : .b }
+            }
+        }
+        if let w = winner, w.other != options.readOnly {
+            plan.replaces.append(.init(from: w, file: w == .a ? a : b, target: w == .a ? b : a, why: why))
+        } else { plan.conflicts.append(.init(a: a, b: b, why: why)) }
     }
 
     // MARK: Same path
@@ -128,7 +333,7 @@ private final class SyncPlanner {
         let a = trees[.a]!.files, b = trees[.b]!.files
         let exact = Dictionary(b.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { x, _ in x })
         var found: [(Int, Int)] = []
-        for (i, f) in a.enumerated() { if let j = exact[f.path] { found.append((i, j)); settle(i, j) } }
+        for (i, f) in a.enumerated() where left[.a]!.contains(i) { if let j = exact[f.path], left[.b]!.contains(j) { found.append((i, j)); settle(i, j) } }
         for i in rest(.a) {
             if let j = pathIndex[.b]![SyncPath.key(a[i].path)], left[.b]!.contains(j) { found.append((i, j)); settle(i, j) }
         }
@@ -137,12 +342,12 @@ private final class SyncPlanner {
             read(sized.map { (.a, $0.0) } + sized.map { (.b, $0.1) })
         }
         for (i, j) in found {
-            if a[i].size != b[j].size { plan.conflicts.append(.init(a: a[i], b: b[j], why: "same path, different sizes")) }
+            if a[i].size != b[j].size { clash(i, j, "same path, different sizes") }
             else if options.checkSame, digests[.a]![i] == nil || digests[.b]![j] == nil {
                 plan.held.append(.init(side: .a, file: a[i], like: b[j].path, why: "could not be read to compare it"))
             } else if options.checkSame, digests[.a]![i] != digests[.b]![j] {
-                plan.conflicts.append(.init(a: a[i], b: b[j], why: "same path and size, different contents"))
-            } else { plan.same += 1 }
+                clash(i, j, "same path and size, different contents")
+            } else { plan.same += 1; match(i, j) }
         }
     }
 
@@ -203,12 +408,25 @@ private final class SyncPlanner {
                 s == .a ? accept(i, j) : accept(j, i)
             }
         }
+        // A small file moved since the last sync: its old counterpart waits alone on the other side.
+        for s in [SyncSide.a, .b] {
+            let o = s.other
+            func contents(_ t: SyncSide, _ i: Int) -> String { "\(file(t, i).size)/" + digests[t]![i]! }
+            let waiting = Dictionary(grouping: was[o]!.filter { !$0.value.changed && left[o]!.contains($0.key) && digests[o]![$0.key] != nil }.map(\.key)) { contents(o, $0) }
+            guard !waiting.isEmpty else { continue }
+            let new = Dictionary(grouping: left[s]!.filter { was[s]![$0] == nil && digests[s]![$0] != nil }) { contents(s, $0) }
+            for (c, there) in waiting where there.count == 1 {
+                guard let here = new[c], here.count == 1 else { continue }
+                s == .a ? accept(here[0], there[0]) : accept(there[0], here[0])
+            }
+        }
+        if options.mirror != nil { return }
         // A second copy of a big file the other side has.
         for s in [SyncSide.a, .b] {
             let o = s.other
             let all = Dictionary(digests[o]!.filter { file(o, $0.key).size >= Self.telling }.map { ($1, $0) }, uniquingKeysWith: min)
             for i in rest(s) {
-                guard file(s, i).size >= Self.telling, let d = digests[s]![i], let j = all[d], file(o, j).size == file(s, i).size else { continue }
+                guard was[s]![i] == nil, file(s, i).size >= Self.telling, let d = digests[s]![i], let j = all[d], file(o, j).size == file(s, i).size else { continue }
                 plan.duplicates.append(.init(side: s, file: file(s, i), like: file(o, j).path, why: "the other side has it once"))
                 left[s]!.remove(i)
             }
@@ -218,7 +436,12 @@ private final class SyncPlanner {
     private func accept(_ i: Int, _ j: Int) {
         pairs.append((i, j))
         plan.renamed.append(.init(a: file(.a, i), b: file(.b, j)))
-        settle(i, j)
+        match(i, j)
+        // Together in one place at the last sync, and one of them is still there: the other was moved.
+        for (s, mine, other) in [(SyncSide.a, i, j), (.b, j, i)] {
+            guard let w = was[s]![mine], !w.changed, SyncPath.key(w.path) == SyncPath.key(file(s, mine).path) else { continue }
+            follows.append((s, mine, file(s.other, other).path))
+        }
     }
 
     /// Files left with the same contents, one to one: same folder name and file name, then same file
@@ -271,6 +494,7 @@ private final class SyncPlanner {
     private func findPlace(_ s: SyncSide, _ folder: String, _ key: String) -> Place {
         let o = s.other, there = trees[o]!.folders
         if let same = there[key] { return .there(same) }
+        if options.mirror != nil { return .new(trees[o]!.spelled(folder)) }
         if let v = votes[s]![key], let best = v.max(by: { ($0.value, $1.key) < ($1.value, $0.key) }),
            best.value * 2 > v.values.reduce(0, +), let f = there[best.key] { return .there(f) }
         let name = SyncPath.name(folder)
@@ -301,12 +525,22 @@ private final class SyncPlanner {
         func hold(_ like: String, _ why: String) { plan.held.append(.init(side: s, file: f, like: like, why: why)); left[s]!.remove(i) }
         func conflict(_ j: Int, _ why: String) {
             let g = file(o, j)
-            plan.conflicts.append(s == .a ? .init(a: f, b: g, why: why) : .init(a: g, b: f, why: why))
-            left[s]!.remove(i); left[o]!.remove(j)
+            clash(s == .a ? i : j, s == .a ? j : i, why, onePlace: SyncPath.key(f.path) == SyncPath.key(g.path))
         }
         if unreadable[s]!.contains(i) { return hold("", "could not be read to compare it") }
         if f.size > 0, let j = unreadable[o]!.sorted().first(where: { file(o, $0).size == f.size }) {
             return hold(file(o, j).path, "a file of the same size there could not be read")
+        }
+        if options.mirror == o {
+            plan.removes.append(.init(side: s, file: f, why: "not on \(o.rawValue.uppercased())")); left[s]!.remove(i); return
+        }
+        // It was on both sides. In one direction, what the copy has lost is only copied again.
+        if options.mirror == nil, options.only != s, let w = was[s]![i], options.removed != .copyBack {
+            let there = o.rawValue.uppercased()
+            left[s]!.remove(i)
+            if options.removed == .remove, !w.changed { plan.removes.append(.init(side: s, file: f, why: "removed on \(there) since the last sync")) }
+            else { plan.gone.append(.init(side: s, file: f, was: w.path, why: w.changed ? "removed on \(there), changed here since the last sync" : "removed on \(there) since the last sync")) }
+            return
         }
         let folder: String
         switch place(s, SyncPath.parent(f.path)) {
@@ -325,7 +559,7 @@ private final class SyncPlanner {
                 }
                 return hold(file(o, j).path, "that name is taken there by another file")
             }
-            let others = (inFolder[o]![SyncPath.key(p)] ?? []).filter { left[o]!.contains($0) }
+            let others = options.mirror != nil ? [] : (inFolder[o]![SyncPath.key(p)] ?? []).filter { left[o]!.contains($0) }
             let key = SyncNames.fileKey(name), ext = (name as NSString).pathExtension.lowercased()
             if let j = others.first(where: { SyncNames.fileKey(SyncPath.name(file(o, $0).path)) == key }) {
                 return conflict(j, "same name written differently, different contents")
@@ -340,12 +574,21 @@ private final class SyncPlanner {
             }
         }
         left[s]!.remove(i)
-        if let only = options.only, only != s { return }
         let to = SyncPath.join(folder, name)
+        var source = f
+        // The model has no such file, but its folders say where it belongs.
+        if options.foldersFrom == o, SyncPath.key(to) != SyncPath.key(f.path) {
+            let here = trees[s]!.spelled(to), k = SyncPath.key(to)
+            if pathIndex[s]![k] == nil, trees[s]!.folders[k] == nil, !trees[s]!.isLeftOut(to), planned.insert("move" + k).inserted {
+                plan.moves.append(.init(side: s, file: f, to: here))
+                source.path = here.precomposedStringWithCanonicalMapping; source.disk = here
+            }
+        }
+        if let only = options.only, only != s { return }
         guard trees[o]!.folders[SyncPath.key(to)] == nil, planned.insert(o.rawValue + SyncPath.key(to)).inserted else {
             return hold(to, "that name is taken there")
         }
-        plan.copies.append(.init(from: s, file: f, to: to))
+        plan.copies.append(.init(from: s, file: source, to: to))
     }
 }
 

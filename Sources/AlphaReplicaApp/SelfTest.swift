@@ -1,5 +1,6 @@
 import AppKit
 import ReplicaKit
+import ReplicaSync
 import ReplicaMHL
 import ReplicaEngine
 import ReplicaBatch
@@ -101,6 +102,7 @@ enum SelfTest {
         ok = automation(tmp: tmp, check: check) && ok
         ok = tryAgainFlow(tmp: tmp, check: check) && ok
         ok = batchFlow(tmp: tmp, check: check) && ok
+        ok = syncFlow(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = cockpitLiveFlow(tmp: tmp, check: check) && ok
         ok = hdeFlow(tmp: tmp, check: check) && ok
@@ -380,6 +382,80 @@ enum SelfTest {
     static func wait(_ m: OffloadModel, seconds: TimeInterval, until done: () -> Bool) {
         let deadline = Date().addingTimeInterval(seconds)
         while !done() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    }
+
+    /// SYNC: compare, decide, sync, a removal decided and put back from the archive, a run by itself when
+    /// files change, a time that comes due, and one stopped by a side that is not there.
+    static func syncFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fm = FileManager.default, root = tmp.appendingPathComponent("sync"), a = root.appendingPathComponent("A"), b = root.appendingPathComponent("B")
+        func put(_ side: URL, _ path: String, _ text: String, _ age: TimeInterval = 5000) {
+            let u = side.appendingPathComponent(path)
+            try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(text.utf8).write(to: u)
+            try? fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: u.path)
+        }
+        func text(_ side: URL, _ path: String) -> String? { try? String(contentsOf: side.appendingPathComponent(path), encoding: .utf8) }
+        let film = String(repeating: "the same film, big enough to tell. ", count: 60_000)
+        put(a, "Films/Salt Harbor (1999)/film.mov", film); put(b, "Films/Salt Harbour (1999)/film.mov", film)
+        put(a, "Films/Salt Harbor (1999)/film.srt", "subtitles, only on A")
+        put(b, "Films/Low Tide/tide.mov", "only on B")
+        put(a, "notes.txt", "from A"); put(b, "notes.txt", "from B, longer")
+        let m = OffloadModel(settings: AppSettings(), persist: false, journal: nil)
+        let s = SyncModel(app: m, store: SyncStore(root: root.appendingPathComponent("syncs")))
+        s.add(a: a.path, b: b.path)
+        guard let id = s.task?.id else { return check(false, "a sync is added") }
+        func idle() { wait(m, seconds: 30) { s.state(id).work == nil && s.queue.isEmpty } }
+        ok = check(s.task?.name == "A and B" && s.task?.schedule.enabled == false && s.state(id).there == (true, true), "a sync is added from two folders, and runs only by hand") && ok
+        s.compare(id); idle()
+        guard let sheet = s.state(id).sheet, let q = sheet.groups(.questions, "").first?.lines else { return check(false, "SYNC compares: \(s.state(id).message ?? "")") }
+        ok = check(sheet.toDecide == 1 && sheet.groups(.places, "").count == 1 && sheet.groups(.copies, "").count == 2 && text(b, "Films/Low Tide/tide.mov") != nil && text(a, "Films/Low Tide/tide.mov") == nil,
+                   "SYNC compares and writes nothing: two copies, one film recognised under two folder names, one question") && ok
+        s.choose("Keep A", q, id)
+        ok = check(s.state(id).sheet?.toDecide == 0, "the question is decided on its line") && ok
+        s.apply(id); idle()
+        ok = check(text(b, "notes.txt") == "from A" && text(a, "Films/Low Tide/tide.mov") == "only on B" && text(b, "Films/Salt Harbour (1999)/film.srt") == "subtitles, only on A"
+                   && !fm.fileExists(atPath: b.appendingPathComponent("Films/Salt Harbor (1999)").path) && s.state(id).message?.hasPrefix("Done: 2 copied, 1 replaced") == true,
+                   "synced: the decision is carried out, the new file goes into the folder that corresponds (\(s.state(id).message ?? ""))") && ok
+        s.loadArchive(id); wait(m, seconds: 10) { s.state(id).archive != nil }
+        ok = check(s.state(id).archive?.map(\.path) == ["notes.txt"] && s.state(id).archive?.first?.side == .b, "the file replaced is in B's archive") && ok
+
+        try? fm.removeItem(at: a.appendingPathComponent("Films/Low Tide/tide.mov"))
+        s.compare(id); idle()
+        let gone = s.state(id).sheet?.groups(.questions, "").first?.lines ?? []
+        ok = check(gone.count == 1 && gone.first.flatMap { s.state(id).sheet?.item($0).action } == .goneFromA, "a file removed on one side is a question") && ok
+        s.choose("Remove on B", gone, id)
+        ok = check(s.state(id).sheet?.removals == 1, "the removal is counted, to be confirmed") && ok
+        s.apply(id); idle()
+        s.loadArchive(id); wait(m, seconds: 10) { s.state(id).archive?.count == 2 }
+        let kept = s.state(id).archive?.first { $0.path.hasSuffix("tide.mov") }
+        ok = check(text(b, "Films/Low Tide/tide.mov") == nil && kept?.why == .removed, "decided: it goes to the archive") && ok
+        if let kept { s.restore(kept, id, to: .whereItWas); idle() }
+        ok = check(text(b, "Films/Low Tide/tide.mov") == "only on B", "and comes back from it") && ok
+
+        s.change { $0.schedule = SyncSchedule(); $0.schedule.whenFilesChange = true; $0.schedule.settle = 5; $0.schedule.enabled = true }
+        s.tick(); idle()
+        put(a, "new.txt", "while nobody looks")
+        wait(m, seconds: 30) { s.tick(); return text(b, "new.txt") != nil && s.state(id).work == nil }
+        ok = check(text(b, "new.txt") == "while nobody looks", "files change: it runs by itself once they are still") && ok
+        idle()
+        s.change { $0.schedule.whenFilesChange = false; $0.schedule.times = [.init(every: .minutes, minutes: 60)] }
+        put(a, "later.txt", "at its time")
+        s.tick(); idle()
+        let early = text(b, "later.txt") == nil
+        s.tick(at: Date().addingTimeInterval(3700)); idle()
+        ok = check(early && text(b, "later.txt") == "at its time", "a time that comes due runs it, not before") && ok
+        let away = root.appendingPathComponent("B-away"), runs = s.state(id).runs.count
+        try? fm.moveItem(at: b, to: away)
+        s.tick(at: Date().addingTimeInterval(9000)); idle()
+        ok = check(s.state(id).there.b == false && s.state(id).runs.count == runs && !fm.fileExists(atPath: b.path) && text(a, "later.txt") != nil, "a side that is not there: nothing runs, nothing is taken for removed") && ok
+        try? fm.moveItem(at: away, to: b)
+        s.reload()
+        s.check(id); idle()
+        ok = check(s.state(id).message?.hasPrefix("All the same") == true, "both sides read whole: \(s.state(id).message ?? "")") && ok
+        s.remove(id)
+        ok = check(s.tasks.isEmpty && text(a, "new.txt") != nil && text(b, "new.txt") != nil, "forgotten: the folders are not touched") && ok
+        return ok
     }
 
     /// Batches prepared from the command line: shown and not started, started on request, stopped by a

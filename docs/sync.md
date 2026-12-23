@@ -1,21 +1,49 @@
-# Two-way copy: `replica sync`
+# SYNC: two folders kept the same
 
-Completes two folders from each other: what only one side has goes to the other. Made for two libraries
-that were kept by hand and drifted apart, where the same thing is no longer called the same on both sides.
+What only one side has goes to the other. Made also for two libraries that were kept by hand and drifted
+apart, where the same thing is no longer called the same on both sides. In the app: the SYNC workspace.
+On the command line: `replica sync`. Both use the same engine and the same saved syncs.
 
 ```bash
 replica sync /Volumes/LIBRARY /Volumes/BACKUP --report ~/plan.tsv    # compares, writes nothing on either side
 replica sync /Volumes/LIBRARY /Volumes/BACKUP --apply                # does it
 ```
 
-The first folder is A, the second B. Read the plan before `--apply`.
+The first folder is A, the second B.
 
-## What it never does
+## In the app
 
-- **Delete.** A file you removed from one side on purpose comes back from the other: it cannot tell
-  "removed" from "never copied". Use `--only a-to-b`, or leave the folder out with `--ignore`.
-- **Replace.** Two versions of one file are listed, and neither is copied.
-- **Write without `--apply`.** Comparing only reads.
+- **New sync…**, or drop two folders. **Compare** only reads. The plan lists what would be done, line by line;
+  the button in the middle changes what is done with a line, or with a whole folder. **Sync** carries it out.
+- What only a person can tell is under **To decide** and is left out until decided.
+- **Rules**: direction (two ways, one way, mirror), folder structure, what happens to changes.
+  **Filter**: patterns to leave out, rules on name, folder, extension, size, dates, tag, permissions; filters
+  can be saved under a name. **When**: times, a drive or share that appears, files that change, the app
+  opening. **Safety**: archive, copies, periodic check.
+- Schedules run while AlphaReplica is open, its window closed or not (Settings › General › In the background).
+  The Mac is kept awake during a sync. Waking it for one needs an administrator: When gives the command.
+- Notifications: this Mac, ntfy, webhook, e-mail through your own SMTP server (Settings › Notifications).
+
+## Folder structure
+
+| | |
+|---|---|
+| Leave each side as it is | new files go into the folder that corresponds, whatever its name |
+| Reproduce the folders of A (or B) | the other side is rearranged: same folders, empty ones too. Files are moved there, not copied again |
+| …and the same names | files take the names they have on that side too |
+
+## What is replaced or removed
+
+- A **saved** sync remembers what both sides held. So it can tell a file removed on one side from one that was
+  never copied, and which side a file changed on. The first time, and with two bare folders on the command
+  line, nothing is known: a file on one side only is copied, two versions of one file are a question.
+- Changed on one side: the newer one replaces the other. Changed on both, or removed on one: asked, unless
+  Rules say otherwise. **Mirror** replaces and removes whatever differs from the side it mirrors.
+- Nothing replaced or removed is deleted at once: it moves to `.alphareplica-archive`, hidden at the top of its
+  side, and can be put back (Archive). At the end of a sync, what is beyond 5 versions of a file or 90 days is
+  deleted for good (Safety).
+- By itself, a sync leaves questions out, and does nothing at all if it would remove more than 50 files
+  (When). A side that is not there, or suddenly empty, is refused, not taken for removals.
 
 ## How it recognises what is written differently
 
@@ -43,7 +71,10 @@ whole comparison: what it holds would look missing.
 |---|---|
 | `--apply` | do it |
 | `--only a-to-b` / `b-to-a` | copy one way only |
-| `--names-from a` / `b` | also rename the other side's files as on this side, before copying. Folders left empty by it are removed; a name already taken is left as it is |
+| `--mirror a` / `b` | make the other side the same as this one: replaces and removes there too, through the archive |
+| `--folders-from a` / `b` | arrange the other side's folders as on this side, empty ones too, before copying. A name already taken is left as it is |
+| `--names-from a` / `b` | the same, and the files' names too |
+| `--two-versions ask` / `newer` / `a` / `b` | one path, two contents: which one wins (default: neither) |
 | `--copy-similar` | copy what only looks like something on the other side |
 | `--ignore PATTERN` | leave out a name (`*.db`) or a path from the top (`System_Backups`); repeatable |
 | `--checksum` | read files whole, those at the same path too |
@@ -73,6 +104,11 @@ it all without a review: `replica sync A B --apply --json`.
 | `rename-on-a`, `rename-on-b` | yes | the file on that side takes the other side's path |
 | `named-differently` | no | the same file, under two names or in two folders |
 | `second-copy` | no | the other side has it once |
+| `replace-on-a`, `replace-on-b` | yes | the other side's file takes its place; the old one goes to the archive |
+| `remove-on-a`, `remove-on-b` | yes | to the archive |
+| `folder-on-a`, `folder-on-b` | yes | a folder is made there |
+| `empty-folder-on-a`, `empty-folder-on-b` | yes | a folder is taken away, if empty by then |
+| `gone-from-a`, `gone-from-b` | no | removed there since the last sync: to decide |
 | `two-versions` | no | one name, different contents |
 | `to-check` | no | looks alike, or could not be read (`why`) |
 
@@ -84,8 +120,27 @@ it all without a review: `replica sync A B --apply --json`.
 - A plan stopped half way can be given again: what is at its place with its size counts in `alreadyDone`.
 - With `--json`, stdout is one JSON document, errors included
   (`{"error": …, "problems": [{"item", "message"}]}`). With `--apply` it holds `result`: `renamed`, `copied`,
-  `bytes`, `alreadyDone`, `stopped`, `failures[]` (`side`, `path`, `detail`).
+  `replaced`, `removed`, `purged`, `bytes`, `alreadyDone`, `stopped`, `failures[]` (`side`, `path`, `detail`).
 - `--progress`: a line like `{"bytes":…,"totalBytes":…,"files":…,"totalFiles":…}` on stderr every 2 s.
+
+### Saved syncs
+
+```bash
+replica sync save Library /Volumes/LIBRARY /Volumes/BACKUP --folders-from a --ignore "*.db"
+replica sync run Library --apply --json          # what needs a decision is left out, counted in the plan
+replica sync check Library                       # reads both sides whole; status 1 if not the same
+replica sync archive Library --find .srt         # what was replaced or removed, with its id
+replica sync restore Library <id> --to other     # original (default), other, or a folder
+replica sync list | show Library | forget Library
+```
+
+`show` prints every setting as JSON (rules, filter, schedule, archive, before and after scripts); change it and
+give it back with `replica sync save --task task.json`. An unknown key is refused. They are the syncs of the app,
+in `~/Library/Application Support/AlphaReplica/syncs`; a change made on one side shows on the other. Two runs of one
+sync at once are refused.
+
+The programs set in When › Script get `REPLICA_SYNC` (its name), `REPLICA_SYNC_ID`, `REPLICA_SYNC_A`, `REPLICA_SYNC_B`;
+the one after also `REPLICA_SYNC_COPIED`, `_REPLACED`, `_REMOVED`, `_MOVED`, `_FAILED`, `_TO_DECIDE`.
 
 Exit status: 0 compared or done · 1 a file failed · 2 refused, nothing was done · 4 stopped (Ctrl-C, SIGTERM).
 
@@ -95,3 +150,10 @@ Each file is written under a temporary name, flushed to the medium, read back an
 like the original, and only then given its name, by a rename that refuses to replace. A share that drops its
 session is tried again. A file that changed since the comparison is refused. Stop with Ctrl-C and run the
 command again: what is done is recognised. No MHL is written: `replica copy` is the tool for a sealed copy.
+
+## Limits
+
+- No frozen copy (snapshot) of the source: a file that changes while it is copied fails and is taken next time.
+- A change of tags or permissions alone is not noticed; they are copied with the file. A folder's own tags are not.
+- On a network share, "files change" sees what this Mac changes there; use a time for the rest.
+- No bootable backup of a system, and no agent on another machine: mount its disk or share.

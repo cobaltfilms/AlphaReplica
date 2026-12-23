@@ -130,8 +130,8 @@ final class SyncPlanTests: XCTestCase {
     func testNamesFrom() {
         let a = ["Show/Season 1/e1.mov": "big1", "Show/n.mov": "big3"], b = ["Show (2013)/e1.mov": "big1", "Show (2013)/o.mov": "big2"]
         let p = plan(a, b) { $0.namesFrom = .a }
-        XCTAssertEqual(p.moves.map(\.to), ["Show/Season 1/e1.mov"])
-        XCTAssertEqual(p.moves.map(\.side), [.b])
+        XCTAssertEqual(p.moves.map(\.to), ["Show/Season 1/e1.mov", "Show/Season 1/o.mov"])
+        XCTAssertEqual(p.moves.map(\.side), [.b, .b])
         XCTAssertTrue(p.renamed.isEmpty)
     }
 
@@ -161,6 +161,40 @@ final class SyncPlanTests: XCTestCase {
         for c in p.copies { print("COPY \(c.from.rawValue) \(c.file.size) \(c.file.path)") }
         // Every file has exactly one fate.
         XCTAssertEqual(2 * p.renamed.count + 2 * p.conflicts.count + p.duplicates.count + p.held.count + p.copies.count + 2 * p.same, a.files.count + b.files.count)
+
+        // Carried out on paper, every way of doing it leaves nothing to do a second time.
+        let ways: [(String, @Sendable (inout SyncOptions) -> Void)] = [
+            ("keep", { _ in }), ("folders of A", { $0.foldersFrom = .a }), ("names of A", { $0.namesFrom = .a }), ("folders of B", { $0.foldersFrom = .b }), ("mirror of A", { $0.mirror = .a })]
+        DispatchQueue.concurrentPerform(iterations: ways.count) { n in
+            var o = SyncOptions(); ways[n].1(&o)
+            let name = ways[n].0, began = Date()
+            func plan(_ x: SyncTree, _ y: SyncTree) -> SyncPlan { SyncPlan.make(a: x, b: y, options: o) { _, f in "\(f.size)" } }
+            let p = plan(a, b), (x, y) = Self.done(p, a, b)
+            // A small file twice on one side is a second copy only while its folders are not arranged yet.
+            let next = plan(x, y), (x2, y2) = Self.done(next, x, y), again = plan(x2, y2)
+            print("PAPER \(name): moves=\(p.moves.count) copies=\(p.copies.count) replaces=\(p.replaces.count) removes=\(p.removes.count) folders=+\(p.newFolders.count)-\(p.oldFolders.count) ask=\(p.toDecide);",
+                  "second run \(next.moves.count) moves, \(next.copies.count) copies; \(Int(Date().timeIntervalSince(began))) s")
+            XCTAssertEqual(next.moves.count + next.replaces.count + next.removes.count, 0, name); XCTAssertLessThan(next.copies.count, 10, name)
+            XCTAssertEqual(again.copies.count + again.moves.count + again.replaces.count + again.removes.count, 0, name)
+            if o.mirror != nil { XCTAssertEqual(Set(x.files.map { SyncPath.key($0.path) }), Set(y.files.map { SyncPath.key($0.path) })) }
+        }
+    }
+
+    /// The two trees once `p` is carried out.
+    static func done(_ p: SyncPlan, _ a: SyncTree, _ b: SyncTree) -> (SyncTree, SyncTree) {
+        var files: [SyncSide: [String: SyncFile]] = [:]
+        for (s, t) in [(SyncSide.a, a), (.b, b)] { files[s] = Dictionary(uniqueKeysWithValues: t.files.map { ($0.disk, $0) }) }
+        func put(_ s: SyncSide, _ to: String, _ f: SyncFile) {
+            XCTAssertNil(files[s]![to], "\(to) is taken"); files[s]![to] = SyncFile(path: to, size: f.size, modified: f.modified)
+        }
+        for m in p.moves { XCTAssertNotNil(files[m.side]!.removeValue(forKey: m.file.disk), m.file.disk); put(m.side, m.to, m.file) }
+        for r in p.replaces { XCTAssertNotNil(files[r.from.other]!.removeValue(forKey: r.target.disk)); put(r.from.other, r.target.disk, r.file) }
+        for c in p.copies { XCTAssertNotNil(files[c.from]![c.file.disk], c.file.disk); put(c.from.other, c.to, c.file) }
+        for r in p.removes { XCTAssertNotNil(files[r.side]!.removeValue(forKey: r.file.disk)) }
+        func tree(_ s: SyncSide) -> SyncTree {
+            SyncTree(files: files[s]!.values.sorted { $0.path < $1.path }, folders: p.newFolders.filter { $0.side == s }.map(\.path))
+        }
+        return (tree(.a), tree(.b))
     }
 }
 
@@ -235,9 +269,10 @@ final class SyncRunTests: XCTestCase {
         let run = try SyncRun(a: a, b: b)
         var opt = SyncOptions(); opt.namesFrom = .a
         let o = try run.apply(try run.plan(opt), retryPause: 0)
-        XCTAssertEqual(o.moved, 1); XCTAssertEqual(o.failures.count, 0)
+        XCTAssertEqual(o.moved, 2); XCTAssertEqual(o.failures.count, 0)
         XCTAssertEqual(try contents(b)["Show/Season 1/e1.mov"], before["Show/Season 1/e1.mov"])
-        XCTAssertNotNil(try contents(b)["Show (2013)/new.mov"])    // its folder still holds something: kept
+        XCTAssertNotNil(try contents(b)["Show/Season 1/new.mov"])  // the folder it was in has become that one
+        XCTAssertNil(try contents(b)["Show (2013)"])
         XCTAssertEqual(try contents(a)["Show/Season 1/e1.mov"], before["Show/Season 1/e1.mov"])
     }
 

@@ -3,6 +3,13 @@ import SwiftUI
 import ReplicaKit
 import ReplicaCloud
 import ReplicaUpdate
+import ReplicaSync
+
+struct SyncFilterTemplate: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String
+    var filter: SyncFilter
+}
 
 /// Automatic updates (github.com/cobaltfilms/AlphaReplica, read anonymously).
 struct UpdateSettings: Codable, Equatable {
@@ -106,6 +113,11 @@ struct NotificationSettings: Codable, Equatable {
     var webhookURL = ""
     var onSealed = true
     var onFailure = true
+    /// E-mail: the SMTP server, the account (its password is in the keychain, `Mailer.account`) and the two addresses.
+    var mailServer = ""
+    var mailUser = ""
+    var mailFrom = ""
+    var mailTo = ""
 
     init() {}
 
@@ -120,6 +132,10 @@ struct NotificationSettings: Codable, Equatable {
 
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
+        mailServer = try c.decodeIfPresent(String.self, forKey: .mailServer) ?? ""
+        mailUser = try c.decodeIfPresent(String.self, forKey: .mailUser) ?? ""
+        mailFrom = try c.decodeIfPresent(String.self, forKey: .mailFrom) ?? ""
+        mailTo = try c.decodeIfPresent(String.self, forKey: .mailTo) ?? ""
         ntfyServer = try c.decodeIfPresent(String.self, forKey: .ntfyServer) ?? ""
         ntfyTopic = try c.decodeIfPresent(String.self, forKey: .ntfyTopic) ?? ""
         webhookURL = try c.decodeIfPresent(String.self, forKey: .webhookURL) ?? ""
@@ -192,6 +208,8 @@ struct Preferences: Codable, Equatable {
     /// 2026-12-09); 1: one after the other, as before; more: that many, one per source drive.
     var copiesAtOnce = 0
     var updates = UpdateSettings()
+    /// SYNC: filters kept under a name, to use again in another sync.
+    var syncFilters: [SyncFilterTemplate] = []
 
     init() {}
 
@@ -209,6 +227,7 @@ struct Preferences: Codable, Equatable {
         cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
         copiesAtOnce = min(max((try? c.decodeIfPresent(Int.self, forKey: .copiesAtOnce)) ?? 0, 0), 8)
         updates = (try? c.decodeIfPresent(UpdateSettings.self, forKey: .updates)) ?? UpdateSettings()
+        syncFilters = (try? c.decodeIfPresent([SyncFilterTemplate].self, forKey: .syncFilters)) ?? []
     }
 }
 

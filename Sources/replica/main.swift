@@ -197,7 +197,8 @@ struct Args {
     static let valued: Set<String> = ["--label", "--hash", "--author", "--journal", "--certificate", "--project", "--pad", "--catalog",
                                       "--file", "--confirm", "--device", "--cloud", "--transfers", "--bwlimit", "--rclone-config",
                                       "--tape", "--drive", "--name", "--serial", "--erase", "--simulated", "--drives", "--as", "--timeout", "--library",
-                                      "--only", "--names-from", "--ignore", "--report", "--parallel", "--plan"]
+                                      "--only", "--names-from", "--ignore", "--report", "--parallel", "--plan",
+                                      "--folders-from", "--mirror", "--two-versions", "--task", "--find", "--to", "--remove-limit"]
 
     init(_ argv: ArraySlice<String>) throws {
         var it = argv.makeIterator()
