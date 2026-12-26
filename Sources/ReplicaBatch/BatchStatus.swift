@@ -81,7 +81,7 @@ public struct BatchStatus: Codable, Sendable, Equatable {
         self.id = id; name = batch.name; note = batch.note; created = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
         jobs = batch.jobs.map { j in
             let p = plan.jobs.first { $0.id == j.id }
-            return Job(id: j.id, journalID: UUID(), from: j.from, label: j.label, files: p?.files ?? 0, bytes: p?.bytes ?? 0,
+            return Job(id: j.id, journalID: UUID(), from: j.from, label: j.shownLabel, files: p?.files ?? 0, bytes: p?.bytes ?? 0,
                        destinations: j.destinations.map { Destination(path: $0.path) })
         }
     }

@@ -53,7 +53,7 @@ struct BatchCard: View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Image(systemName: done ? "checkmark.circle.fill" : "circle").font(.system(size: 9)).foregroundStyle(done ? Theme.ok : Theme.t3)
-                Text(j.label).font(Theme.ui(11.5, .medium)).lineLimit(1)
+                Text(j.shownLabel).font(Theme.ui(11.5, .medium)).lineLimit(1)
                 Text("\(j.from) → \(j.destinations.map(\.path).joined(separator: " · "))")
                     .font(Theme.mono(10)).foregroundStyle(Theme.t3).lineLimit(1).truncationMode(.middle)
                     .help("\(j.from)\n→ " + j.destinations.map(\.path).joined(separator: "\n→ "))

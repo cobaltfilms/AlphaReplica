@@ -37,6 +37,7 @@ enum Snapshot {
         let model = demoModel()
         if let pane, let mode = workspace.mode { model.paneTab[mode] = pane }
         if batches { model.batches = demoBatches() }
+        if cockpitCopies { demoCockpitCopies(model.cockpitCopies) }
         let tape = demoTape(model)
         let host = NSHostingView(rootView: RootView(workspace: workspace, tapeTabs: (tapeLeft, pane ?? 0), syncTabs: (syncMiddle, pane ?? 0)).environmentObject(model).environmentObject(tape)
             .environmentObject(demoSync(model))
@@ -415,6 +416,25 @@ enum Snapshot {
 
     /// `--batch` (with --copy): one batch waiting for Start, one that found a drive gone.
     static var batches = false
+    /// `--from-cockpit` (with --copy): invented disks, two of them plugged in.
+    static var cockpitCopies = false
+    static func demoCockpitCopies(_ c: CockpitCopies) {
+        let disks: [CockpitCopy.Disk] = [
+            .init(id: "1", name: "HDD masters", recipient: "Example Films", labels: ["142"], bytes: 812_000_000_000),
+            .init(id: "2", name: "HDD masters 2", recipient: "Regional Fund", labels: ["143"], bytes: 640_000_000_000),
+            .init(id: "3", name: "SSD broadcaster", recipient: "Second Channel", bytes: 655_000_000_000)]
+        let items: [CockpitCopy.Item] = [
+            .init(kind: .folder, path: "F/DCP/OV", folder: "DCP", name: "OV", bytes: 180_000_000_000, disks: ["1", "2", "3"]),
+            .init(kind: .file, path: "F/PRORES/M.mov", folder: "PRORES", name: "M.mov", bytes: 460_000_000_000, disks: ["1", "2", "3"]),
+            .init(kind: .file, path: "F/STEMS/S.zip", folder: "STEMS", name: "S.zip", bytes: 172_000_000_000, disks: ["1"]),
+            .init(kind: .file, path: "F/H264/B.mov", folder: "H264", name: "B.mov", bytes: 15_000_000_000, disks: ["3"])]
+        func volume(_ n: String, _ free: UInt64) -> MountedVolume {
+            MountedVolume(url: URL(fileURLWithPath: "/Volumes/\(n)"), name: n, total: 2_000_000_000_000, available: free, isRemovable: true, isEjectable: true,
+                          isInternal: false, isNetwork: false, format: "exFAT")
+        }
+        c.demo([CockpitCopy(id: "demo", name: "The Example", author: "Alex", source: .init(server: "nas", share: "WORK", root: ""), disks: disks, items: items)],
+               volumes: [volume("PRODUCTION", 1_990_000_000_000), volume("FUND", 1_990_000_000_000)], picks: ["1": "/Volumes/PRODUCTION", "2": "/Volumes/FUND"])
+    }
     static func demoBatches() -> [PreparedBatch] {
         func one(_ json: String, _ sizes: [(Int, UInt64)], warn: String? = nil) -> PreparedBatch? {
             guard let b = try? Batch(manifest: Data(json.utf8)) else { return nil }

@@ -59,6 +59,8 @@ extension OffloadModel {
     func startBatch(_ id: String) {
         guard let b = batches.first(where: { $0.id == id }), b.status.state.canStart else { return }
         let before = b.status.state, left = b.status.remaining
+        let wrongDisk = cockpitCopies.startProblems(batch: id)
+        guard wrongDisk.isEmpty else { update(id) { $0.problems = wrongDisk }; return }
         update(id) { $0.state = .checking; $0.problems = [] }
         Task.detached(priority: .userInitiated) {
             let plan = BatchPlan.make(b.batch, only: left)
@@ -106,9 +108,10 @@ extension OffloadModel {
             let spec = CopyJobSpec(id: journalID, source: j.source, destinations: j.destinations, options: o, include: j.include)
             // A source id of its own: a card also listed in OFFLOAD is never shown as sealed, nor ejected,
             // because a batch copied it (perhaps in part, or elsewhere).
-            let job = TransferJob(sourceID: "batch:\(b.id)/\(j.id)", label: j.label, info: infos[j.id] ?? CardDetector.detect(root: j.source), spec: spec,
+            let job = TransferJob(sourceID: "batch:\(b.id)/\(j.id)", label: j.shownLabel, info: infos[j.id] ?? CardDetector.detect(root: j.source), spec: spec,
                                   destinationIDs: j.to.map { destination(holding: $0)?.id ?? UUID() }, mode: .copy)
             job.preset = settings.copyPreset
+            job.waitsFor = Set((j.after ?? []).compactMap { id in b.status.jobs.first { $0.id == id }?.journalID })
             job.append("Batch “\(b.status.name.isEmpty ? b.id : b.status.name)”, \(j.id): \(j.from) → \(j.destinations.map(\.path).joined(separator: ", "))")
             if let n = j.include?.count { job.append("Only \(n) file\(n == 1 ? "" : "s") or folder\(n == 1 ? "" : "s") of the source, as the batch says") }
             jobs.insert(job, at: 0)

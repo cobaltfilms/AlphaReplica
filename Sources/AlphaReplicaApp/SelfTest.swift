@@ -16,6 +16,17 @@ import SQLite3
 /// card in a temporary folder, without touching the user's settings.
 @MainActor
 enum SelfTest {
+    /// `--selftest-cockpit-copies`: that part alone, in a few seconds.
+    static func runCockpitCopies() -> Int32 {
+        _ = NSApplication.shared
+        Notifier.offline = true
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("alphareplica-selftest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let ok = cockpitCopyFlow(tmp: tmp) { good, what in print("\(good ? "✓" : "✗") \(what)"); return good }
+        print(ok ? "selftest passed" : "selftest FAILED")
+        return ok ? 0 : 1
+    }
+
     static func run() -> Int32 {
         _ = NSApplication.shared
         Notifier.offline = true   // nothing leaves this Mac, and the keychain is not touched
@@ -102,6 +113,7 @@ enum SelfTest {
         ok = automation(tmp: tmp, check: check) && ok
         ok = tryAgainFlow(tmp: tmp, check: check) && ok
         ok = batchFlow(tmp: tmp, check: check) && ok
+        ok = cockpitCopyFlow(tmp: tmp, check: check) && ok
         ok = syncFlow(tmp: tmp, check: check) && ok
         ok = tapeFlow(tmp: tmp, check: check) && ok
         ok = cockpitLiveFlow(tmp: tmp, check: check) && ok
@@ -603,6 +615,151 @@ enum SelfTest {
         wait(again, seconds: 5) { again.batches.isEmpty }
         ok = check((try? store.status(gone).state) == .removed, "removed on request, and said") && ok
         again.batchTimer?.invalidate(); again.batchPresence = nil; again.batchStore = nil
+        return ok
+    }
+
+    /// Cockpit's side of docs/bridge.md § 13, as its own tests describe it.
+    private actor CopiesCockpit: CockpitCopyService {
+        let copy: CockpitCopy
+        var states: [String: String] = [:], claims: [String: String] = [:], messages: [String: String] = [:]
+        var stop: Set<String> = [], down = false, seqs: [Int] = [], results = 0
+        init(_ c: CockpitCopy) { copy = c }
+        func set(stop: Set<String> = [], down: Bool = false) { self.stop = stop; self.down = down }
+        func give(back id: String) { states[id] = nil; claims[id] = nil }
+        private func reach() throws { if down { throw URLError(.cannotConnectToHost) } }
+        func copies() throws -> [CockpitCopy] {
+            try reach()
+            var c = copy
+            c.disks.removeAll { states[$0.id] != nil }
+            return c.disks.isEmpty ? [] : [c]
+        }
+        func claim(_ id: String, _ c: CockpitClaim) throws {
+            try reach()
+            for d in c.disks where states[d.id] != nil && claims[d.id] != c.claim { throw CockpitBridge.Refusal(code: 409, message: #"{"error":"Already taken."}"#) }
+            for d in c.disks { states[d.id] = "taken"; claims[d.id] = c.claim }
+        }
+        func progress(_ id: String, _ p: CockpitProgress) throws -> [String] { try reach(); seqs.append(p.seq); return p.disks.map(\.id).filter(stop.contains) }
+        func result(_ id: String, _ r: CockpitResult) throws {
+            try reach(); results += 1
+            for d in r.disks {
+                guard claims[d.id] == r.claim else { throw CockpitBridge.Refusal(code: 404, message: #"{"error":"Unknown."}"#) }
+                states[d.id] = d.state.rawValue; messages[d.id] = d.message
+            }
+        }
+    }
+
+    /// Disks handed over by Cockpit: what is shared read once, one disk now and another later, Cockpit
+    /// away when a disk ends, a disk stopped from Cockpit, a copy that fails and is taken out.
+    static func cockpitCopyFlow(tmp: URL, check: (Bool, String) -> Bool) -> Bool {
+        var ok = true
+        let fm = FileManager.default
+        let base = tmp.appendingPathComponent("COCKPIT-COPIES"), nas = base.appendingPathComponent("NAS")
+        for (p, n) in [("H264/common.mov", 400_000), ("H264/fund.mov", 90_000), ("DCP/OV/v.mxf", 600_000)] {
+            let u = nas.appendingPathComponent("FILM/MASTERS/" + p)
+            try? fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? Data(repeating: 7, count: n).write(to: u)
+        }
+        let volumes = ["P", "F", "T"].map { n -> MountedVolume in
+            let u = base.appendingPathComponent(n)
+            try? fm.createDirectory(at: u, withIntermediateDirectories: true)
+            return MountedVolume(url: u, name: n, total: 1 << 40, available: 1 << 40, isRemovable: true, isEjectable: true, isInternal: false, isNetwork: false, format: "")
+        }
+        func item(_ k: CockpitCopy.Item.Kind, _ folder: String, _ name: String, _ bytes: UInt64, _ on: [String]) -> CockpitCopy.Item {
+            .init(kind: k, path: "FILM/MASTERS/\(folder)/\(name)", folder: folder, name: name, bytes: bytes, disks: on)
+        }
+        let copy = CockpitCopy(id: "c1", name: "Film", source: .init(server: "nas", share: "WORK", root: ""),
+                               disks: [.init(id: "p", name: "Producer"), .init(id: "f", name: "Fund"), .init(id: "t", name: "Channel")],
+                               items: [item(.file, "H264", "common.mov", 400_000, ["p", "f", "t"]), item(.folder, "DCP", "OV", 600_000, ["p", "f"]),
+                                       item(.file, "H264", "fund.mov", 90_000, ["f"])])
+        let cockpit = CopiesCockpit(copy)
+        func ask<T: Sendable>(_ m: OffloadModel, _ what: @escaping @Sendable () async -> T) -> T? {
+            var out: T?
+            Task { @MainActor in out = await what() }
+            wait(m, seconds: 5) { out != nil }
+            return out
+        }
+        let journal = try? Journal(url: base.appendingPathComponent("journal.sqlite"))
+        let settings = base.appendingPathComponent("settings"), store = BatchStore(root: base.appendingPathComponent("lib"))
+        func model() -> OffloadModel {
+            let m = OffloadModel(settings: AppSettings(), persist: false, settingsFolder: settings, journal: journal)
+            m.reportsFolder = base.appendingPathComponent("Reports")
+            m.cockpitCopies.service = cockpit; m.cockpitCopies.volumes = volumes; m.cockpitCopies.findSource = { _ in nas }
+            m.startBatches(store)
+            return m
+        }
+        let m = model(), c = m.cockpitCopies
+        func until(_ s: TimeInterval, _ done: @escaping () -> Bool) { let end = Date().addingTimeInterval(s); while !done() && Date() < end { c.tick(); wait(m, seconds: 0.2, until: done) } }
+        c.refresh(); wait(m, seconds: 5) { !c.waiting.isEmpty }
+        ok = check(c.waiting.first?.disks.count == 3 && m.jobs.isEmpty, "Cockpit's disks are listed, nothing is copied") && ok
+
+        // Two of the three, Cockpit away at the end.
+        c.pick(volumes[0].url.path, for: "p", of: "c1"); c.pick(volumes[1].url.path, for: "f", of: "c1")
+        c.begin(c.waiting[0]); wait(m, seconds: 10) { !m.batches.isEmpty }
+        _ = ask(m) { await cockpit.set(down: true); return true }
+        wait(m, seconds: 30) { m.batches.isEmpty && !m.jobs.isEmpty }
+        until(1.5) { false }
+        ok = check(m.jobs.count == 2 && m.jobs.allSatisfy { $0.state == .sealed } && m.jobs.last?.spec.destinations.count == 2,
+                   "what two disks share is read once, then the rest: sealed (\(m.jobs.map(\.state.rawValue)))") && ok
+        ok = check(fm.fileExists(atPath: volumes[1].url.path + "/H264/fund.mov") && !fm.fileExists(atPath: volumes[0].url.path + "/H264/fund.mov")
+                   && fm.fileExists(atPath: volumes[0].url.path + "/DCP/OV/v.mxf"), "each disk has its own files, at its top") && ok
+        ok = check(c.record.first?.untold.count == 2 && c.waiting.first?.disks.map(\.id) == ["t"], "Cockpit away: the end of each disk is kept") && ok
+        m.batchTimer?.invalidate(); m.batchPresence = nil; m.batchStore = nil
+
+        // The app quits, comes back, and Cockpit is there again.
+        let n = model(), d = n.cockpitCopies
+        func untilN(_ s: TimeInterval, _ done: @escaping () -> Bool) { let end = Date().addingTimeInterval(s); while !done() && Date() < end { d.tick(); wait(n, seconds: 0.2, until: done) } }
+        _ = ask(n) { await cockpit.set(); return true }
+        untilN(15) { d.record.isEmpty }
+        let told = ask(n) { await cockpit.states } ?? [:]
+        ok = check(told["p"] == "sealed" && told["f"] == "sealed" && told["t"] == nil && d.record.isEmpty, "said after a restart, once Cockpit answers (\(told))") && ok
+
+        // The third later, stopped from Cockpit before it is over; then handed over again.
+        d.refresh(); wait(n, seconds: 5) { !d.waiting.isEmpty }
+        let wrong = nas.appendingPathComponent("FILM/MASTERS/H264/common.mov"), whole = try? Data(contentsOf: wrong)
+        try? Data("changed".utf8).write(to: wrong)
+        d.pick(volumes[2].url.path, for: "t", of: "c1"); d.begin(d.waiting[0]); wait(n, seconds: 10) { d.refusals["c1"] != nil }
+        let before = ask(n) { await cockpit.states["t"] ?? "free" }
+        ok = check(d.refusals["c1"]?.first?.contains("prepare it again") == true && before == "free" && n.batches.isEmpty, "a master changed since: said, the disk is not taken") && ok
+        try? whole?.write(to: wrong)
+
+        let blocked = volumes[2].url.appendingPathComponent("H264/common.mov")
+        try? fm.createDirectory(at: blocked.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("another".utf8).write(to: blocked)
+        d.begin(d.waiting[0]); wait(n, seconds: 10) { d.warnings["c1"] != nil }
+        ok = check(d.warnings["c1"]?.first?.contains("never replaces") == true && n.batches.isEmpty, "another file in the way: read first, started only if asked again") && ok
+        d.begin(d.waiting[0], anyway: true)
+        untilN(20) { d.record.first?.disks.first?.told == .failed }
+        let failed = ask(n) { await (cockpit.states["t"] ?? "", cockpit.messages["t"] ?? "") }
+        ok = check(failed?.0 == "failed" && failed?.1.contains("common.mov") == true && (try? Data(contentsOf: blocked)) == Data("another".utf8),
+                   "started all the same: not sealed, Cockpit is told which file (\(failed?.1 ?? ""))") && ok
+        try? fm.removeItem(at: blocked)
+        if let id = n.batches.first?.id { n.startBatch(id) }
+        untilN(20) { d.record.isEmpty }
+        ok = check(ask(n) { await cockpit.states["t"] ?? "" } == "sealed", "gone on with once it is out of the way: sealed after all") && ok
+
+        // Two disks again, one of them stopped from Cockpit: the other one waits for the operator.
+        _ = ask(n) { await cockpit.give(back: "p"); await cockpit.give(back: "t"); return true }
+        for v in volumes { try? fm.removeItem(at: v.url); try? fm.createDirectory(at: v.url, withIntermediateDirectories: true) }
+        d.refresh(); wait(n, seconds: 5) { d.waiting.first?.disks.count == 2 }
+        n.settings.copiesAtOnce = 1
+        d.pick(volumes[0].url.path, for: "p", of: "c1"); d.pick(volumes[2].url.path, for: "t", of: "c1")
+        d.begin(d.waiting[0]); wait(n, seconds: 10) { n.batches.first?.status.state.isActive == true }
+        if let id = n.batches.first?.id { n.stopBatch(id) }
+        wait(n, seconds: 10) { n.batches.first?.status.state.isActive == false }
+        if n.batches.first?.status.state.canStart == true {
+            _ = ask(n) { await cockpit.set(stop: ["t"]); return true }
+            untilN(15) { d.record.first?.disks.last?.told == .stopped }
+            _ = ask(n) { await cockpit.set(); return true }
+            ok = check(n.batches.count == 1 && n.batches.first?.status.state == .prepared && n.batches.first?.batch.jobs.allSatisfy { $0.to == [volumes[0].url.path] } == true,
+                       "stopped from Cockpit: that disk only, the other waits for Start") && ok
+            wait(n, seconds: 10) { !n.jobs.contains(where: \.isActive) }
+            if let id = n.batches.first?.id { n.startBatch(id) }
+        } else { print("- the copy was over before it could be stopped: stopping from Cockpit was not tried") }
+        untilN(20) { d.record.isEmpty }
+        ok = check(ask(n) { await cockpit.states["p"] ?? "" } == "sealed", "and is sealed") && ok
+        let seqs = ask(n) { await cockpit.seqs } ?? []
+        ok = check(!fm.fileExists(atPath: settings.appendingPathComponent("cockpit-copies.json").path + ".tmp") && seqs.allSatisfy { $0 > 0 }, "progress is numbered") && ok
+        n.batchTimer?.invalidate(); n.batchPresence = nil; n.batchStore = nil
         return ok
     }
 

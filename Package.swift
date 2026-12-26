@@ -46,7 +46,7 @@ let package = Package(
                 linkerSettings: [.linkedLibrary("sqlite3")]),
         // Cockpit, Cobalt's planner (docs/bridge.md): compositions, reports, its catalogue. Optional;
         // the app shows none of it until a Cockpit address is set (Settings › Tape).
-        .target(name: "ReplicaCockpit", dependencies: ["ReplicaTape", "ReplicaHash"]),
+        .target(name: "ReplicaCockpit", dependencies: ["ReplicaTape", "ReplicaHash", "ReplicaBatch"]),
         .target(name: "ReplicaMedia"),
         .target(name: "ReplicaCloud", dependencies: ["ReplicaHash", "ReplicaMHL", "ReplicaEngine"]),
         // The suite's updater (AlphaShared's, reviewed 2026-12-01), until AlphaShared is public.
@@ -67,7 +67,8 @@ let package = Package(
         .testTarget(name: "ReplicaMediaTests", dependencies: ["ReplicaMedia", "ReplicaReports", "ReplicaEngine", "ReplicaKit"]),
         .testTarget(name: "ReplicaTapeTests", dependencies: ["ReplicaTape", "ReplicaCockpit", "ReplicaEngine", "ReplicaMHL", "ReplicaHash"],
                     resources: [.copy("Fixtures")]),
-        .testTarget(name: "ReplicaBatchTests", dependencies: ["ReplicaBatch", "ReplicaEngine", "ReplicaHash"]),
+        .testTarget(name: "ReplicaBatchTests", dependencies: ["ReplicaBatch", "ReplicaEngine", "ReplicaHash", "ReplicaMHL"]),
+        .testTarget(name: "ReplicaCockpitTests", dependencies: ["ReplicaCockpit", "ReplicaBatch", "ReplicaEngine"]),
         .testTarget(name: "ReplicaSyncTests", dependencies: ["ReplicaSync", "ReplicaEngine"]),
         .testTarget(name: "ReplicaKitTests", dependencies: ["ReplicaKit"]),
         .testTarget(name: "ReplicaReportsTests", dependencies: ["ReplicaReports", "ReplicaEngine", "ReplicaKit", "ReplicaMHL", "ReplicaMedia"]),

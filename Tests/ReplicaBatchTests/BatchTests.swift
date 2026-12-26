@@ -2,6 +2,7 @@ import XCTest
 @testable import ReplicaBatch
 import ReplicaEngine
 import ReplicaHash
+import ReplicaMHL
 
 final class BatchTests: XCTestCase {
     var tmp: URL!
@@ -61,6 +62,33 @@ final class BatchTests: XCTestCase {
     }
 
     // MARK: Plan
+
+    func testSelectionFindsPathsAndTheirFolders() {
+        let s = PathSelection(["H264/a.mov", "/DCP/OV/", "top.txt"])
+        for p in ["H264/a.mov", "DCP/OV", "DCP/OV/x/y.mxf", "top.txt"] { XCTAssertTrue(s.contains(p), p) }
+        for p in ["H264", "H264/a.mov2", "H264/b.mov", "DCP", "DCP/OV2/x", "top"] { XCTAssertFalse(s.contains(p), p) }
+        XCTAssertTrue(s.leads(through: "H264") && s.leads(through: "DCP") && !s.leads(through: "DCP/OV") && !s.leads(through: "PRORES"))
+        XCTAssertEqual(s.missing(from: ["DCP/OV/x/y.mxf", "H264/b.mov"]), ["H264/a.mov", "top.txt"])
+    }
+
+    /// Two jobs in one folder are refused, unless one waits for the other.
+    func testJobsMayFillOneFolderInTurn() throws {
+        var a = BatchJob(id: "a", from: path("CARD"), label: "", include: ["index.xml"], to: [path("RAID")])
+        a.title = "Common"
+        var b = BatchJob(id: "b", from: path("CARD"), label: "Clip", include: ["Clip/a.mxf"], to: [path("RAID")])
+        XCTAssertEqual(a.destinations.map { $0.standardizedFileURL.path }, [URL(fileURLWithPath: path("RAID")).standardizedFileURL.path])
+        var batch = Batch(); batch.jobs = [a, b]
+        XCTAssertEqual(BatchPlan.make(batch).problems.map(\.job), ["b"])
+        b.after = ["a"]; batch.jobs = [a, b]
+        let p = BatchPlan.make(batch)
+        XCTAssertTrue(p.ok, "\(p.problems)")
+        XCTAssertEqual(p.jobs.map(\.label), ["Common", "Clip"])
+        XCTAssertEqual(p.jobs.map(\.files), [1, 1])
+        // A batch kept by an earlier version has neither key.
+        let old = try BatchJSON.text(BatchJob(id: "x", from: "/c", label: "x", to: ["/d"]))
+        XCTAssertFalse(old.contains("after"))
+        XCTAssertNil(try JSONDecoder().decode(BatchJob.self, from: Data(old.utf8)).after)
+    }
 
     func testPlanCountsWhatTheEngineTakesAndWritesNothing() throws {
         let p = BatchPlan.make(try batch(["jobs": [["id": "a", "from": path("CARD"), "to": [path("RAID/NEW/DAY01")], "ignore": "*.tmp"]]]))

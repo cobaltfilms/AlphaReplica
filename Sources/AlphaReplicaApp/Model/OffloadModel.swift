@@ -61,6 +61,8 @@ final class TransferJob: ObservableObject, Identifiable {
     var preset = Preset()
     /// ARRIRAW offloaded as HDE (`HDEOffloadEngine`): the destinations get the HDE only.
     var hdeOffload = false
+    /// Copies (journal ids) this one starts after, because it fills a folder they fill too.
+    var waitsFor: Set<UUID> = []
     @Published var state: State = .queued
     @Published var phase: CopyPhase = .scanning
     @Published var progress: CopyProgress?
@@ -216,6 +218,8 @@ final class OffloadModel: ObservableObject {
     var batchPresence: BatchStore.Presence?
     var knownBatches: Set<String> = []
     var batchTimer: Timer?
+    /// COPY › From Cockpit (CockpitCopies.swift).
+    private(set) lazy var cockpitCopies = CockpitCopies(model: self, folder: settingsFolder)
     private var watchers: [UUID: FolderWatcher] = [:]
     private var settle: [UUID: SettleTracker] = [:]
     private var settleTimer: Timer?
@@ -252,6 +256,7 @@ final class OffloadModel: ObservableObject {
         unreadableMonitor.start()
         rebuildFolderWatchers()
         if persist && batchStore == nil { startBatches(BatchStore(root: BatchStore.defaultRoot)) }
+        if persist { cockpitCopies.start() }
         reconnectTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.reconnectShares() }
         }
@@ -834,7 +839,9 @@ final class OffloadModel: ObservableObject {
     /// source drive, one at a time on a drive that is slower with two writers. 1: one after the other.
     private func runNext() {
         guard !measuring else { return }
-        let queued = Array(jobs.reversed().filter { $0.state == .queued })      // oldest first
+        let queued = Array(jobs.reversed().filter { j in                         // oldest first
+            j.state == .queued && (j.waitsFor.isEmpty || !jobs.contains { $0.isActive && j.waitsFor.contains($0.spec.id) })
+        })
         guard !queued.isEmpty else { return }
         let running = jobs.filter { $0.state == .running && !$0.spec.destinations.isEmpty }
         // Shares AlphaReplica mounted: make sure they are there before measuring or writing.
@@ -1066,6 +1073,7 @@ final class OffloadModel: ObservableObject {
         again.cloud = job.cloud
         again.project = job.project
         again.preset = job.preset
+        again.waitsFor = job.waitsFor
         again.dayFolders = job.dayFolders
         again.cardIdentity = job.cardIdentity
         again.hdeOffload = job.hdeOffload

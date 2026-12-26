@@ -207,6 +207,8 @@ struct Preferences: Codable, Equatable {
     /// destinations is measured before a batch and as many run as the destinations take (Paul,
     /// 2026-12-09); 1: one after the other, as before; more: that many, one per source drive.
     var copiesAtOnce = 0
+    /// COPY › From Cockpit: the address (its token is in the keychain). Not TAPE's: that one is the archive Mac's.
+    var cockpitCopiesURL = ""
     var updates = UpdateSettings()
     /// SYNC: filters kept under a name, to use again in another sync.
     var syncFilters: [SyncFilterTemplate] = []
@@ -226,6 +228,7 @@ struct Preferences: Codable, Equatable {
         tape = (try? c.decodeIfPresent(TapeSettings.self, forKey: .tape)) ?? TapeSettings()
         cloudUploadsAtOnce = (try? c.decodeIfPresent(Int.self, forKey: .cloudUploadsAtOnce)) ?? 2
         copiesAtOnce = min(max((try? c.decodeIfPresent(Int.self, forKey: .copiesAtOnce)) ?? 0, 0), 8)
+        cockpitCopiesURL = (try? c.decodeIfPresent(String.self, forKey: .cockpitCopiesURL)) ?? ""
         updates = (try? c.decodeIfPresent(UpdateSettings.self, forKey: .updates)) ?? UpdateSettings()
         syncFilters = (try? c.decodeIfPresent([SyncFilterTemplate].self, forKey: .syncFilters)) ?? []
     }

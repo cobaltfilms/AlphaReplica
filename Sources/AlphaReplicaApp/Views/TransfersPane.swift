@@ -5,6 +5,7 @@ import ReplicaCloud
 struct TransfersPane: View {
     @EnvironmentObject var model: OffloadModel
     let mode: SourceMode
+    @ObservedObject var cockpit: CockpitCopies
     @State private var tab = 0
     @State private var bottomTab = 0
 
@@ -16,11 +17,13 @@ struct TransfersPane: View {
             PaneHeader(tabs: ["Transfers"], selected: $tab, note: "\(running) running · \(finished) finished")
             ThroughputStrip(mode: mode)
             let batches = mode == .copy ? model.batches : []
-            if mine.isEmpty && batches.isEmpty {
+            let fromCockpit = mode == .copy && (!cockpit.waiting.isEmpty || cockpit.problem != nil)
+            if mine.isEmpty && batches.isEmpty && !fromCockpit {
                 EmptyTransfers(mode: mode)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
+                        if fromCockpit { CockpitCopiesSection(copies: cockpit) }
                         ForEach(batches) { BatchCard(prepared: $0) }
                         ForEach(mine) { JobRow(job: $0) }
                     }

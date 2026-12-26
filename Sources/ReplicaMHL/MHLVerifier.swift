@@ -52,6 +52,38 @@ public enum MHLVerifier {
     }
 }
 
+/// Some files and folders of a source, by relative path: what a copy takes when it does not take
+/// everything. A lookup costs the depth of the path, not the length of the list, which may name
+/// every frame of a sequence.
+public struct PathSelection: Sendable {
+    /// As given, without the slashes around them.
+    public let wanted: [String]
+    private let paths: Set<String>
+    /// The folders on the way to them.
+    private let above: Set<String>
+
+    public init(_ include: [String]) {
+        wanted = include.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
+        paths = Set(wanted)
+        above = wanted.reduce(into: []) { $0.formUnion(Self.parents($1)) }
+    }
+    private static func parents(_ p: String) -> [String] {
+        var out: [String] = [], i = p.endIndex
+        while let slash = p[..<i].lastIndex(of: "/") { out.append(String(p[..<slash])); i = slash }
+        return out
+    }
+    /// `p` is one of them, or inside one of them.
+    public func contains(_ p: String) -> Bool { paths.contains(p) || Self.parents(p).contains(where: paths.contains) }
+    /// One of them is inside the folder `p`.
+    public func leads(through p: String) -> Bool { above.contains(p) }
+    /// Those that none of these files is, or is inside of.
+    public func missing(from files: some Sequence<String>) -> [String] {
+        var found = Set<String>()
+        for f in files { for p in [f] + Self.parents(f) where paths.contains(p) { found.insert(p) } }
+        return wanted.filter { !found.contains($0) }
+    }
+}
+
 public enum FileScan {
     /// Regular files under `root`, relative "/"-separated paths, sorted. Symlinks are not followed.
     public static func relativeFiles(root: URL, ignore: MHLIgnore) throws -> [String] {
@@ -61,8 +93,9 @@ public enum FileScan {
     }
 
     /// Depth-first walk calling `visit(relativePath, isDirectory, resourceValues)` for every
-    /// non-ignored entry. Ignored directories are not descended into.
-    public static func walk(root: URL, ignore: MHLIgnore,
+    /// non-ignored entry. Ignored directories are not descended into. With `only`, the rest of the
+    /// source is neither visited nor listed (on a share, listing folders is what takes the time).
+    public static func walk(root: URL, ignore: MHLIgnore, only: PathSelection? = nil,
                             visit: (String, Bool, URLResourceValues) throws -> Void) throws {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
                                       .contentModificationDateKey, .creationDateKey, .totalFileAllocatedSizeKey]
@@ -75,6 +108,7 @@ public enum FileScan {
                 if v.isSymbolicLink == true { continue }
                 let isDir = v.isDirectory == true
                 if ignore.isIgnored(relativePath: r, isDirectory: isDir) { continue }
+                if let only, !only.contains(r), !(isDir && only.leads(through: r)) { continue }
                 if isDir {
                     try visit(r, true, v)
                     try recurse(url, r)

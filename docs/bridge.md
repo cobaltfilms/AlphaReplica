@@ -1156,8 +1156,82 @@ planner and AlphaReplica need not be updated the same day.
 - The version 1 routes and AlphaReplica's version 1 code go away one release after every
   AlphaReplica at a site runs 0.3.
 
+## 13. Copies to disks, on the workstations
+
+The same films often leave on several disks: one for the producer, one for a co-producer, one for a
+fund. Most files are common, a few are not. The planner prepares those disks; AlphaReplica, on the Mac
+where they are plugged in, reads each file once and writes it on every disk that takes it (COPY ›
+From Cockpit).
+
+This contract is apart from the tape one (§ 2 to § 12): several Macs speak it, not one, and its
+**token is another one**, which opens these routes only. A workstation never sees the tape jobs.
+Settings › General › *Copies from Cockpit*: address (`https://`) and token (keychain). Nothing of it
+shows until an address is set.
+
+All routes take `Authorization: Bearer <token>`. Without a valid one the planner answers a bare 404. A refusal about the copy itself carries `{"error": "…"}`: that is how AlphaReplica tells "no such copy" from "wrong token".
+
+### `GET /api/replica/copies`
+
+The copies with at least one disk nobody has taken; only those disks are listed, and only what they take.
+
+```json
+{ "copies": [ {
+  "id": "…", "name": "Projet Exemple", "author": "Alex", "created": "2026-12-26T10:00:00Z",
+  "source": { "server": "nas", "share": "WORK", "root": "PROJECTS" },
+  "disks": [ { "id": "d1", "name": "HDD masters", "recipient": "Example Films", "labels": ["142"],
+               "volumeUUID": "0B6F4C1E-…", "bytes": 640000000000 } ],
+  "items": [
+    { "kind": "file", "path": "FILM/MASTERS/H264/a.mov", "folder": "H264", "name": "a.mov", "bytes": 100, "disks": ["d1"] },
+    { "kind": "folder", "path": "FILM/MASTERS/DCP/OV", "folder": "DCP", "name": "OV", "bytes": 100, "disks": ["d1"] },
+    { "kind": "sequence", "path": "FILM/MASTERS/DCDM", "folder": "DCDM", "name": "FILM_20261226", "prefix": "FILM_20261226", "count": 24, "bytes": 500, "disks": ["d1"] }
+  ] } ] }
+```
+
+- `path` starts from `source.root`. For a sequence it is the folder of its files: those named
+  `prefix`, then `.` or `_`, a number or channel, and `.tif .tiff .dpx .exr .wav .aif .aiff`.
+- `folder` is where the item goes on the disk (empty: at its top).
+- `recipient`, `labels`, `volumeUUID`, `author` may be missing.
+
+### `POST /api/replica/copies/<id>/claim`
+
+`{ "claim": "…", "agent": {"name": "Mac 1"}, "disks": [{"id": "d1", "volume": "PRODUCTION", "volumeUUID": "…"}] }`
+
+Sent when the operator presses Start, after everything was checked here. **A claim is per disk**: a
+Mac may write two disks today and another Mac the third tomorrow. All the disks named, or none: 409 when
+one is taken, 410 when one was withdrawn. The same claim sent twice is accepted twice.
+
+### `POST …/progress`
+
+`{ "claim": "…", "seq": 12, "disks": [{"id": "d1", "phase": "copying", "bytes": 1000}] }` → `{ "stop": ["d1"] }`
+
+Every 5 s while it copies, every minute while it is stopped and may go on. `phase` is the engine's
+(`scanning`, `copying`, `verifying`, `rereadingSource`, `healing`, `sealing`), `queued` or `paused`. An
+older `seq` moves nothing back. `stop` names the disks the planner no longer wants: the batch stops, and
+one with the other disks waits for Start.
+
+### `POST …/result`
+
+`{ "claim": "…", "disks": [{"id": "d1", "state": "sealed", "files": 12, "bytes": 1000, "message": ""}] }`
+
+`sealed`: everything the disk takes is there and was read back; said as soon as it is true, so that the
+disk can leave while another one is still written. `failed`: with the first reason; it may still become
+`sealed` under the same claim. `stopped`: given back. Sent until accepted, across restarts; sending it
+twice changes nothing. A `sealed` that arrives after a cancellation is accepted: the disk is done.
+
+### What AlphaReplica does with it
+
+- The disks become a batch of COPY (`CockpitCopy.batch`): one job per set of disks, then the files only
+  one disk takes, each job after the ones that fill the same disk (`BatchJob.after`). The disk's top
+  folder is the destination: one `ascmhl/` history for all it holds.
+- A file whose size changed, or a sequence whose count changed, since the planner looked is refused before
+  the disk is taken. A folder is copied as it is now.
+- Nothing is ever replaced on a disk. A file of the same name and another size is said before Start.
+- What was taken and what the planner was told is kept in `cockpit-copies.json` (`CockpitCopyLedger`).
+  A disk whose volume UUID is not the one the copy began on is refused.
+
 ## Status
 
+- Copies to disks (§ 13): implemented on both sides 2026-12-26, not yet used on real disks.
 - Catalogue export (§ 1): implemented (`CatalogExport`); Cockpit imports it since 2026-12-07.
   The precisions marked "from 0.3" (`formatted`, `origin`, `updated` at a session's end, stale
   `.jsonl` deleted, a tape described whole before an append) are implemented on `main` since

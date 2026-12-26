@@ -40,8 +40,25 @@ public struct BatchJob: Codable, Sendable, Equatable {
     public var incremental = true
     public var ignore: [String] = []
 
+    // Below: only for a batch the app makes itself (a Cockpit copy, docs/bridge.md § 13). A manifest
+    // cannot say them; optional, because batches kept by an earlier version have none.
+
+    /// Started once these jobs of the batch are over, however they ended: this one fills a folder
+    /// they fill too, and two copies never write in one folder at once.
+    public var after: [String]?
+    /// What the operator reads instead of `label`, which is empty when the files go straight into `to`.
+    public var title: String?
+
+    public init(id: String, from: String, label: String, include: [String]? = nil, to: [String] = []) {
+        self.id = id; self.from = from; self.label = label; self.include = include; self.to = to
+    }
+
+    public var shownLabel: String { title ?? label }
     public var source: URL { URL(fileURLWithPath: from, isDirectory: true) }
-    public var destinations: [URL] { to.map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent(label, isDirectory: true) } }
+    public var destinations: [URL] { to.map { p in
+        let u = URL(fileURLWithPath: p, isDirectory: true)
+        return label.isEmpty ? u : u.appendingPathComponent(label, isDirectory: true)
+    } }
 }
 
 /// What `replica batch add` reads (docs/scripting.md): several copies described in one JSON document,
@@ -130,7 +147,7 @@ public struct Batch: Codable, Sendable, Equatable {
     }
 
     /// Why `p` is not a plain path below a folder, or nil.
-    static func relativeProblem(_ p: String) -> String? {
+    public static func relativeProblem(_ p: String) -> String? {
         if p.isEmpty || p == "/" { return "is empty" }
         if p.hasPrefix("/") || p.hasPrefix("~") { return "must be a relative path" }
         if p.split(separator: "/").contains(where: { $0 == ".." || $0 == "." }) { return "must not hold “.” or “..”" }

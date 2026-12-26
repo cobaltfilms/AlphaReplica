@@ -92,6 +92,8 @@ struct SettingsButton: View {
 
 struct GeneralSettings: View {
     @EnvironmentObject var model: OffloadModel
+    @State private var cockpitToken = Keychain.get(CockpitCopies.keychainAccount) ?? ""
+    @State private var showCockpit = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -138,6 +140,22 @@ struct GeneralSettings: View {
             }))
             .toggleStyle(.checkbox).padding(.horizontal, 12).padding(.top, 3)
             note("Watch rules keep copying while the window is closed.")
+
+            // Cobalt's planner: one line until an address is set.
+            if showCockpit || !model.settings.preferences.cockpitCopiesURL.isEmpty {
+                SectionLabel(title: "Copies from Cockpit", note: "COPY, optional")
+                ConsoleField(text: $model.settings.preferences.cockpitCopiesURL, prompt: "https://cockpit.local")
+                    .onChange(of: model.settings.preferences.cockpitCopiesURL) { _, _ in model.cockpitCopies.settingsChanged() }
+                SecureField("Token, kept in the keychain", text: $cockpitToken).textFieldStyle(.roundedBorder).padding(.horizontal, 12).padding(.top, 6)
+                    .onChange(of: cockpitToken) { _, v in Keychain.set(v, account: CockpitCopies.keychainAccount); model.cockpitCopies.settingsChanged() }
+                if let p = SecureURL.problem(model.settings.preferences.cockpitCopiesURL) {
+                    Text(p).font(Theme.ui(10.5)).foregroundStyle(Theme.error).padding(.horizontal, 12).padding(.top, 4).fixedSize(horizontal: false, vertical: true)
+                }
+                note("The disks prepared in Cockpit appear in COPY. AlphaReplica asks for them and says what was copied; Cockpit never writes on this Mac.")
+            } else {
+                Button("Receive copies from a Cockpit server…") { showCockpit = true }
+                    .buttonStyle(.link).font(Theme.ui(10.5)).padding(.horizontal, 12).padding(.top, 14)
+            }
         }
     }
 

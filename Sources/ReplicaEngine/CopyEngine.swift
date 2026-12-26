@@ -55,11 +55,11 @@ public final class CopyEngine {
         var bytes: UInt64 { files.reduce(0) { $0 + $1.size } }
     }
 
-    func scan(_ source: URL, options: CopyOptions, warn: (String) -> Void) throws -> Scan {
+    func scan(_ source: URL, options: CopyOptions, only: PathSelection? = nil, warn: (String) -> Void) throws -> Scan {
         var s = Scan()
         var empty: [String] = []
         let ignore = MHLIgnore(MHLIgnore.defaultPatterns + MHLIgnore.volumeNoise + options.extraIgnorePatterns)
-        try FileScan.walk(root: source, ignore: ignore) { rel, isDir, v in
+        try FileScan.walk(root: source, ignore: ignore, only: only) { rel, isDir, v in
             if isDir { s.directories[rel] = v.contentModificationDate }
             else {
                 let size = UInt64(v.fileSize ?? 0)
@@ -103,7 +103,8 @@ public final class CopyEngine {
         let already = (try journal?.copiedFiles(job: spec.id)) ?? [:]
 
         onEvent(.phase(.scanning))
-        var scan = try scan(spec.source, options: opt, warn: warn)
+        let selection = spec.include.map(PathSelection.init)
+        var scan = try scan(spec.source, options: opt, only: selection, warn: warn)
         // A merged job: the other folders' files laid over the first's. A path already there is read
         // from the folder before, and the same path in each later folder is hashed while it is copied
         // (`others`): what the folders hold now decides, not what a comparison saw earlier. Two sizes
@@ -113,7 +114,7 @@ public final class CopyEngine {
             var index = Dictionary(scan.files.enumerated().map { ($1.path, $0) }, uniquingKeysWith: { a, _ in a })
             var dirRoot = Dictionary(scan.directories.keys.map { ($0, spec.source) }, uniquingKeysWith: { a, _ in a })
             for more in spec.mergedSources {
-                let other = try self.scan(more, options: opt, warn: warn)
+                let other = try self.scan(more, options: opt, only: selection, warn: warn)
                 for var f in other.files {
                     if let i = index[f.path] {
                         let first = scan.files[i]
@@ -134,16 +135,8 @@ public final class CopyEngine {
             let refused = Set(mergeProblems.map(\.path))
             scan.files.removeAll { refused.contains($0.path) }
         }
-        if let include = spec.include {
-            let wanted = include.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
-            func inside(_ p: String) -> Bool { wanted.contains { p == $0 || p.hasPrefix($0 + "/") } }
-            func ancestor(_ p: String) -> Bool { wanted.contains { $0.hasPrefix(p + "/") } }
-            scan.files = scan.files.filter { inside($0.path) }
-            scan.directories = scan.directories.filter { inside($0.key) || ancestor($0.key) }
-            let found = Set(scan.files.map(\.path))
-            for w in wanted where !found.contains(w) && !scan.files.contains(where: { $0.path.hasPrefix(w + "/") }) {
-                warn("\(w) is not on the source")
-            }
+        if let selection {
+            for w in selection.missing(from: scan.files.lazy.map(\.path)) { warn("\(w) is not on the source") }
         }
         hooks.afterScan?(&scan)
         // The card's own ascmhl/ history is outside input: if it cannot be read safely, the copy goes on

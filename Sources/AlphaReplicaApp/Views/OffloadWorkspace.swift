@@ -9,11 +9,12 @@ import ReplicaCloud
 /// The three-pane copy screen. OFFLOAD (shoot cards) and COPY (drives and folders as they are)
 /// share it; each shows its own sources and transfers, and the same destinations.
 struct TransferWorkspace: View {
+    @EnvironmentObject var model: OffloadModel
     let mode: SourceMode
     var body: some View {
         HStack(spacing: 1) {
             SourcesPane(mode: mode).frame(width: 300)
-            TransfersPane(mode: mode).frame(minWidth: 520, maxWidth: .infinity)
+            TransfersPane(mode: mode, cockpit: model.cockpitCopies).frame(minWidth: 520, maxWidth: .infinity)
             DestinationsPane(mode: mode).frame(width: 330)
         }
         .background(Theme.line)

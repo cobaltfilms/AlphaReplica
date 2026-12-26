@@ -64,19 +64,15 @@ public struct BatchPlan: Codable, Sendable, Equatable {
             }
             // The same files the engine will take (`CopyEngine.scan`).
             var files: [(path: String, size: UInt64)] = []
-            var folders = Set<String>()
+            let selection = j.include.map(PathSelection.init)
             let ignore = MHLIgnore(MHLIgnore.defaultPatterns + MHLIgnore.volumeNoise + j.ignore)
             do {
-                try FileScan.walk(root: j.source, ignore: ignore) { rel, dir, v in
-                    if dir { folders.insert(rel) } else { files.append((rel, UInt64(v.fileSize ?? 0))) }
+                var folders: [String] = []
+                try FileScan.walk(root: j.source, ignore: ignore, only: selection) { rel, dir, v in
+                    if dir { folders.append(rel) } else { files.append((rel, UInt64(v.fileSize ?? 0))) }
                 }
+                for w in selection?.missing(from: folders + files.map(\.path)) ?? [] { problem("include", "“\(w)” is not in \(j.from)") }
             } catch { problem("from", "cannot be read: \(error.localizedDescription)"); continue }
-            if let include = j.include?.map({ $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")) }) {
-                for w in include where !folders.contains(w) && !files.contains(where: { $0.path == w }) {
-                    problem("include", "“\(w)” is not in \(j.from)")
-                }
-                files = files.filter { f in include.contains { f.path == $0 || f.path.hasPrefix($0 + "/") } }
-            }
             let bytes = files.reduce(UInt64(0)) { $0 + $1.size }
             if files.isEmpty { warnings.append("there is no file to copy") }
 
@@ -102,7 +98,7 @@ public struct BatchPlan: Codable, Sendable, Equatable {
                     need[v] = ((need[v]?.bytes ?? 0) + bytes - present, min(need[v]?.free ?? .max, space.free))
                 }
             }
-            out.append(Job(id: j.id, from: j.from, label: j.label, format: CardDetector.detect(root: j.source).formatDescription, files: files.count,
+            out.append(Job(id: j.id, from: j.from, label: j.shownLabel, format: CardDetector.detect(root: j.source).formatDescription, files: files.count,
                            bytes: bytes, destinations: dests, warnings: warnings))
         }
         for (v, n) in need.sorted(by: { $0.key < $1.key }) where n.bytes > n.free {
@@ -113,8 +109,18 @@ public struct BatchPlan: Codable, Sendable, Equatable {
     }
 
     /// Jobs that would write into one another, or read what another is writing.
+    /// A job may fill a folder another one fills when it waits for it (`BatchJob.after`).
     static func clashes(_ jobs: [BatchJob]) -> [BatchProblem] {
         var out: [BatchProblem] = []
+        let after = Dictionary(jobs.map { ($0.id, $0.after ?? []) }, uniquingKeysWith: { a, _ in a })
+        func waits(_ job: String, for other: String) -> Bool {
+            var seen: Set<String> = [], next = after[job] ?? []
+            while let id = next.popLast() {
+                if id == other { return true }
+                if seen.insert(id).inserted { next += after[id] ?? [] }
+            }
+            return false
+        }
         var taken: [(job: String, key: String)] = []
         for j in jobs {
             for d in j.destinations {
@@ -122,7 +128,7 @@ public struct BatchPlan: Codable, Sendable, Equatable {
                 if overlap(k, key(j.source)) {
                     out.append(BatchProblem(job: j.id, field: "to", "\(d.path) and the source \(j.from) are one inside the other"))
                 }
-                if let t = taken.first(where: { overlap($0.key, k) }) {
+                if let t = taken.first(where: { overlap($0.key, k) && !waits(j.id, for: $0.job) && !waits($0.job, for: j.id) }) {
                     out.append(BatchProblem(job: j.id, field: "label", "\(d.path) is also written by \(t.job == j.id ? "this job (\"to\" names it twice)" : "job \(t.job)"): give each copy its own folder"))
                 }
                 taken.append((j.id, k))
