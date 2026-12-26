@@ -1231,7 +1231,7 @@ twice changes nothing. A `sealed` that arrives after a cancellation is accepted:
 
 ## Status
 
-- Copies to disks (§ 13): implemented on both sides 2026-12-26, not yet used on real disks.
+- Copies to disks (§ 13): implemented on both sides 2026-12-26; a first real copy was read back and sealed the same day.
 - Catalogue export (§ 1): implemented (`CatalogExport`); Cockpit imports it since 2026-12-07.
   The precisions marked "from 0.3" (`formatted`, `origin`, `updated` at a session's end, stale
   `.jsonl` deleted, a tape described whole before an append) are implemented on `main` since
