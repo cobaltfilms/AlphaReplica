@@ -104,5 +104,5 @@ public struct MHLHashList: Equatable, Sendable {
 }
 
 public enum ReplicaVersion {
-    public static let string = "0.7.0"
+    public static let string = "0.8.0"
 }
