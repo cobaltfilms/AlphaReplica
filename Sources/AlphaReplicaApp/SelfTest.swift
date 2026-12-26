@@ -691,6 +691,7 @@ enum SelfTest {
         func until(_ s: TimeInterval, _ done: @escaping () -> Bool) { let end = Date().addingTimeInterval(s); while !done() && Date() < end { c.tick(); wait(m, seconds: 0.2, until: done) } }
         c.refresh(); wait(m, seconds: 5) { !c.waiting.isEmpty }
         ok = check(c.waiting.first?.disks.count == 3 && m.jobs.isEmpty, "Cockpit's disks are listed, nothing is copied") && ok
+        ok = check(c.linked, "the COPY screen can say it is linked to Cockpit") && ok
 
         // Two of the three, Cockpit away at the end.
         c.pick(volumes[0].url.path, for: "p", of: "c1"); c.pick(volumes[1].url.path, for: "f", of: "c1")

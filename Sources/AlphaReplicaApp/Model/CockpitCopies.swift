@@ -11,6 +11,8 @@ final class CockpitCopies: ObservableObject {
     @Published private(set) var waiting: [CockpitCopy] = []
     /// Why Cockpit's list cannot be read.
     @Published private(set) var problem: String?
+    /// Cockpit has answered with its list: an empty one is said, so that nothing shown is not taken for a fault.
+    @Published private(set) var linked = false
     /// The volume chosen for each disk (its path).
     @Published var picks: [String: String] = [:]
     /// Copies being checked or taken.
@@ -47,14 +49,14 @@ final class CockpitCopies: ObservableObject {
         if token == nil { token = Keychain.get(Self.keychainAccount) ?? "" }
         return CockpitBridge(baseURL: u, token: token)
     }
-    var isConfigured: Bool { service != nil || !(model?.settings.preferences.cockpitCopiesURL ?? "").isEmpty }
+    var isConfigured: Bool { service != nil || volumes != nil || !(model?.settings.preferences.cockpitCopiesURL ?? "").isEmpty }
 
     func start() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.tick() } }
         tick()
     }
-    func settingsChanged() { token = nil; pause = [:]; waiting = []; problem = nil; refresh() }
+    func settingsChanged() { token = nil; pause = [:]; waiting = []; problem = nil; linked = false; refresh() }
 
     // MARK: The list
 
@@ -67,7 +69,7 @@ final class CockpitCopies: ObservableObject {
         listing = true; lastList = Date()
         Task {
             defer { listing = false }
-            do { show(try await cockpit.copies()); problem = nil }
+            do { show(try await cockpit.copies()); problem = nil; linked = true }
             catch let r as CockpitBridge.Refusal where r.code == 404 || r.isUnauthorised { problem = "Cockpit does not know this Mac: check the address and the token in Settings › General." }
             catch let r as CockpitBridge.Refusal { problem = "Cockpit answered \(r.code): \(r.reason ?? "try again later")" }
             catch { problem = "Cockpit does not answer: \(error.localizedDescription)" }
@@ -300,7 +302,7 @@ final class CockpitCopies: ObservableObject {
     // MARK: Tests and snapshots
 
     func demo(_ copies: [CockpitCopy], volumes: [MountedVolume], picks: [String: String]) {
-        self.volumes = volumes; self.picks = picks; waiting = copies
+        self.volumes = volumes; self.picks = picks; waiting = copies; linked = true
     }
     var record: [CockpitCopyLedger.Entry] { ledger.entries }
     func stopTimer() { timer?.invalidate(); timer = nil }

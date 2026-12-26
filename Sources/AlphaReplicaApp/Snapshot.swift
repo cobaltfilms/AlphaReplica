@@ -38,6 +38,7 @@ enum Snapshot {
         if let pane, let mode = workspace.mode { model.paneTab[mode] = pane }
         if batches { model.batches = demoBatches() }
         if cockpitCopies { demoCockpitCopies(model.cockpitCopies) }
+        if cockpitIdle { model.cockpitCopies.demo([], volumes: [], picks: [:]) }
         let tape = demoTape(model)
         let host = NSHostingView(rootView: RootView(workspace: workspace, tapeTabs: (tapeLeft, pane ?? 0), syncTabs: (syncMiddle, pane ?? 0)).environmentObject(model).environmentObject(tape)
             .environmentObject(demoSync(model))
@@ -417,7 +418,7 @@ enum Snapshot {
     /// `--batch` (with --copy): one batch waiting for Start, one that found a drive gone.
     static var batches = false
     /// `--from-cockpit` (with --copy): invented disks, two of them plugged in.
-    static var cockpitCopies = false
+    static var cockpitCopies = false, cockpitIdle = false
     static func demoCockpitCopies(_ c: CockpitCopies) {
         let disks: [CockpitCopy.Disk] = [
             .init(id: "1", name: "HDD masters", recipient: "Example Films", labels: ["142"], bytes: 812_000_000_000),

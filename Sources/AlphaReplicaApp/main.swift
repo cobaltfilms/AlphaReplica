@@ -73,7 +73,7 @@ if let i = args.firstIndex(of: "--snapshot-settings"), i + 1 < args.count {
 // `--writing` (with --tape): a session part-way through, for the progress bar.
 // `--failed`: the demo's sealed copy ends NOT SEALED on one destination instead (the Try again button).
 // `--batch` (with --copy): batches prepared from the command line, waiting for Start.
-// `--from-cockpit` (with --copy): a copy Cockpit hands over, on three disks.
+// `--from-cockpit` (with --copy): a copy Cockpit hands over, on three disks; `--cockpit-idle`: linked, nothing to copy.
 // `--report-building`: the demo's sealed copy is still writing its picture report (no Certificate button yet).
 // `--middle 1|2` (with --sync): ARCHIVE, RUNS; `--pane 0…3`: RULES, FILTER, WHEN, SAFETY.
 // `--tape-demo spread|duplicate|restore|browse|search|unknown` (with --tape): two drives at work; `--pane 1` CATALOGUE, `--left 1` FIND & RESTORE.
@@ -84,6 +84,7 @@ if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
         Snapshot.failed = args.contains("--failed")
         Snapshot.batches = args.contains("--batch")
         Snapshot.cockpitCopies = args.contains("--from-cockpit")
+        Snapshot.cockpitIdle = args.contains("--cockpit-idle")
         Snapshot.reportBuilding = args.contains("--report-building")
         Snapshot.tapeDemo = args.firstIndex(of: "--tape-demo").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
         Snapshot.tapeLeft = args.firstIndex(of: "--left").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 0

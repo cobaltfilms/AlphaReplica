@@ -18,6 +18,7 @@ struct TransfersPane: View {
             ThroughputStrip(mode: mode)
             let batches = mode == .copy ? model.batches : []
             let fromCockpit = mode == .copy && (!cockpit.waiting.isEmpty || cockpit.problem != nil)
+            if mode == .copy && cockpit.isConfigured && cockpit.linked && !fromCockpit { CockpitIdleLine() }
             if mine.isEmpty && batches.isEmpty && !fromCockpit {
                 EmptyTransfers(mode: mode)
             } else {

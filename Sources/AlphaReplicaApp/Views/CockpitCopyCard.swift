@@ -19,6 +19,19 @@ struct CockpitCopiesSection: View {
     }
 }
 
+/// Cockpit answers and hands nothing over. A disk taken by a copy of this Mac shows as that copy.
+struct CockpitIdleLine: View {
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(Theme.ok).frame(width: 6, height: 6)
+            Text("Linked to Cockpit, no disk waiting.").font(Theme.ui(11)).foregroundStyle(Theme.t2)
+            Spacer()
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+    }
+}
+
 /// A copy Cockpit hands over: one line per disk, each given one of the volumes plugged in here. Only the
 /// disks with a volume are written; the others stay for later, or for another Mac.
 struct CockpitCopyCard: View {
